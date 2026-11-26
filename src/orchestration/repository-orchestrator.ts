@@ -13,6 +13,7 @@ import type { ErrorLogManager } from '../error-log/error-log.manager.js';
 import { resolveRootRealPath, escapesRootViaRealpath } from '../utils/path-guard.js';
 import type { RepositoryInfoSyncOrchestrator } from './repository-info-sync.js';
 import type { RepositoryFileManager } from '../models/repository/repository-file.manager.js';
+import { StoreReadOnlyError, StoreUnavailableError } from '../errors.js';
 
 /**
  * High-level orchestrator for repository lifecycle operations within projects.
@@ -234,6 +235,8 @@ export class RepositoryOrchestrator {
      *   repository can never cause a partial, unassociated deletion.
      * @throws {Error} If any clone path fails the path-traversal guard (lexical
      *   containment or realpath symlink-escape).
+     * @throws {StoreUnavailableError|StoreReadOnlyError} If the project's store
+     *   cannot take a write. Checked before any clone folder is deleted.
      */
     removeRepositoryFromProject(projectId: string, repositoryId: string): void {
         const project = this.projectManager.getById(projectId);
@@ -248,6 +251,11 @@ export class RepositoryOrchestrator {
                 `Repository "${repositoryId}" is not listed in project "${projectId}".`
             );
         }
+
+        // Guards-before-write: the project file is rewritten only after the
+        // clones are gone, so a store that cannot take that write must be
+        // rejected before anything irreversible happens.
+        this.projectManager.assertWritable(projectId);
 
         const resolvedProjectsFolder = path.resolve(this.config.projectsFolder);
         const realProjectsFolder = resolveRootRealPath(this.config.projectsFolder);
@@ -348,7 +356,20 @@ export class RepositoryOrchestrator {
      * warning, never thrown, since the repository record is already gone by
      * the time this step runs.
      *
+     * Pre-flight: before anything is changed, every visible affected project
+     * is checked with `assertWritable`; a read-only store aborts the whole
+     * deletion with a `StoreReadOnlyError` naming each blocking project and
+     * store. Unavailable stores cannot be checked: the deletion proceeds, a
+     * `warning` entry names them, and the summary entry's `Details` lists them
+     * (aliases targeting the repository are reported dangling once the store
+     * returns).
+     *
+     * @remarks The pre-flight is check-then-act: a store that turns read-only
+     *   or unavailable between the check and a project's write can still fail
+     *   part-way through the cascade. The cascade steps are idempotent, so a
+     *   rerun completes the removal.
      * @throws {Error} If the repository does not exist in the global store.
+     * @throws {StoreReadOnlyError} If an affected project lives in a read-only store.
      */
     deleteRepositoryGlobally(repositoryId: string): void {
         if (!this.repositoryManager.getById(repositoryId)) {
@@ -357,16 +378,60 @@ export class RepositoryOrchestrator {
             );
         }
 
-        // Remove the repository from every project that references it.
-        const allProjects = this.projectManager.list();
+        // Pre-flight over every visible project that references the repository,
+        // before anything is deleted: a project in a read-only store would
+        // otherwise fail its write after the irreversible clone removal.
         const affectedProjectIds: string[] = [];
-        for (const entry of allProjects) {
-            const project = this.projectManager.getById(entry.Id);
+        const blockers: string[] = [];
+        for (const entry of this.projectManager.list()) {
+            let project;
+            try {
+                project = this.projectManager.getById(entry.Id);
+            } catch (error) {
+                if (error instanceof StoreUnavailableError) continue; // store went away mid-run
+                throw error;
+            }
             if (!project) continue;
             if (!project.Repositories.includes(repositoryId)) continue;
 
-            this.removeRepositoryFromProject(entry.Id, repositoryId);
+            try {
+                this.projectManager.assertWritable(entry.Id);
+            } catch (error) {
+                if (error instanceof StoreUnavailableError) continue;
+                if (error instanceof StoreReadOnlyError) {
+                    blockers.push(`"${entry.Id}" (store "${this.projectManager.getStoreIdOf(entry.Id)}")`);
+                    continue;
+                }
+                throw error;
+            }
             affectedProjectIds.push(entry.Id);
+        }
+
+        if (blockers.length > 0) {
+            throw new StoreReadOnlyError(
+                `Cannot delete repository "${repositoryId}" globally: it is used by project(s) in read-only ` +
+                `store(s): ${blockers.join(', ')}. Nothing was changed.`
+            );
+        }
+
+        // Stores that are unplugged cannot be checked or changed: the deletion
+        // proceeds and their references stay behind as dangling aliases.
+        const uncheckedStoreIds = this.projectManager.listUnavailableStores().map((store) => store.storeId);
+        if (uncheckedStoreIds.length > 0) {
+            this.errorLogManager?.append({
+                Severity: 'warning',
+                Source: 'repository-audit',
+                Operation: 'delete-repository-global',
+                Context: { RepositoryId: repositoryId },
+                Message: `Repository "${repositoryId}" is being deleted globally while store(s) ` +
+                    `${uncheckedStoreIds.map((id) => `"${id}"`).join(', ')} are unavailable and were not checked; ` +
+                    `references there are reported dangling when the store returns.`,
+                Details: JSON.stringify(uncheckedStoreIds),
+            });
+        }
+
+        for (const projectId of affectedProjectIds) {
+            this.removeRepositoryFromProject(projectId, repositoryId);
         }
 
         // Remove the repository from the global store.
@@ -425,7 +490,11 @@ export class RepositoryOrchestrator {
             Message: `Repository "${repositoryId}" was deleted globally, affecting ${affectedProjectIds.length} project(s).` +
                 (managedFolderRemoved ? ' Managed main folder removed.' : '') +
                 (fileStoreRemoved ? ' Repository file store removed.' : ''),
-            Details: JSON.stringify(affectedProjectIds),
+            // A plain project-ID array, or `{ projects, uncheckedStores }` when
+            // unavailable stores were skipped.
+            Details: uncheckedStoreIds.length === 0
+                ? JSON.stringify(affectedProjectIds)
+                : JSON.stringify({ projects: affectedProjectIds, uncheckedStores: uncheckedStoreIds }),
         });
     }
 }

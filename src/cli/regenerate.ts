@@ -11,12 +11,10 @@
  * The command logic is dependency-injected ({@link RegenerateCliDeps}) so it
  * can be tested without a config file, a TTY, or the real process streams.
  */
-import { loadConfig } from '../config/config.js';
-import { RepositoryManager } from '../models/repository/repository.manager.js';
-import { RepositoryFileManager } from '../models/repository/repository-file.manager.js';
-import { ProjectManager } from '../models/project/project.manager.js';
-import { WorkspaceArtifactsOrchestrator } from '../orchestration/workspace-artifacts.js';
-import { RepositoryInfoSyncOrchestrator } from '../orchestration/repository-info-sync.js';
+import type { ProjectManager } from '../models/project/project.manager.js';
+import type { WorkspaceArtifactsOrchestrator } from '../orchestration/workspace-artifacts.js';
+import type { StoreMaterializeOrchestrator } from '../orchestration/store-materialize-orchestrator.js';
+import { createStoreServices } from './store-services.js';
 import {
     EXIT_OK,
     EXIT_ERROR,
@@ -33,6 +31,8 @@ import {
 export interface RegenerateCliDeps {
     projectManager: Pick<ProjectManager, 'list' | 'getById'>;
     artifacts: Pick<WorkspaceArtifactsOrchestrator, 'regenerateWorkspace'>;
+    /** Store-wide regeneration (`--store`); never used for project/workspace regeneration. */
+    storeRegenerator: Pick<StoreMaterializeOrchestrator, 'regenerateStore'>;
     /** Writes to standard output (no newline is appended). */
     out: (text: string) => void;
     /** Writes to standard error (no newline is appended). */
@@ -44,25 +44,30 @@ export const REGENERATE_HELP = `Regenerate — re-render the generated workspace
 
 Usage:
   paralizer regenerate [<project-id>] [--workspace <ID>]
+  paralizer regenerate --store <store-id>
 
 Regenerates the .code-workspace file, README.md, AGENTS.md and CLAUDE.md of
   - every workspace of every project (no arguments),
-  - every workspace of one project (<project-id>), or
-  - a single workspace (<project-id> --workspace <ID>).
+  - every workspace of one project (<project-id>),
+  - a single workspace (<project-id> --workspace <ID>), or
+  - every workspace of every project of one project store (--store).
 
 Use it after upgrading paralizer so existing workspaces receive new generated text.
 Text outside the generated markers is preserved. No stored project data is written.
 
 Options:
   --workspace <ID>   Only regenerate this workspace (requires <project-id>)
+  --store <store-id> Regenerate every project of this store (cannot be combined
+                     with <project-id> or --workspace)
 
 Output: one line per workspace, "ok" or "failed: <message>".
-Exit codes: 0 all ok, 1 usage error or unknown project/workspace, 2 a workspace failed.
+Exit codes: 0 all ok, 1 usage error or unknown project/workspace/store, 2 a workspace failed.
 
 Examples:
   paralizer regenerate
   paralizer regenerate my-project
-  paralizer regenerate my-project --workspace DEV`;
+  paralizer regenerate my-project --workspace DEV
+  paralizer regenerate --store team-store`;
 
 /**
  * Runs one `regenerate` invocation.
@@ -76,7 +81,16 @@ export async function runRegenerateCommand(args: string[], deps: RegenerateCliDe
             deps.out(`${REGENERATE_HELP}\n`);
             return EXIT_OK;
         }
-        const { values, positionals } = parseCommandArgs(args, { workspace: { type: 'string' } });
+        const { values, positionals } = parseCommandArgs(args, {
+            workspace: { type: 'string' },
+            store: { type: 'string' },
+        });
+        if (values.store !== undefined) {
+            if (positionals.length > 0 || values.workspace !== undefined) {
+                throw new UsageError('--store cannot be combined with a <project-id> or --workspace. Usage: paralizer regenerate --store <store-id>');
+            }
+            return regenerateStore(values.store, deps);
+        }
         if (positionals.length > 1) {
             throw new UsageError('Usage: paralizer regenerate [<project-id>] [--workspace <ID>]');
         }
@@ -110,23 +124,19 @@ export async function runRegenerateCommand(args: string[], deps: RegenerateCliDe
 
 /**
  * Builds the real dependencies: loads `config.json`, instantiates the
- * managers and the artefact orchestrator (including `repositoryFileManager`,
- * so the "Repository Files" section is rendered), and wires the process streams.
+ * managers, the artefact orchestrator (including `repositoryFileManager`, so
+ * the "Repository Files" section is rendered) and the store orchestrator used
+ * for `--store`, and wires the process streams. The store registry is built
+ * with `getConfigPath()`.
  *
  * @throws {Error} If the config cannot be loaded.
  */
 export function createDefaultRegenerateDeps(): RegenerateCliDeps {
-    const config = loadConfig();
-    const repoManager = new RepositoryManager(config);
-    const repositoryFileManager = new RepositoryFileManager(config, repoManager);
-    const projectManager = new ProjectManager(config, repoManager);
-    const repositoryInfoSync = new RepositoryInfoSyncOrchestrator(config, repoManager, repositoryFileManager);
-    const artifacts = new WorkspaceArtifactsOrchestrator(
-        config, projectManager, repoManager, repositoryInfoSync, undefined, repositoryFileManager,
-    );
+    const { projectManager, artifacts, materializeOrchestrator } = createStoreServices();
     return {
         projectManager,
         artifacts,
+        storeRegenerator: materializeOrchestrator,
         out: (text) => { process.stdout.write(text); },
         err: (text) => { process.stderr.write(text); },
     };
@@ -135,6 +145,31 @@ export function createDefaultRegenerateDeps(): RegenerateCliDeps {
 // ---------------------------------------------------------------------------
 // Private helpers
 // ---------------------------------------------------------------------------
+
+/**
+ * Regenerates every project of one store through the injected store
+ * regenerator: one line per workspace and one per unreadable project.
+ *
+ * @throws {Error} The store does not exist or cannot be read.
+ */
+function regenerateStore(storeId: string, deps: RegenerateCliDeps): number {
+    const result = deps.storeRegenerator.regenerateStore(storeId);
+    if (result.projects.length === 0) {
+        deps.out('No workspaces to regenerate.\n');
+        return EXIT_OK;
+    }
+    let failed = 0;
+    for (const project of result.projects) {
+        for (const workspaceId of project.refreshed) {
+            deps.out(`${project.projectId}/${workspaceId}: ok\n`);
+        }
+        for (const failure of project.failed) {
+            failed++;
+            deps.out(`${project.projectId}/${failure.workspaceId}: failed: ${failure.error}\n`);
+        }
+    }
+    return failed > 0 ? EXIT_SYNC_FAILED : EXIT_OK;
+}
 
 interface RegenerateTarget {
     projectId: string;

@@ -4,7 +4,16 @@ import { Router } from '../../router.js';
 import { registerNotesRoutes } from '../../routes/notes.js';
 import type { ProjectIndexEntry } from '../../../models/project/project.types.js';
 import type { WorkspaceInfo } from '../../../models/workspace/workspace.types.js';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import { initializeStorage } from '../../../storage/json-storage.js';
+import { RepositoryManager } from '../../../models/repository/repository.manager.js';
+import { ProjectManager } from '../../../models/project/project.manager.js';
+import { WorkspaceManager } from '../../../models/workspace/workspace.manager.js';
+import { createTempDirTracker, makeTestConfig } from '../../../tests/test-helpers.js';
 import { mockRequest, mockResponse, type MockResponse } from '../helpers/mock-http.js';
+
+const makeTempDir = createTempDirTracker('paralizer-notes-route-test-');
 
 // ---------------------------------------------------------------------------
 // Mock managers
@@ -189,4 +198,41 @@ test('GET /api/notes returns 500 when projectManager.list() throws', async () =>
     assert.strictEqual(mock.statusCode, 500);
     const body = JSON.parse(mock.body) as { error: string };
     assert.strictEqual(body.error, 'Internal server error.');
+});
+
+// ---------------------------------------------------------------------------
+// Real managers: default and folder stores
+// ---------------------------------------------------------------------------
+
+test('GET /api/notes returns notes for projects in default and folder stores (real managers)', async () => {
+    const base = makeTempDir();
+    const config = makeTestConfig(base);
+    initializeStorage(config);
+    const root = path.join(base, 'team-store');
+    fs.mkdirSync(path.join(root, '.workspace', 'projects'), { recursive: true });
+    fs.writeFileSync(
+        path.join(root, '.workspace', 'store.json'),
+        JSON.stringify({ Kind: 'paralizer-store', Id: 'team', Name: 'Team', SchemaVersion: 1 }),
+    );
+    config.stores = [{ id: 'team', path: root }];
+    const repoManager = new RepositoryManager(config);
+    const pm = new ProjectManager(config, repoManager);
+    const wm = new WorkspaceManager(pm);
+    pm.create('Alpha', [], undefined, 'alpha');
+    pm.create('Team One', [], undefined, 'team-one', 'team');
+    const now = new Date().toISOString();
+    for (const id of ['alpha', 'team-one']) {
+        pm.addWorkspace(id, 'DEV', { Description: '', DateCreated: now, DateModified: now });
+        wm.update(id, 'DEV', { Notes: `note of ${id}` });
+    }
+
+    const router = new Router();
+    registerNotesRoutes(router, pm, wm);
+    const mock = mockResponse();
+    await router.handle(mockRequest('GET', '/api/notes'), mock.res);
+    const body = JSON.parse(mock.body) as { Projects: { ProjectId: string; Workspaces: { WorkspaceId: string; Notes: string }[] }[] };
+    for (const id of ['alpha', 'team-one']) {
+        const entry = body.Projects.find((p) => p.ProjectId === id)!;
+        assert.strictEqual(entry.Workspaces.find((w) => w.WorkspaceId === 'DEV')!.Notes, `note of ${id}`);
+    }
 });

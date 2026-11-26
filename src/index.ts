@@ -14,6 +14,7 @@
  *   paralizer directives <subcommand> → Manage agent directives (non-interactive)
  *   paralizer repo-files <subcommand> → Manage a repository's files (non-interactive)
  *   paralizer repo-roles <subcommand> → Manage per-project repository roles (non-interactive)
+ *   paralizer storage <subcommand> → Manage project stores (non-interactive)
  *   paralizer regenerate [<project-id>] → Re-render generated workspace files (non-interactive)
  *   paralizer help      → Print the full command documentation and exit with code 0
  *   paralizer <other>   → Print usage help and exit with code 1
@@ -49,6 +50,11 @@ import {
     runRepoRolesCommand,
 } from './cli/repo-roles.js';
 import {
+    STORAGE_HELP,
+    createDefaultStorageDeps,
+    runStorageCommand,
+} from './cli/storage.js';
+import {
     REGENERATE_HELP,
     createDefaultRegenerateDeps,
     runRegenerateCommand,
@@ -80,23 +86,57 @@ const command = process.argv[2] ?? 'menu';
             break;
 
         case 'custom-files':
-            await runCustomFilesCliCommand();
+            await runCommandGroup({
+                help: CUSTOM_FILES_HELP,
+                createDeps: createDefaultCustomFilesDeps,
+                run: runCustomFilesCommand,
+                emptyArgsShowsHelp: true,
+            });
             break;
 
         case 'directives':
-            await runDirectivesCliCommand();
+            await runCommandGroup({
+                help: DIRECTIVES_HELP,
+                createDeps: createDefaultDirectivesDeps,
+                run: runDirectivesCommand,
+                emptyArgsShowsHelp: true,
+            });
             break;
 
         case 'repo-files':
-            await runRepoFilesCliCommand();
+            await runCommandGroup({
+                help: REPO_FILES_HELP,
+                createDeps: createDefaultRepoFilesDeps,
+                run: runRepoFilesCommand,
+                emptyArgsShowsHelp: true,
+            });
             break;
 
         case 'repo-roles':
-            await runRepoRolesCliCommand();
+            await runCommandGroup({
+                help: REPO_ROLES_HELP,
+                createDeps: createDefaultRepoRolesDeps,
+                run: runRepoRolesCommand,
+                emptyArgsShowsHelp: true,
+            });
+            break;
+
+        case 'storage':
+            await runCommandGroup({
+                help: STORAGE_HELP,
+                createDeps: createDefaultStorageDeps,
+                run: runStorageCommand,
+                emptyArgsShowsHelp: true,
+            });
             break;
 
         case 'regenerate':
-            await runRegenerateCliCommand();
+            await runCommandGroup({
+                help: REGENERATE_HELP,
+                createDeps: createDefaultRegenerateDeps,
+                run: runRegenerateCommand,
+                emptyArgsShowsHelp: false,
+            });
             break;
 
         case 'help':
@@ -166,82 +206,39 @@ async function startServerCommand(): Promise<void> {
     }
 }
 
-/**
- * Runs the 'custom-files' command group. The help subcommand needs no config;
- * everything else loads `config.json` first. Sets `process.exitCode` rather
- * than calling `process.exit()` so piped output is flushed.
- */
-async function runCustomFilesCliCommand(): Promise<void> {
-    const args = process.argv.slice(3);
-    const wantsHelp = args.length === 0 || ['help', '--help', '-h'].includes(args[0]);
-
-    if (wantsHelp) {
-        // Help never touches the data layer, so it works without a config file.
-        console.log(CUSTOM_FILES_HELP);
-        process.exitCode = args.length === 0 ? EXIT_ERROR : 0;
-        return;
-    }
-
-    let deps;
-    try {
-        deps = createDefaultCustomFilesDeps();
-    } catch (err) {
-        process.stderr.write(`repo-parallelizer error: ${(err as Error).message}\n`);
-        process.stderr.write(`Run 'paralizer setup' to create a config file.\n`);
-        process.exitCode = EXIT_ERROR;
-        return;
-    }
-
-    process.exitCode = await runCustomFilesCommand(args, deps);
+/** Describes one CLI command group for {@link runCommandGroup}. */
+interface CommandGroupSpec<TDeps> {
+    /** Help text printed for `help`, `--help`, `-h` (and for empty args when `emptyArgsShowsHelp`). */
+    help: string;
+    /** Builds the group's dependencies; throws when `config.json` cannot be loaded. */
+    createDeps: () => TDeps;
+    /** Runs the group's subcommand and resolves with the process exit code. */
+    run: (args: string[], deps: TDeps) => Promise<number>;
+    /** When true, empty args print help and exit 1; otherwise empty args are passed to `run`. */
+    emptyArgsShowsHelp: boolean;
 }
 
 /**
- * Runs the 'directives' command group. The help subcommand needs no config;
- * everything else loads `config.json` first. Sets `process.exitCode` rather
- * than calling `process.exit()` so piped output is flushed.
+ * Runs a command group (`custom-files`, `directives`, ...). The help subcommand
+ * needs no config; everything else loads `config.json` first. Sets
+ * `process.exitCode` rather than calling `process.exit()` so piped output is
+ * flushed.
  */
-async function runDirectivesCliCommand(): Promise<void> {
+async function runCommandGroup<TDeps>(spec: CommandGroupSpec<TDeps>): Promise<void> {
     const args = process.argv.slice(3);
-    const wantsHelp = args.length === 0 || ['help', '--help', '-h'].includes(args[0]);
-
-    if (wantsHelp) {
-        console.log(DIRECTIVES_HELP);
-        process.exitCode = args.length === 0 ? EXIT_ERROR : 0;
-        return;
-    }
-
-    let deps;
-    try {
-        deps = createDefaultDirectivesDeps();
-    } catch (err) {
-        process.stderr.write(`repo-parallelizer error: ${(err as Error).message}\n`);
-        process.stderr.write(`Run 'paralizer setup' to create a config file.\n`);
-        process.exitCode = EXIT_ERROR;
-        return;
-    }
-
-    process.exitCode = await runDirectivesCommand(args, deps);
-}
-
-/**
- * Runs the 'repo-files' command group. The help subcommand needs no config;
- * everything else loads `config.json` first. Sets `process.exitCode` rather
- * than calling `process.exit()` so piped output is flushed.
- */
-async function runRepoFilesCliCommand(): Promise<void> {
-    const args = process.argv.slice(3);
-    const wantsHelp = args.length === 0 || ['help', '--help', '-h'].includes(args[0]);
+    const emptyShowsHelp = spec.emptyArgsShowsHelp && args.length === 0;
+    const wantsHelp = emptyShowsHelp || (args.length > 0 && ['help', '--help', '-h'].includes(args[0]));
 
     if (wantsHelp) {
         // Help never touches the data layer, so it works without a config file.
-        console.log(REPO_FILES_HELP);
-        process.exitCode = args.length === 0 ? EXIT_ERROR : 0;
+        console.log(spec.help);
+        process.exitCode = emptyShowsHelp ? EXIT_ERROR : 0;
         return;
     }
 
-    let deps;
+    let deps: TDeps;
     try {
-        deps = createDefaultRepoFilesDeps();
+        deps = spec.createDeps();
     } catch (err) {
         process.stderr.write(`repo-parallelizer error: ${(err as Error).message}\n`);
         process.stderr.write(`Run 'paralizer setup' to create a config file.\n`);
@@ -249,64 +246,7 @@ async function runRepoFilesCliCommand(): Promise<void> {
         return;
     }
 
-    process.exitCode = await runRepoFilesCommand(args, deps);
-}
-
-/**
- * Runs the 'repo-roles' command group. The help subcommand needs no config;
- * everything else loads `config.json` first. Sets `process.exitCode` rather
- * than calling `process.exit()` so piped output is flushed.
- */
-async function runRepoRolesCliCommand(): Promise<void> {
-    const args = process.argv.slice(3);
-    const wantsHelp = args.length === 0 || ['help', '--help', '-h'].includes(args[0]);
-
-    if (wantsHelp) {
-        // Help never touches the data layer, so it works without a config file.
-        console.log(REPO_ROLES_HELP);
-        process.exitCode = args.length === 0 ? EXIT_ERROR : 0;
-        return;
-    }
-
-    let deps;
-    try {
-        deps = createDefaultRepoRolesDeps();
-    } catch (err) {
-        process.stderr.write(`repo-parallelizer error: ${(err as Error).message}\n`);
-        process.stderr.write(`Run 'paralizer setup' to create a config file.\n`);
-        process.exitCode = EXIT_ERROR;
-        return;
-    }
-
-    process.exitCode = await runRepoRolesCommand(args, deps);
-}
-
-/**
- * Runs the 'regenerate' command. Help needs no config; everything else loads
- * `config.json` first. Sets `process.exitCode` rather than calling
- * `process.exit()` so piped output is flushed.
- */
-async function runRegenerateCliCommand(): Promise<void> {
-    const args = process.argv.slice(3);
-
-    if (['help', '--help', '-h'].includes(args[0])) {
-        // Help never touches the data layer, so it works without a config file.
-        console.log(REGENERATE_HELP);
-        process.exitCode = 0;
-        return;
-    }
-
-    let deps;
-    try {
-        deps = createDefaultRegenerateDeps();
-    } catch (err) {
-        process.stderr.write(`repo-parallelizer error: ${(err as Error).message}\n`);
-        process.stderr.write(`Run 'paralizer setup' to create a config file.\n`);
-        process.exitCode = EXIT_ERROR;
-        return;
-    }
-
-    process.exitCode = await runRegenerateCommand(args, deps);
+    process.exitCode = await spec.run(args, deps);
 }
 
 /**
@@ -320,6 +260,7 @@ function printFullHelp(): void {
     console.log(`\n${DIRECTIVES_HELP}`);
     console.log(`\n${REPO_FILES_HELP}`);
     console.log(`\n${REPO_ROLES_HELP}`);
+    console.log(`\n${STORAGE_HELP}`);
     console.log(`\n${REGENERATE_HELP}`);
 }
 
@@ -338,6 +279,7 @@ Commands:
   directives    Manage agent directives (list, add, update, delete)
   repo-files    Manage a repository's files (list, show, add, update, delete)
   repo-roles    Manage per-project repository roles (list, set, clear)
+  storage       Manage project stores (list, show, create, connect, edit, disconnect, materialize, ...)
   regenerate    Re-render the generated workspace files of all or one project/workspace
   help    Show this help including the full command documentation
 

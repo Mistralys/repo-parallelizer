@@ -13,6 +13,8 @@ import type { AddressInfo } from 'node:net';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
+import { createHash } from 'node:crypto';
+import { getConfigPath } from '../../utils/paths.js';
 import { startServer, stopServer } from '../index.js';
 import type { ServerConfig } from '../index.js';
 import type { AppConfig } from '../../config/config.types.js';
@@ -340,4 +342,130 @@ test('T-11: server passes repositoryFileManager to WorkspaceArtifactsOrchestrato
     assert.ok(match, 'construction site not found');
     const args = match[1].split(',').map((a) => a.trim()).filter(Boolean);
     assert.equal(args[5], 'repositoryFileManager');
+});
+
+// ---------------------------------------------------------------------------
+// 7. Project stores (WP-019): explicit configPath, folder store, unavailable store
+// ---------------------------------------------------------------------------
+
+function hashFile(file: string): string {
+    return fs.existsSync(file) ? createHash('sha256').update(fs.readFileSync(file)).digest('hex') : 'absent';
+}
+
+function writeStoreFolder(root: string, id: string): void {
+    fs.mkdirSync(path.join(root, '.workspace', 'projects'), { recursive: true });
+    fs.writeFileSync(
+        path.join(root, '.workspace', 'store.json'),
+        JSON.stringify({ Kind: 'paralizer-store', Id: id, Name: `Store ${id}`, SchemaVersion: 1 }),
+    );
+}
+
+async function httpJson(
+    port: number,
+    method: string,
+    urlPath: string,
+    body?: unknown,
+): Promise<{ status: number; json: any }> {
+    return new Promise((resolve, reject) => {
+        const payload = body === undefined ? undefined : JSON.stringify(body);
+        const req = http.request(
+            {
+                host: '127.0.0.1',
+                port,
+                path: urlPath,
+                method,
+                headers: payload === undefined ? { 'Content-Type': 'application/json' } : { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) },
+            },
+            (res) => {
+                const chunks: Buffer[] = [];
+                res.on('data', (c: Buffer) => chunks.push(c));
+                res.on('end', () => {
+                    const text = Buffer.concat(chunks).toString('utf8');
+                    resolve({ status: res.statusCode ?? 0, json: text === '' ? undefined : JSON.parse(text) });
+                });
+            },
+        );
+        req.on('error', reject);
+        if (payload !== undefined) req.write(payload);
+        req.end();
+    });
+}
+
+test('startServer with a temp configPath: configured folder store and an unavailable store are served; startup logs statuses; real config untouched', async () => {
+    const { storageDir, projectsDir, staticDir, cleanup } = makeTempDirs();
+    const realConfigHash = hashFile(getConfigPath());
+    const written: string[] = [];
+    const originalWrite = process.stdout.write.bind(process.stdout);
+    try {
+        const teamRoot = path.join(path.dirname(storageDir), 'store-team');
+        writeStoreFolder(teamRoot, 'team');
+        const missingRoot = path.join(path.dirname(storageDir), 'store-missing');
+        const configPath = path.join(path.dirname(storageDir), 'config.json');
+        const stores = [{ id: 'team', path: teamRoot }, { id: 'gone', path: missingRoot }];
+        fs.writeFileSync(configPath, JSON.stringify({ stores }, null, 2));
+        const appConfig: AppConfig = { ...makeAppConfig(storageDir, projectsDir), stores };
+
+        const freePort = await getFreePort();
+        process.stdout.write = ((chunk: unknown, ...rest: unknown[]) => {
+            written.push(String(chunk));
+            return (originalWrite as (...a: unknown[]) => boolean)(chunk, ...rest);
+        }) as typeof process.stdout.write;
+        try {
+            await startServer({ serverPort: freePort, staticDir, pollIntervalSeconds: 3600, appConfig, configPath });
+        } finally {
+            process.stdout.write = originalWrite;
+        }
+
+        const startupLine = written.find((line) => line.includes('Project stores:'));
+        assert.ok(startupLine !== undefined, 'a startup line lists the store statuses');
+        assert.match(startupLine, /default \(ready\)/);
+        assert.match(startupLine, /team \(ready\)/);
+        assert.match(startupLine, /gone \(unavailable\)/);
+
+        const list = await httpJson(freePort, 'GET', '/api/stores');
+        assert.strictEqual(list.status, 200);
+        const byId = Object.fromEntries(list.json.map((s: { storeId: string; status: string }) => [s.storeId, s.status]));
+        assert.deepStrictEqual(byId, { default: 'ready', team: 'ready', gone: 'unavailable' });
+
+        // No auto-regeneration: nothing was written into the projects folder.
+        assert.deepStrictEqual(fs.readdirSync(projectsDir), []);
+
+        // A REST disconnect writes the temp config only.
+        const del = await httpJson(freePort, 'DELETE', '/api/stores/gone');
+        assert.strictEqual(del.status, 200);
+        const saved = JSON.parse(fs.readFileSync(configPath, 'utf8')) as { stores: Array<{ id: string }> };
+        assert.deepStrictEqual(saved.stores.map((s) => s.id), ['team']);
+        assert.strictEqual(hashFile(getConfigPath()), realConfigHash, 'the real config.json is unchanged');
+
+        // A config route writes the very same temp file.
+        const poll = await httpJson(freePort, 'PUT', '/api/config/polling', { seconds: 120 });
+        assert.strictEqual(poll.status, 200);
+        const after = JSON.parse(fs.readFileSync(configPath, 'utf8')) as { gitPollingIntervalSeconds?: number; stores: unknown[] };
+        assert.strictEqual(after.gitPollingIntervalSeconds, 120);
+        assert.strictEqual(after.stores.length, 1);
+        assert.strictEqual(hashFile(getConfigPath()), realConfigHash, 'the real config.json is still unchanged');
+    } finally {
+        process.stdout.write = originalWrite;
+        cleanup();
+    }
+});
+
+test('GET /api/projects/..%2Frepositories answers 404 on a running server', async () => {
+    const { storageDir, projectsDir, staticDir, cleanup } = makeTempDirs();
+    try {
+        const configPath = path.join(path.dirname(storageDir), 'config.json');
+        fs.writeFileSync(configPath, JSON.stringify({}));
+        const freePort = await getFreePort();
+        await startServer({
+            serverPort: freePort,
+            staticDir,
+            pollIntervalSeconds: 3600,
+            appConfig: makeAppConfig(storageDir, projectsDir),
+            configPath,
+        });
+        const res = await httpJson(freePort, 'GET', '/api/projects/..%2Frepositories');
+        assert.strictEqual(res.status, 404);
+    } finally {
+        cleanup();
+    }
 });

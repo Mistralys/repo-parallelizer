@@ -28,8 +28,10 @@ export interface ProjectWorkspace {
 }
 
 /**
- * Full project data stored in the per-project JSON file
- * at `{STORAGE_FOLDER}/projects/{id}.json`.
+ * Full project data. In the built-in default store it is the per-project JSON
+ * file at `{STORAGE_FOLDER}/projects/{id}.json`; folder stores persist it in
+ * their own layout. Persistence is delegated to the owning store backend
+ * through `ProjectManager` and the store registry.
  */
 export interface ProjectData {
     /** Unique kebab-case project identifier. */
@@ -97,6 +99,13 @@ export interface ProjectIndexEntry {
 
     /** Human-readable display name. */
     Name: string;
+
+    /**
+     * ID of the store owning the project (`default` for the built-in store).
+     * Set on entries returned by `ProjectManager.list()`; absent in the
+     * default store's persisted index.
+     */
+    StoreId?: string;
 }
 
 /**

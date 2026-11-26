@@ -2523,3 +2523,178 @@ input.notes-display-input {
     padding: 2px 4px;
     font: inherit;
 }
+
+/* --------------------------------------------------------------------------
+   Settings > Storage tab (settings-storage.js and the store-* dialogs)
+   -------------------------------------------------------------------------- */
+.storage-toolbar {
+    display: flex;
+    gap: 8px;
+    margin-bottom: 16px;
+}
+
+.storage-table-container {
+    overflow-x: auto;
+}
+
+.store-path-cell {
+    word-break: break-all;
+    font-family: var(--font-mono, monospace);
+    font-size: var(--font-size-xs);
+}
+
+.store-actions-cell {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+}
+
+.store-row--default td {
+    background: var(--color-bg);
+}
+
+.store-status-badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 8px;
+    margin-left: 4px;
+    font-size: var(--font-size-xs);
+    font-weight: 500;
+    border-radius: 9999px;
+    white-space: nowrap;
+    color: var(--badge-clean);
+    background: var(--badge-clean-bg);
+}
+
+.store-status-badge--unavailable,
+.store-status-badge--invalid-marker,
+.store-status-badge--unsupported-version,
+.store-status-badge--path-conflict,
+.store-status-badge--unresolvable,
+.store-status-badge--blocked-id-conflict,
+.store-status-badge--blocked-url-conflict,
+.store-status-badge--dangling {
+    color: var(--badge-error);
+    background: var(--badge-error-bg);
+}
+
+.store-status-badge--read-only,
+.store-status-badge--create {
+    color: var(--badge-modified);
+    background: var(--badge-modified-bg);
+}
+
+.store-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 10px 14px;
+    margin-bottom: 12px;
+    border-radius: var(--border-radius);
+    background: var(--color-warning-light);
+    border: 1px solid var(--color-warning);
+    font-size: var(--font-size-sm);
+}
+
+.store-problems {
+    margin-top: 16px;
+}
+
+.store-problem-list {
+    padding-left: 20px;
+    font-size: var(--font-size-sm);
+}
+
+.store-alias-panel {
+    padding: 8px 0;
+}
+
+.store-alias-add {
+    margin-top: 8px;
+}
+
+.store-alias-row--dangling td {
+    background: var(--color-danger-light);
+}
+
+.store-trust-warning {
+    margin: 12px 0;
+    padding: 10px 14px;
+    border-radius: var(--border-radius);
+    background: var(--color-warning-light);
+    border: 1px solid var(--color-warning);
+    font-size: var(--font-size-sm);
+}
+
+.store-trust-warning-ack {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-weight: 600;
+}
+
+.store-preview {
+    margin: 12px 0;
+    font-size: var(--font-size-sm);
+}
+
+.store-preview-project {
+    margin: 8px 0;
+    padding: 8px 12px;
+    border: 1px solid var(--color-border-light);
+    border-radius: var(--border-radius);
+}
+
+.store-preview-project-title,
+.store-preview-list-title {
+    font-weight: 600;
+    margin: 4px 0;
+}
+
+.store-preview-list {
+    margin: 0 0 4px;
+    padding-left: 20px;
+}
+
+.modal--wide {
+    max-width: 960px;
+    min-width: 720px;
+    max-height: 90vh;
+    overflow-y: auto;
+}
+
+.store-resolution {
+    display: flex;
+    gap: 4px;
+}
+
+.store-resolution-explanation {
+    margin: 4px 0 0;
+}
+
+/* ---- Project stores: dashboard badge and project Storage section ---- */
+.project-store-badge {
+    display: inline-block;
+    margin-left: 0.5rem;
+    padding: 0 0.5rem;
+    border-radius: 999px;
+    font-size: 0.75rem;
+    border: 1px solid var(--color-border);
+}
+
+.project-storage-section {
+    margin-bottom: 1rem;
+}
+
+.project-storage-move {
+    display: flex;
+    gap: 0.5rem;
+    align-items: center;
+    margin: 0.5rem 0;
+}
+
+.project-storage-link {
+    display: inline-block;
+    margin-top: 0.25rem;
+}

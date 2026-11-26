@@ -92,6 +92,8 @@ export class ProjectOrchestrator {
      * @throws {Error} If no project with the given ID exists.
      * @throws {Error} If the computed project path is not under `projectsFolder`
      *   (path-traversal guard).
+     * @throws {StoreUnavailableError|StoreReadOnlyError} If the project's store
+     *   cannot take a write; thrown before anything is removed.
      */
     deleteProject(projectId: string): void {
         const project = this.projectManager.getById(projectId);
@@ -100,6 +102,10 @@ export class ProjectOrchestrator {
                 `Cannot delete project: project with ID "${projectId}" does not exist.`
             );
         }
+
+        // Guards-before-write: the folder removal below is irreversible, so a
+        // read-only or unavailable store must be rejected first.
+        this.projectManager.assertWritable(projectId);
 
         const projectFolder = this.projectFolder(projectId);
         const resolvedProjectFolder = path.resolve(projectFolder);

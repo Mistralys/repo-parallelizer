@@ -172,7 +172,7 @@ function buildFileTable(projectId, files, openEditor, onRefresh) {
                 'This cannot be undone.',
             );
             try {
-                await api.projects.customFiles.delete(projectId, file.id);
+                await api.projects.customFiles.remove(projectId, file.id);
             } catch (err) {
                 showToast(err.message || 'Failed to delete custom file.', 'error');
                 throw err;

@@ -1,5 +1,5 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { extractParams, sendError } from './requestUtils.js';
+import { errorStatus, extractParams, sendError } from './requestUtils.js';
 import type { ErrorLogManager } from '../error-log/error-log.manager.js';
 
 /** Handler function signature used for all registered routes. */
@@ -28,7 +28,13 @@ interface RouteEntry {
  *  - No path match at all          → 404 JSON.
  *
  * Optionally supply an {@link ErrorLogManager} via {@link Router.setErrorLogManager}
- * to capture unhandled handler rejections in the error log.
+ * to capture unhandled handler failures in the error log.
+ *
+ * Safety net: a handler that throws (synchronously or by rejecting) without
+ * having written a response is answered by the router with
+ * `errorStatus(err, 500)`. The message is exposed as the body only for
+ * 404/409; any other status gets the fixed `Internal server error.`.
+ * A response that was already started or ended is never written again.
  *
  * **Public methods:**
  * - {@link Router.get}, {@link Router.post}, {@link Router.put}, {@link Router.delete} — register route handlers.
@@ -44,8 +50,7 @@ export class Router {
      *
      * When set, any unhandled rejection from a route handler is appended to the
      * error log with `source: 'route-handler'` and `operation` set to the
-     * request URL. The existing behavior of not sending an additional error
-     * response to the client is preserved.
+     * request URL.
      */
     setErrorLogManager(manager: ErrorLogManager): void {
         this.errorLogManager = manager;
@@ -110,22 +115,16 @@ export class Router {
             }
 
             if (entry.method === method) {
-                // Full match: invoke the handler.
-                void Promise.resolve(entry.handler(req, res, params)).catch((err: unknown) => {
-                    // Handlers are responsible for writing their own error
-                    // responses — the router does not send an additional one.
-                    // If an ErrorLogManager is attached, record the rejection.
-                    if (this.errorLogManager !== undefined) {
-                        const error = err instanceof Error ? err : undefined;
-                        this.errorLogManager.append({
-                            Severity: 'error',
-                            Source: 'route-handler',
-                            Operation: url,
-                            Context: {},
-                            Message: error?.message ?? String(err),
-                            Details: error?.stack,
-                        });
-                    }
+                // Full match: invoke the handler. A synchronous throw is
+                // joined to the rejection path so both reach the same net.
+                let outcome: void | Promise<void>;
+                try {
+                    outcome = entry.handler(req, res, params);
+                } catch (err) {
+                    outcome = Promise.reject(err);
+                }
+                void Promise.resolve(outcome).catch((err: unknown) => {
+                    this.handleUncaught(err, url, res);
                 });
                 return;
             }
@@ -143,5 +142,42 @@ export class Router {
 
         // No path match at all → 404.
         sendError(res, 404, `Cannot ${method} ${url}`);
+    }
+
+    /**
+     * Logs a handler failure and, if the handler has not responded yet,
+     * answers the request. Never throws.
+     */
+    private handleUncaught(err: unknown, url: string, res: ServerResponse): void {
+        if (this.errorLogManager !== undefined) {
+            try {
+                const error = err instanceof Error ? err : undefined;
+                this.errorLogManager.append({
+                    Severity: 'error',
+                    Source: 'route-handler',
+                    Operation: url,
+                    Context: {},
+                    Message: error?.message ?? String(err),
+                    Details: error?.stack,
+                });
+            } catch {
+                // Logging must never prevent the response below.
+            }
+        }
+
+        if (res.headersSent || res.writableEnded) {
+            return;
+        }
+
+        const status = errorStatus(err, 500);
+        const message =
+            (status === 404 || status === 409) && err instanceof Error
+                ? err.message
+                : 'Internal server error.';
+        try {
+            sendError(res, status, message);
+        } catch {
+            // The connection may be gone; nothing more can be done.
+        }
     }
 }

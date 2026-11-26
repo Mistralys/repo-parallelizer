@@ -12,6 +12,8 @@ import {
     type RegenerateCliDeps,
 } from '../cli/regenerate.js';
 import { EXIT_OK, EXIT_ERROR, EXIT_SYNC_FAILED } from '../cli/file-command-helpers.js';
+import { NotFoundError } from '../errors.js';
+import type { StoreRegenerateResult } from '../orchestration/store-materialize-orchestrator.js';
 import { createTempDirTracker, makeTestConfig } from './test-helpers.js';
 
 const makeTempDir = createTempDirTracker('paralizer-cli-regenerate-test-');
@@ -21,6 +23,7 @@ interface Harness {
     stdout: () => string;
     stderr: () => string;
     calls: string[];
+    storeCalls: string[];
     storageSnapshot: () => string;
     workspaceFile: (project: string, ws: string, name: string) => string;
 }
@@ -39,7 +42,7 @@ function snapshotDir(dir: string): string {
 }
 
 /** Two projects (each gets a default STABLE workspace; DEV is added); `failOn` makes the real regeneration throw for "project/ws". */
-function makeHarness(failOn: string[] = []): Harness {
+function makeHarness(failOn: string[] = [], storeResult?: StoreRegenerateResult): Harness {
     const base = makeTempDir();
     const config = makeTestConfig(base);
     initializeStorage(config);
@@ -55,6 +58,7 @@ function makeHarness(failOn: string[] = []): Harness {
     const real = new WorkspaceArtifactsOrchestrator(config, projectManager, repoManager);
 
     const calls: string[] = [];
+    const storeCalls: string[] = [];
     let out = '';
     let err = '';
     const deps: RegenerateCliDeps = {
@@ -66,6 +70,13 @@ function makeHarness(failOn: string[] = []): Harness {
                 real.regenerateWorkspace(p, w);
             },
         },
+        storeRegenerator: {
+            regenerateStore: (storeId) => {
+                storeCalls.push(storeId);
+                if (storeId === 'unknown') throw new NotFoundError('Store "unknown" does not exist.');
+                return storeResult ?? { projects: [] };
+            },
+        },
         out: (t) => { out += t; },
         err: (t) => { err += t; },
     };
@@ -74,6 +85,7 @@ function makeHarness(failOn: string[] = []): Harness {
         stdout: () => out,
         stderr: () => err,
         calls,
+        storeCalls,
         storageSnapshot: () => snapshotDir(config.storageFolder),
         workspaceFile: (p, w, n) => path.join(config.projectsFolder, p, w, n),
     };
@@ -131,4 +143,51 @@ test('T-12: regenerate writes no stored project data', async () => {
     const before = h.storageSnapshot();
     assert.strictEqual(await h.run(), EXIT_OK);
     assert.strictEqual(h.storageSnapshot(), before);
+});
+
+test('project and workspace regeneration never call the store regenerator', async () => {
+    const h = makeHarness();
+    assert.strictEqual(await h.run(), EXIT_OK);
+    assert.strictEqual(await h.run('alpha'), EXIT_OK);
+    assert.strictEqual(await h.run('alpha', '--workspace', 'DEV'), EXIT_OK);
+    assert.deepStrictEqual(h.storeCalls, []);
+});
+
+test('--store regenerates through the store regenerator only and prints one line per workspace', async () => {
+    const h = makeHarness([], {
+        projects: [{ projectId: 'team-proj', refreshed: ['DEV', 'STABLE'], failed: [] }],
+    });
+    assert.strictEqual(await h.run('--store', 'team'), EXIT_OK);
+    assert.deepStrictEqual(h.storeCalls, ['team']);
+    assert.deepStrictEqual(h.calls, []);
+    assert.deepStrictEqual(h.stdout().trim().split('\n'), ['team-proj/DEV: ok', 'team-proj/STABLE: ok']);
+});
+
+test('--store: an empty store reports nothing to regenerate; failures exit 2; an unknown store exits 1', async () => {
+    const empty = makeHarness();
+    assert.strictEqual(await empty.run('--store', 'team'), EXIT_OK);
+    assert.match(empty.stdout(), /No workspaces to regenerate/);
+
+    const failing = makeHarness([], {
+        projects: [
+            { projectId: 'a', refreshed: ['DEV'], failed: [{ workspaceId: 'STABLE', error: 'boom' }] },
+            { projectId: 'b', refreshed: [], failed: [{ workspaceId: '*', error: 'unreadable' }] },
+        ],
+    });
+    assert.strictEqual(await failing.run('--store', 'team'), EXIT_SYNC_FAILED);
+    const lines = failing.stdout().trim().split('\n');
+    assert.deepStrictEqual(lines, ['a/DEV: ok', 'a/STABLE: failed: boom', 'b/*: failed: unreadable']);
+
+    const unknown = makeHarness();
+    assert.strictEqual(await unknown.run('--store', 'unknown'), EXIT_ERROR);
+    assert.match(unknown.stderr(), /does not exist/);
+});
+
+test('--store combined with a project ID or --workspace exits 1 without regenerating', async () => {
+    const h = makeHarness();
+    assert.strictEqual(await h.run('--store', 'team', 'alpha'), EXIT_ERROR);
+    assert.strictEqual(await h.run('--store', 'team', '--workspace', 'DEV'), EXIT_ERROR);
+    assert.deepStrictEqual(h.storeCalls, []);
+    assert.deepStrictEqual(h.calls, []);
+    assert.match(h.stderr(), /--store cannot be combined/);
 });

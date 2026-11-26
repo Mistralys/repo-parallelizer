@@ -42,6 +42,12 @@ function debounce(fn, wait) {
 /** @type {import('../router.js').Router|null} */
 let _router = null;
 
+/** The built-in store's ID (mirrors `DEFAULT_STORE_ID` in `src/models/store/store.types.ts`). */
+const DEFAULT_STORE_ID = 'default';
+
+/** Store list of the current render; empty when `api.stores.list()` failed. @type {Object[]} */
+let _stores = [];
+
 /**
  * Inject the router instance so the dashboard can call `router.navigate()`.
  * Called from app.js before the router starts.
@@ -63,9 +69,11 @@ export function setRouter(router) {
  *           Description?: string, description?: string,
  *           Repositories?: Array }} project
  * @param {number} workspaceCount
+ * @param {Object[]} [stores] - Store list; a store badge is shown only when
+ *   more than one store exists.
  * @returns {HTMLElement}
  */
-function buildProjectCard(project, workspaceCount) {
+function buildProjectCard(project, workspaceCount, stores = []) {
     // The backend may use either capitalised or lowercase keys — normalise.
     const id          = project.Id          || project.id          || '';
     const name        = project.Name        || project.name        || id;
@@ -98,6 +106,15 @@ function buildProjectCard(project, workspaceCount) {
 
     header.appendChild(titleLink);
     header.appendChild(projectId);
+    if (stores.length > 1) {
+        const storeId = project.StoreId || project.storeId || DEFAULT_STORE_ID;
+        const store = stores.find((s) => s.storeId === storeId);
+        const badge = document.createElement('span');
+        badge.className = 'project-store-badge';
+        badge.dataset.storeId = storeId;
+        badge.textContent = store?.name || storeId;
+        header.appendChild(badge);
+    }
     card.appendChild(header);
 
     // Optional description
@@ -322,9 +339,11 @@ async function buildFilterToolbar(initialState, onFilterChange) {
  * re-render the project list.
  *
  * @param {function(): void} onSuccess
+ * @param {Object[]} [stores] - Store list; the store select appears only when
+ *   at least one writable folder store is connected.
  * @returns {HTMLElement}
  */
-function buildCreateProjectSection(onSuccess) {
+function buildCreateProjectSection(onSuccess, stores = []) {
     const section = document.createElement('section');
     section.className = 'create-project-section';
 
@@ -362,6 +381,18 @@ function buildCreateProjectSection(onSuccess) {
         rows: 2,
     });
     form.appendChild(descField);
+
+    // Store select — only when a writable folder store is connected.
+    const folderStores = stores.filter((s) => s.kind !== 'default' && s.storeId !== DEFAULT_STORE_ID && s.status === 'ready');
+    if (folderStores.length > 0) {
+        form.appendChild(createFormField('Store', 'select', 'storeId', {
+            choices: [
+                { value: DEFAULT_STORE_ID, label: 'Default' },
+                ...folderStores.map((s) => ({ value: s.storeId, label: `${s.name || s.storeId} (${s.storeId})` })),
+            ],
+            value: DEFAULT_STORE_ID,
+        }));
+    }
 
     // Action row
     const actions = document.createElement('div');
@@ -409,11 +440,14 @@ function buildCreateProjectSection(onSuccess) {
         const name        = form.querySelector('[name="name"]').value.trim();
         const description = form.querySelector('[name="description"]').value.trim();
 
+        const storeInput = form.querySelector('[name="storeId"]');
+        const storeId = storeInput && storeInput.value !== DEFAULT_STORE_ID ? storeInput.value : undefined;
+
         submitBtn.disabled = true;
         submitBtn.textContent = 'Creating…';
 
         try {
-            await api.projects.create({ name, description: description || undefined });
+            await api.projects.create({ name, description: description || undefined, storeId });
             showToast(`Project "${name}" created successfully.`, 'success');
             form.reset();
             formWrapper.hidden = true;
@@ -558,6 +592,7 @@ export function applyFiltersAndSort(filterState, allProjects) {
  *   non-empty. Used to choose the correct empty-state message.
  */
 function renderProjectGrid(listContainer, filtered, hasAnyProjects) {
+    const stores = _stores;
     clearElement(listContainer);
 
     if (filtered.length === 0) {
@@ -576,7 +611,7 @@ function renderProjectGrid(listContainer, filtered, hasAnyProjects) {
     grid.className = 'project-grid';
 
     filtered.forEach(({ fullProject, wsCount }) => {
-        grid.appendChild(buildProjectCard(fullProject, wsCount));
+        grid.appendChild(buildProjectCard(fullProject, wsCount, stores));
     });
 
     listContainer.appendChild(grid);
@@ -705,11 +740,13 @@ export async function renderDashboard(container, _params) {
     // -----------------------------------------------------------------------
     // Create Project section
     // -----------------------------------------------------------------------
+    _stores = await api.stores.list().catch(() => []);
+    if (!Array.isArray(_stores)) _stores = [];
     const createSection = buildCreateProjectSection(() => {
         // Re-fetch all project data from the API and re-apply the current
         // filter/sort state so newly created projects appear immediately.
         renderProjectList(listContainer, filterState);
-    });
+    }, _stores);
     container.appendChild(createSection);
 
     // -----------------------------------------------------------------------

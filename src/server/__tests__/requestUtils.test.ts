@@ -7,7 +7,18 @@ import {
     sendJson,
     sendError,
     extractParams,
+    errorStatus,
+    readStringField,
 } from '../requestUtils.js';
+import {
+    NotFoundError,
+    ConflictError,
+    StoreUnavailableError,
+    StoreReadOnlyError,
+    StoreConflictError,
+} from '../../errors.js';
+import { SyncPreconditionError, PendingChangesError } from '../../orchestration/repository-info-sync.js';
+import { MainFolderPreconditionError } from '../../orchestration/repository-main-folder.js';
 import { mockResponse, type MockResponse } from './helpers/mock-http.js';
 
 // ---------------------------------------------------------------------------
@@ -222,4 +233,84 @@ test('extractParams: handles root path match', () => {
 
 test('extractParams: returns null when root vs non-root', () => {
     assert.strictEqual(extractParams('/', '/repos'), null);
+});
+
+// ---------------------------------------------------------------------------
+// errorStatus
+// ---------------------------------------------------------------------------
+
+test('errorStatus: NotFoundError maps to 404', () => {
+    assert.equal(errorStatus(new NotFoundError('x'), 400), 404);
+});
+
+test('errorStatus: Store*Error classes are ConflictErrors and map to 409', () => {
+    for (const err of [new StoreUnavailableError('x'), new StoreReadOnlyError('x'), new StoreConflictError('x')]) {
+        assert.ok(err instanceof ConflictError);
+        assert.equal(errorStatus(err, 400), 409);
+    }
+});
+
+test('errorStatus: ConflictError and re-parented precondition errors map to 409', () => {
+    assert.equal(errorStatus(new ConflictError('x'), 400), 409);
+    assert.equal(errorStatus(new SyncPreconditionError('x'), 400), 409);
+    assert.equal(errorStatus(new PendingChangesError('x'), 400), 409);
+    assert.equal(errorStatus(new MainFolderPreconditionError('x'), 400), 409);
+});
+
+test('errorStatus: other errors and non-errors map to the fallback', () => {
+    assert.equal(errorStatus(new Error('x'), 400), 400);
+    assert.equal(errorStatus('boom', 500), 500);
+});
+
+test('ConflictError: re-parented errors keep their specific class', () => {
+    const err = new PendingChangesError('x');
+    assert.ok(err instanceof ConflictError);
+    assert.ok(err instanceof PendingChangesError);
+    assert.ok(!(err instanceof SyncPreconditionError));
+});
+
+// ---------------------------------------------------------------------------
+// readStringField
+// ---------------------------------------------------------------------------
+
+test('readStringField: returns the value for a valid body', async () => {
+    const mock = mockResponse();
+    const value = await readStringField(mockRequest([Buffer.from('{"text":"hi"}')]), mock.res, 'text');
+    assert.equal(value, 'hi');
+    assert.equal(mock.statusCode, undefined);
+});
+
+test('readStringField: invalid JSON -> 400 with parser message', async () => {
+    const mock = mockResponse();
+    const value = await readStringField(mockRequest([Buffer.from('{nope')]), mock.res, 'text');
+    assert.equal(value, undefined);
+    assert.equal(mock.statusCode, 400);
+    assert.match(JSON.parse(mock.body).error, /^Invalid JSON body/);
+});
+
+test('readStringField: non-object body -> 400', async () => {
+    const mock = mockResponse();
+    const value = await readStringField(mockRequest([Buffer.from('[1]')]), mock.res, 'text');
+    assert.equal(value, undefined);
+    assert.equal(mock.statusCode, 400);
+    assert.equal(JSON.parse(mock.body).error, 'Request body must be a JSON object.');
+});
+
+test('readStringField: missing or non-string field -> 400', async () => {
+    for (const raw of ['{}', '{"text":5}']) {
+        const mock = mockResponse();
+        const value = await readStringField(mockRequest([Buffer.from(raw)]), mock.res, 'text');
+        assert.equal(value, undefined);
+        assert.equal(mock.statusCode, 400);
+        assert.equal(JSON.parse(mock.body).error, 'Missing required field: text (string).');
+    }
+});
+
+test('mockResponse: sets headersSent and writableEnded', () => {
+    const mock = mockResponse();
+    assert.equal(mock.res.headersSent, false);
+    assert.equal(mock.res.writableEnded, false);
+    sendJson(mock.res, 200, {});
+    assert.equal(mock.res.headersSent, true);
+    assert.equal(mock.res.writableEnded, true);
 });

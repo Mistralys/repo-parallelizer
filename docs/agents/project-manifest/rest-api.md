@@ -4,6 +4,20 @@ All endpoints are served by the built-in HTTP server on `serverPort` (default `4
 
 ---
 
+## Request Guard (all endpoints)
+
+Every request, including static files, passes `checkLocalRequest()` (`src/server/request-guard.ts`) before routing:
+
+| Status | Condition |
+|---|---|
+| 403 | `Host` is not `127.0.0.1:{port}` or `localhost:{port}`. |
+| 403 | POST/PUT/DELETE/PATCH carries a foreign or `null` `Origin` header. |
+| 415 | POST/PUT/DELETE/PATCH without `Content-Type: application/json` (even without a body). |
+
+The GUI client always sends JSON, so it is unaffected; scripts calling the API must send the JSON content type.
+
+---
+
 ## Repositories
 
 | Method | Path | Success | Error Codes | Description |
@@ -161,9 +175,11 @@ Every handler maps errors thrown by the orchestrator onto HTTP status codes thro
 |---|---|
 | Body validation failure (checked before calling the orchestrator) | 400 |
 | `NotFoundError` (unknown repository ID) | 404 |
-| `PendingChangesError` / `SyncPreconditionError` / `MainFolderPreconditionError` | 409 |
+| `PendingChangesError` / `SyncPreconditionError` / `MainFolderPreconditionError` (all extend `ConflictError`; any `ConflictError` maps to 409 via `errorStatus()`) | 409 |
 | `RemoteOperationError` / `MainFolderGitError` | 502 — message is always credential-stripped |
 | anything else | 500 (generic message) |
+
+> **Store errors:** `StoreUnavailableError` and `StoreReadOnlyError` (both `ConflictError`) surface as 409 with the message as body, from any route. `Router.handle()` also answers an otherwise-unanswered handler failure: 404/409 carry the message, anything else gets the fixed `Internal server error.` body. `DELETE /api/projects/:id` maps `getById` and `remove` failures through `errorStatus()` (unknown ID stays 404); `DELETE /api/repositories/:id` maps a `StoreReadOnlyError` from the project cascade to 409.
 
 ### Request Body Validation
 
@@ -275,15 +291,41 @@ Repository-level custom files (Milestone 2) — small per-repository files such 
 
 ---
 
+## Project Stores (`/api/stores`)
+
+Project store lifecycle, review, repository aliases, materialize and store-wide regeneration (Milestone 2). Routes are thin adapters over `StoreOrchestrator` and `StoreMaterializeOrchestrator`; configuration persistence happens in the shared `StoreRegistry`, which holds the server's single resolved `configPath`. Error body is `{ error }`. Validation errors are 400, an unknown store 404, and any `Store*Error` (`ConflictError` family) 409 via `errorStatus()`.
+
+| Method | Path | Success | Error Codes | Description |
+|---|---|---|---|---|
+| `GET` | `/api/stores` | 200 | — | List all stores (built-in default store first) with status. |
+| `POST` | `/api/stores/preview` | 200 | 400 | Preview a folder as a store without registering it. Body: `{ path }`. |
+| `POST` | `/api/stores/create` | 201 | 400, 409 | Create and register a new folder store. Body: `{ path, id, name, description? }`. A duplicate `name` is accepted. |
+| `POST` | `/api/stores/connect` | 201 | 400, 409 | Connect an existing folder store. Body: `{ path, trustAcknowledged }`. Trust-gated, see below. |
+| `PUT` | `/api/stores/:id` | 200 | 400, 404, 409 | Edit a store. Body: any of `{ name?, description?, path? }` (at least one; empty `description` clears it; length/type validated, 400). |
+| `DELETE` | `/api/stores/:id` | 200 | 404, 409 | Disconnect a store (registration only; the folder is left untouched). Response carries the vanished project IDs and the left-untouched notice. |
+| `GET` | `/api/stores/:id/aliases` | 200 | 404 | List repository aliases of the store. |
+| `PUT` | `/api/stores/:id/aliases/:storeRepositoryId` | 200 | 400, 404 | Map a store repository ID to a local repository. Body: `{ localId }` (string, else 400). |
+| `DELETE` | `/api/stores/:id/aliases/:storeRepositoryId` | 200 | 404 | Remove an alias. |
+| `POST` | `/api/stores/:id/refresh` | 200 | 404, 409 | Re-read the store from disk and report changes. |
+| `POST` | `/api/stores/:id/acknowledge` | 200 | 404, 409 | Acknowledge the store's current content as reviewed. |
+| `GET` | `/api/stores/:id/materialize` | 200 | 404, 409 | Materialize preview: classify each store project's repository references against local repositories. |
+| `POST` | `/api/stores/:id/materialize` | 200 | 400, 404, 409 | Apply materialize. Body: `{ resolutions? }` (array, else 400; element shape is not validated at the route, the orchestrator tolerates malformed entries). |
+| `POST` | `/api/stores/:id/regenerate` | 200 | 404, 409 | Regenerate workspace artefacts of every project in the store. |
+
+**Trust gate:** the server has no authentication and binds to `127.0.0.1`, so `POST /api/stores/connect` enforces trust from request content. Without `trustAcknowledged: true` it answers 400 with `{ error, trustWarning, preview }` (`trustWarning` is `STORE_TRUST_WARNING`; `preview` is `null` when the folder cannot be previewed) and registers nothing. Success statuses: create and connect 201, everything else 200.
+
+> **Known gap:** materialize preview/apply and regenerate for an unavailable store currently answer an empty 200 rather than 409 `StoreUnavailableError` (orchestrator behaviour); a client cannot tell "nothing to do" from "store missing".
+
 ## Projects
 
 | Method | Path | Success | Error Codes | Description |
 |---|---|---|---|---|
-| `GET` | `/api/projects` | 200 | — | List all projects (index entries). |
-| `GET` | `/api/projects/:id` | 200 | 404 | Get full project data by ID. Response includes an optional `LastActivity?: string` field (ISO 8601) when the project has recorded git activity via the polling layer; absent on projects that have never been polled. |
-| `POST` | `/api/projects` | 201 | 400 | Create a new project. Body: `{ name, repositoryIds, description?, id? }`. |
+| `GET` | `/api/projects` | 200 | — | List all projects (index entries, each carrying `StoreId`). |
+| `GET` | `/api/projects/:id` | 200 | 404 | Get full project data by ID. Response includes a `StoreId` field (owning store, from `getStoreIdOf()`; not part of `ProjectData`) and includes an optional `LastActivity?: string` field (ISO 8601) when the project has recorded git activity via the polling layer; absent on projects that have never been polled. |
+| `POST` | `/api/projects` | 201 | 400 | Create a new project. Body: `{ name, repositoryIds, description?, id?, storeId? }`; `storeId` (non-empty string, else 400) selects the target store, default store otherwise. An orphaned workspace folder for the ID is rejected with 400 (also on rename). |
 | `PUT` | `/api/projects/:id` | 200 | 400, 404 | Update project metadata. Body: `{ Name?, Description? }`. 400 when body is not a valid JSON object or contains no recognized updatable fields. Best-effort regenerates every workspace's artefact set (see **Artefact Reconciliation** above). |
 | `PUT` | `/api/projects/:id/rename` | 200 | 400, 404 | Rename project (change ID). Body: `{ newId }`. Regenerates every workspace's `.code-workspace`/index-file artefact set under the new project ID and removes it under the old one (best-effort — see **Artefact reconciliation** below). |
+| `PUT` | `/api/projects/:id/store` | 200 | 400, 404, 409 | Move the project to another store without regenerating artefacts. Body: `{ storeId }` (non-empty string). Response: project data plus `StoreId`. |
 | `DELETE` | `/api/projects/:id` | 204 | 404 | Delete project data record. Does not remove workspace folders or clone directories from disk. Best-effort removes each workspace's `.code-workspace`/index-file artefact set (see **Artefact reconciliation** below). |
 | `POST` | `/api/projects/:id/repositories` | 200 | 400, 404 | Add repository to project. Body: `{ repositoryId }`. Best-effort regenerates every workspace's artefact set so the new repository appears in each generated index (see **Artefact reconciliation** below). |
 | `DELETE` | `/api/projects/:id/repositories/:repoId` | 204 | 404, 500 | Unlink a repository from one project via `RepositoryOrchestrator.removeRepositoryFromProject()` (see **Repository unlink delegation** below) — deletes the repository's clone folder from every workspace under a two-layer path-traversal guard, updates the project's data record, and emits an `unlink-repository` audit entry, before best-effort regenerating every workspace's artefact set so the removed repository disappears from each generated index (see **Artefact reconciliation** below). 404 for an unknown project or a repository not listed on the project (checked before the orchestrator is called, no mutation in either case); 500 if the orchestrator's path guard rejects a clone path. |

@@ -2,6 +2,7 @@
 // and never constructed inside this module, so no runtime import is needed.
 import type { ProjectManager } from '../project/project.manager.js';
 import { isValidWorkspaceId } from '../../utils/slug.js';
+import { hasOwnKey, getOwn } from '../../utils/own-property.js';
 import { NotFoundError } from '../../errors.js';
 import { STABLE_WORKSPACE_ID } from './workspace.types.js';
 import type { WorkspaceInfo } from './workspace.types.js';
@@ -77,7 +78,7 @@ export class WorkspaceManager {
                 `Cannot get workspace: project with ID "${projectId}" does not exist.`
             );
         }
-        const ws = project.Workspaces[workspaceId];
+        const ws = getOwn(project.Workspaces, workspaceId);
         if (!ws) {
             return undefined;
         }
@@ -116,7 +117,7 @@ export class WorkspaceManager {
             );
         }
 
-        if (workspaceId in project.Workspaces) {
+        if (hasOwnKey(project.Workspaces, workspaceId)) {
             throw new Error(
                 `A workspace with ID "${workspaceId}" already exists in project "${projectId}".`
             );
@@ -156,18 +157,21 @@ export class WorkspaceManager {
             );
         }
 
-        if (!(workspaceId in project.Workspaces)) {
+        if (!hasOwnKey(project.Workspaces, workspaceId)) {
             throw new NotFoundError(
                 `Cannot update: workspace "${workspaceId}" does not exist in project "${projectId}".`
             );
         }
 
-        const dateModified = this.now();
-        const updated = this.projectManager.updateWorkspace(projectId, workspaceId, {
-            Description: changes.Description,
-            Notes: changes.Notes,
-            DateModified: dateModified,
-        });
+        // A Notes-only change is machine-local for folder-store projects and
+        // must not bump any DateModified: it takes the explicit Notes operation.
+        const updated = changes.Notes !== undefined && changes.Description === undefined
+            ? this.projectManager.setWorkspaceNotes(projectId, workspaceId, changes.Notes)
+            : this.projectManager.updateWorkspace(projectId, workspaceId, {
+                Description: changes.Description,
+                Notes: changes.Notes,
+                DateModified: this.now(),
+            });
 
         const ws = updated.Workspaces[workspaceId];
         return {
@@ -216,13 +220,13 @@ export class WorkspaceManager {
             );
         }
 
-        if (!(oldId in project.Workspaces)) {
+        if (!hasOwnKey(project.Workspaces, oldId)) {
             throw new NotFoundError(
                 `Cannot rename: workspace "${oldId}" does not exist in project "${projectId}".`
             );
         }
 
-        if (newId in project.Workspaces) {
+        if (hasOwnKey(project.Workspaces, newId)) {
             throw new Error(
                 `Cannot rename: a workspace with ID "${newId}" already exists in project "${projectId}".`
             );
@@ -264,7 +268,7 @@ export class WorkspaceManager {
             );
         }
 
-        if (!(workspaceId in project.Workspaces)) {
+        if (!hasOwnKey(project.Workspaces, workspaceId)) {
             throw new NotFoundError(
                 `Cannot remove: workspace "${workspaceId}" does not exist in project "${projectId}".`
             );

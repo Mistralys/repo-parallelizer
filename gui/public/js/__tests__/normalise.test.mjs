@@ -9,7 +9,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
-const { normaliseRepo, normaliseWorkspace, normaliseNotesResponse } = await import('../utils/normalise.js');
+const { normaliseRepo, normaliseProject, normaliseWorkspace, normaliseNotesResponse } = await import('../utils/normalise.js');
 
 // ─── normaliseRepo — infoSync field ──────────────────────────────────────────
 
@@ -268,4 +268,37 @@ test('normaliseRepo: existing fields still work when Description is present', ()
     assert.strictEqual(result.description, 'A useful repository.');
     assert.strictEqual(result.credentialId, 'cred-abc');
     assert.strictEqual(result.LastRefreshedAt, '2026-01-01T00:00:00Z');
+});
+
+// ─── normaliseProject — store, roles and custom files ───────────────────────
+
+test('normaliseProject: maps StoreId, RepositoryRoles and CustomFiles', () => {
+    const roles = { a: 'Backend' };
+    const files = [{ Id: 'f1' }];
+    const r = normaliseProject({ Id: 'p', Name: 'P', StoreId: 's1', RepositoryRoles: roles, CustomFiles: files });
+    assert.equal(r.storeId, 's1');
+    assert.deepEqual(r.repositoryRoles, { a: 'Backend' });
+    assert.notStrictEqual(r.repositoryRoles, roles);
+    assert.deepEqual(r.customFiles, files);
+});
+
+test('normaliseProject: accepts camelCase keys', () => {
+    const r = normaliseProject({ id: 'p', storeId: 's2', repositoryRoles: { b: 'x' }, customFiles: [{ id: '1' }] });
+    assert.equal(r.storeId, 's2');
+    assert.deepEqual(r.repositoryRoles, { b: 'x' });
+    assert.equal(r.customFiles.length, 1);
+});
+
+test('normaliseProject: defaults when absent or malformed', () => {
+    for (const input of [{ Id: 'p' }, { Id: 'p', RepositoryRoles: [], CustomFiles: 'x' }, { Id: 'p', RepositoryRoles: null }]) {
+        const r = normaliseProject(input);
+        assert.equal(r.storeId, '');
+        assert.deepEqual(r.repositoryRoles, {});
+        assert.deepEqual(r.customFiles, []);
+    }
+});
+
+test('normaliseProject: existing fields unchanged', () => {
+    const r = normaliseProject({ Id: 'p', Name: 'N', Description: 'D', Repositories: ['a'] });
+    assert.deepEqual([r.id, r.name, r.description, r.repositories], ['p', 'N', 'D', ['a']]);
 });

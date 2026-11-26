@@ -50,6 +50,8 @@ function mount(files) {
     return section;
 }
 
+api.projects.customFiles.remove = async (pid, fid) => { calls.push({ op: 'remove', pid, fid }); };
+
 const tick = () => new Promise((r) => setTimeout(r, 0));
 
 test('normaliseCustomFile accepts PascalCase and camelCase', () => {
@@ -201,5 +203,18 @@ test('dirty indicator appears after an edit', () => {
     label.value = 'changed';
     label.dispatchEvent(new window.Event('input', { bubbles: true }));
     assert.equal(ind.hidden, false);
+    s.remove();
+});
+
+test('confirming a file delete calls customFiles.remove(projectId, fileId)', async () => {
+    calls.length = 0;
+    const s = mount([{ Id: 'f9', Directory: '', FileName: 'a.md', Label: 'Alpha', Description: '', Content: '', ListInAgents: false }]);
+    s.querySelector('button[aria-label="Delete Alpha"]').click();
+    await tick();
+    const confirmBtn = [...document.querySelectorAll('button')].find((b) => b.textContent === 'Confirm');
+    assert.ok(confirmBtn);
+    confirmBtn.click();
+    await tick(); await tick();
+    assert.deepEqual(calls.find((c) => c.op === 'remove'), { op: 'remove', pid: 'proj-a', fid: 'f9' });
     s.remove();
 });

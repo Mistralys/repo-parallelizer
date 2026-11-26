@@ -31,7 +31,7 @@ const ALLOWED_URL_PREFIXES: readonly string[] = [
 /**
  * Returns true when the given URL/path is safe to pass to `git clone`.
  */
-function isAllowedUrl(url: string): boolean {
+export function isAllowedCloneUrl(url: string): boolean {
     if (!url || url.trim().length === 0) return false;
     return ALLOWED_URL_PREFIXES.some((prefix) => url.startsWith(prefix));
 }
@@ -58,7 +58,7 @@ export function cloneRepository(
     destination: string,
     options: CloneOptions = {},
 ): Promise<GitResult> {
-    if (!isAllowedUrl(url)) {
+    if (!isAllowedCloneUrl(url)) {
         return Promise.resolve({
             exitCode: 128,
             stdout: '',

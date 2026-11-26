@@ -2,9 +2,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Router } from '../router.js';
 import type { BranchOrchestrator } from '../../orchestration/branch-orchestrator.js';
 import type { WorkspaceManager } from '../../models/workspace/workspace.manager.js';
-// NotFoundError is used in the orchestrator catch block (GET branches handler).
-import { NotFoundError } from '../../errors.js';
-import { parseJsonBody, sendJson, sendError, isPlainObject } from '../requestUtils.js';
+import { errorStatus, parseJsonBody, sendJson, sendError, isPlainObject } from '../requestUtils.js';
 import type { BranchInfo } from '../../git/git.types.js';
 import type { WorkspaceInfo } from '../../models/workspace/workspace.types.js';
 
@@ -68,7 +66,7 @@ export function registerBranchRoutes(
             }
             return ws;
         } catch (err) {
-            sendError(res, 404, err instanceof Error ? err.message : 'Not found.');
+            sendError(res, errorStatus(err, 404), err instanceof Error ? err.message : 'Not found.');
             return undefined;
         }
     }
@@ -100,11 +98,8 @@ export function registerBranchRoutes(
             const payload: BranchesResponse = { branches, suggestions };
             sendJson(res, 200, payload);
         } catch (err) {
-            if (err instanceof NotFoundError) {
-                sendError(res, 404, err.message);
-            } else {
-                sendError(res, 500, 'Internal server error.');
-            }
+            const status = errorStatus(err, 500);
+            sendError(res, status, status === 500 || !(err instanceof Error) ? 'Internal server error.' : err.message);
         }
     });
 

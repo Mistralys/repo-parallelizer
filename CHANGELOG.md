@@ -11,6 +11,8 @@ owner-defined directive rules and shows an optional role for each repository. Di
 managed from the command line or the GUI, and repository roles from the command line or the GUI.
 
 - Security: Table cell text can no longer forge generated markers; line breaks are collapsed.
+- Security: The local API rejects foreign Host headers, cross-origin writes and non-JSON write bodies, so a web page can no longer bypass the store connect trust gate.
+- Security: Known low findings, deferred to a follow-up: ssh:// users starting with `-`, trust preview not flagging all auto-executing config paths, store move/regenerate not audit-logged, store re-point needing no trust acknowledgement, no store-wide project or Name/Description caps, check-to-use race for local attackers.
 - Workspaces: AGENTS.md Agent Directives now list project and workspace rules, project rules first.
 - Workspaces: Directive rule text is shown as a single line and cannot forge generated markers.
 - Workspaces: README and AGENTS Repositories table gained an optional Role / relations column.
@@ -24,6 +26,13 @@ managed from the command line or the GUI, and repository roles from the command 
 - CLI: Repository role changes refresh generated workspace files; a failed refresh exits with code 2.
 - CLI: `paralizer help` now lists the repo-roles command.
 - CLI: Added `paralizer regenerate [<project-id>] [--workspace <ID>]`, refreshing generated workspace files without changing stored data.
+- CLI: Added `paralizer storage` to list, create, connect (trust-gated), edit, disconnect, refresh, review, move, alias and materialize project stores.
+- CLI: Added `paralizer regenerate --store <store-id>` to refresh every project of a store.
+- REST: Added `/api/stores` endpoints to create, connect (trust-gated), edit, disconnect, refresh, acknowledge, alias, materialize and regenerate project stores.
+- REST: Projects accept `storeId` on create, report `StoreId`, and can be moved with `PUT /api/projects/:id/store`; store conflicts answer 409.
+- GUI: Project page gained a Storage section to see the current store and move the project; the delete confirm names a shared store.
+- GUI: Dashboard create-project form gained a store select and project cards a store badge, shown only when a folder store exists.
+- GUI: Project page reads repository roles and custom files through the shared project normaliser.
 - Workspaces: Fixed GUI regeneration omitting the Repository Files section; it now matches the CLI.
 - Workspaces: AGENTS.md now has a Workspaces table of sibling workspaces with folder, path, and GUI link.
 - Workspaces: The Workspaces table lists STABLE first, marks the current one, and is skipped for a single workspace.

@@ -668,3 +668,45 @@ test('updateLastActivity silently returns when called with a project ID that doe
     const { projectManager } = makeManagers(makeTempDir());
     assert.doesNotThrow(() => projectManager.updateLastActivity('nonexistent', '2025-06-01T12:00:00.000Z'));
 });
+
+// ─── Inherited-key workspace IDs ─────────────────────────────────────────────
+
+const INHERITED_IDS = ['__proto__', 'constructor', 'toString'];
+
+function setupWithProject() {
+    const base = makeTempDir();
+    const { config, repoManager, projectManager } = makeManagers(base);
+    repoManager.add({ url: 'https://github.com/user/repo.git' });
+    projectManager.create('Alpha', ['repo'], undefined, 'alpha');
+    return { config, projectManager };
+}
+
+test('ProjectManager: inherited-key workspace IDs throw NotFoundError without writing', () => {
+    const { config, projectManager } = setupWithProject();
+    const projectsDir = path.join(config.storageFolder, 'projects');
+    const snapshot = () => (fs.existsSync(projectsDir) ? fs.readdirSync(projectsDir).map((f) => fs.readFileSync(path.join(projectsDir, f), 'utf-8')).join('|') : '');
+    const before = snapshot();
+    for (const wsId of INHERITED_IDS) {
+        assert.throws(() => projectManager.updateWorkspace('alpha', wsId, { Notes: 'x' }), NotFoundError, wsId);
+        assert.throws(() => projectManager.removeWorkspace('alpha', wsId), NotFoundError, wsId);
+        assert.throws(() => projectManager.renameWorkspace('alpha', wsId, 'NEWID', 'now'), NotFoundError, wsId);
+        const scope = { kind: 'workspace', workspaceId: wsId } as const;
+        assert.throws(() => projectManager.listDirectives('alpha', scope), NotFoundError, wsId);
+        assert.throws(() => projectManager.addDirective('alpha', scope, { Text: 'x' }), NotFoundError, wsId);
+        assert.throws(() => projectManager.updateDirective('alpha', scope, 'id', { Text: 'x' }), NotFoundError, wsId);
+        assert.throws(() => projectManager.removeDirective('alpha', scope, 'id'), NotFoundError, wsId);
+    }
+    assert.strictEqual(snapshot(), before);
+    assert.strictEqual(Object.prototype.hasOwnProperty.call(Object.prototype, 'Description'), false);
+});
+
+test('ProjectManager.addWorkspace rejects invalid IDs and still accepts valid ones', () => {
+    const { projectManager } = setupWithProject();
+    const ts = '2026-01-01T00:00:00.000Z';
+    const ws = { Description: 'd', DateCreated: ts, DateModified: ts };
+    for (const wsId of INHERITED_IDS) {
+        assert.throws(() => projectManager.addWorkspace('alpha', wsId, ws), (e: unknown) => e instanceof Error && !(e instanceof NotFoundError), wsId);
+    }
+    assert.ok(projectManager.addWorkspace('alpha', 'STABLE', ws).Workspaces['STABLE']);
+    assert.ok(projectManager.addWorkspace('alpha', 'DEV', ws).Workspaces['DEV']);
+});

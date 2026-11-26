@@ -23,6 +23,24 @@ export interface GitCredentialEntry {
 }
 
 /**
+ * A machine-local registration of a folder-based project store, held in the
+ * `stores` list of `config.json`.
+ */
+export interface StoreRegistrationConfig {
+    /** Unique kebab-case store identifier. `default` is reserved for the built-in store. */
+    id: string;
+
+    /** Filesystem path of the store folder. */
+    path: string;
+
+    /** Optional human-readable description (trimmed, at most `MAX_STORE_DESCRIPTION_LENGTH` characters). */
+    description?: string;
+
+    /** Opaque git settings object; preserved untouched by the config parser. */
+    git?: Record<string, unknown>;
+}
+
+/**
  * The application configuration loaded from config.json.
  *
  * Copy config.dist.json to config.json and fill in the required fields before
@@ -110,4 +128,10 @@ export interface AppConfig {
      * `console.warn` warning — no clamping is performed.
      */
     notesColumns: number;
+
+    /**
+     * Registered folder stores (machine-local). Absent when none are configured.
+     * Validated by `parseStores()`.
+     */
+    stores?: StoreRegistrationConfig[];
 }

@@ -1,7 +1,13 @@
 /**
  * Settings View — Repo Parallelizer GUI.
  *
- * Renders four settings sections:
+ * Renders a tab shell with two tabs, reachable by deep link:
+ *   - **General** (`#/settings`, default) — the four settings sections below
+ *     plus the shared Save footer.
+ *   - **Storage** (`#/settings/storage`) — project store management, see
+ *     `settings-storage.js`. Built lazily on first activation; it has no Save footer.
+ *
+ * The General tab renders four settings sections:
  *   1. **Git Credentials** — table of labeled per-host PATs (Label, Host, Token, Actions) with add/inline-edit/delete controls.
  *   2. **Repositories Refresh Delay** — number input for `gitPollingIntervalSeconds`
  *      with client-side validation (min 10) and save/feedback.
@@ -11,10 +17,11 @@
  *   4. **Notes Display** — number inputs for card height (px) and column count
  *      with client-side range validation and save/feedback.
  *
- * This view has no side-effects (no polling), so it returns no cleanup function.
+ * The only side-effect is the Storage tab's in-flight requests; the view returns
+ * a cleanup function that stops them from touching a detached DOM tree.
  *
  * @param {HTMLElement} container - The `#app` root element supplied by the router.
- * @param {Object}      _params   - Route params (none for this route).
+ * @param {Object}      _params   - Route params (`tab` on `#/settings/:tab`).
  */
 
 import { api } from '../api.js';
@@ -23,6 +30,7 @@ import { showConfirm } from '../components/confirm-dialog.js';
 import { APP_NAME_SHORT } from '../utils/constants.js';
 import { createFormField, validateRequired } from '../components/form-helpers.js';
 import { clearElement } from '../utils/dom.js';
+import { buildStorageTab } from './settings-storage.js';
 
 // ---------------------------------------------------------------------------
 // Table rendering
@@ -873,43 +881,39 @@ function buildNotesDisplaySection() {
 }
 
 // ---------------------------------------------------------------------------
+// Tab shell
+// ---------------------------------------------------------------------------
+
+/** Settings tabs; `hash` is the deep link each tab owns. */
+const SETTINGS_TABS = [
+    { id: 'general', label: 'General', hash: '#/settings' },
+    { id: 'storage', label: 'Storage', hash: '#/settings/storage' },
+];
+
+// ---------------------------------------------------------------------------
 // View entry point
 // ---------------------------------------------------------------------------
 
 /**
- * Render the Settings view into `container`.
+ * Build the General tab content: the four settings sections and the shared
+ * Save footer. The DOM is exactly what the view rendered before tabs existed.
  *
- * No cleanup function is returned because this view has no side-effects:
- * it does not start polling, install global event listeners, or hold any
- * external resources. The router does not need to call a teardown. This
- * is consistent with the `repositories` view, which follows the same pattern.
- *
- * @param {HTMLElement} container - The `#app` root element supplied by the router.
- * @param {Object}      _params   - Route params (none for this route).
- * @returns {void}
+ * @param {HTMLElement} panel - The General tab panel to fill.
  */
-export function renderSettings(container, _params) {
-    document.title = 'Settings - ' + APP_NAME_SHORT;
-    clearElement(container);
-
-    // Page heading
-    const heading = document.createElement('h1');
-    heading.textContent = 'Settings';
-    container.appendChild(heading);
-
+function buildGeneralPanel(panel) {
     // Credentials section
     const credentials = buildCredentialsSection();
-    container.appendChild(credentials.element);
+    panel.appendChild(credentials.element);
 
     // ---- Remaining sections ----
     const refreshDelay = buildRefreshDelaySection();
-    container.appendChild(refreshDelay.element);
+    panel.appendChild(refreshDelay.element);
 
     const webserverUrl = buildWebserverUrlSection();
-    container.appendChild(webserverUrl.element);
+    panel.appendChild(webserverUrl.element);
 
     const notesDisplay = buildNotesDisplaySection();
-    container.appendChild(notesDisplay.element);
+    panel.appendChild(notesDisplay.element);
 
     // ---- Form footer ----
     const footer = document.createElement('footer');
@@ -920,7 +924,7 @@ export function renderSettings(container, _params) {
     saveBtn.className = 'btn btn-primary';
     saveBtn.textContent = 'Save Settings';
     footer.appendChild(saveBtn);
-    container.appendChild(footer);
+    panel.appendChild(footer);
 
     saveBtn.addEventListener('click', async () => {
         saveBtn.disabled = true;
@@ -941,4 +945,91 @@ export function renderSettings(container, _params) {
             saveBtn.textContent = 'Save Settings';
         }
     });
+}
+
+/**
+ * Render the Settings view into `container`.
+ *
+ * @param {HTMLElement} container - The `#app` root element supplied by the router.
+ * @param {{ tab?: string }} [params] - Route params; `tab` selects the initial tab
+ *   (`general` or `storage`, anything else falls back to `general`).
+ * @returns {function(): void} Cleanup function for the Storage tab.
+ */
+export function renderSettings(container, params) {
+    document.title = 'Settings - ' + APP_NAME_SHORT;
+    clearElement(container);
+
+    // Page heading
+    const heading = document.createElement('h1');
+    heading.textContent = 'Settings';
+    container.appendChild(heading);
+
+    const requestedTab = params && typeof params.tab === 'string' ? params.tab : 'general';
+    const initialTab = SETTINGS_TABS.some((t) => t.id === requestedTab) ? requestedTab : 'general';
+
+    // ---- Tab navigation ----
+    const tabNav = document.createElement('nav');
+    tabNav.className = 'tab-nav';
+    tabNav.setAttribute('role', 'tablist');
+
+    const panels = {};
+    SETTINGS_TABS.forEach((tab) => {
+        const isActive = tab.id === initialTab;
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'tab-btn' + (isActive ? ' active' : '');
+        btn.textContent = tab.label;
+        btn.setAttribute('role', 'tab');
+        btn.setAttribute('aria-selected', isActive ? 'true' : 'false');
+        btn.setAttribute('aria-controls', `settings-tab-panel-${tab.id}`);
+        btn.dataset.tab = tab.id;
+        tabNav.appendChild(btn);
+
+        const panel = document.createElement('div');
+        panel.id = `settings-tab-panel-${tab.id}`;
+        panel.className = 'tab-panel' + (isActive ? ' active' : '');
+        panel.setAttribute('role', 'tabpanel');
+        panels[tab.id] = panel;
+    });
+    container.appendChild(tabNav);
+
+    // ---- General panel (always built) ----
+    buildGeneralPanel(panels.general);
+    container.appendChild(panels.general);
+
+    // ---- Storage panel (built on first activation) ----
+    container.appendChild(panels.storage);
+    let storageTab = null;
+
+    function ensureStorageTab() {
+        if (storageTab) return;
+        storageTab = buildStorageTab();
+        panels.storage.appendChild(storageTab.element);
+    }
+
+    function activate(tabId) {
+        tabNav.querySelectorAll('.tab-btn').forEach((b) => {
+            const active = b.dataset.tab === tabId;
+            b.classList.toggle('active', active);
+            b.setAttribute('aria-selected', active ? 'true' : 'false');
+        });
+        Object.entries(panels).forEach(([id, p]) => p.classList.toggle('active', id === tabId));
+        if (tabId === 'storage') ensureStorageTab();
+    }
+
+    tabNav.addEventListener('click', (e) => {
+        const btn = e.target.closest('.tab-btn');
+        if (!btn) return;
+        const tab = SETTINGS_TABS.find((t) => t.id === btn.dataset.tab);
+        if (!tab) return;
+        activate(tab.id);
+        // replaceState neither fires hashchange nor re-renders the view.
+        history.replaceState(null, '', tab.hash);
+    });
+
+    if (initialTab === 'storage') ensureStorageTab();
+
+    return () => {
+        if (storageTab) storageTab.cleanup();
+    };
 }

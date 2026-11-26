@@ -12,6 +12,8 @@ import type { WorkspaceManager } from '../../models/workspace/workspace.manager.
 import type { WorkspaceInfo } from '../../models/workspace/workspace.types.js';
 import type { GitStatusInfo } from '../../git/git.types.js';
 import { PollingManager } from '../pollingManager.js';
+import { StoreUnavailableError } from '../../errors.js';
+import type { ErrorLogManager } from '../../error-log/error-log.manager.js';
 import { makeTestConfig } from '../../tests/test-helpers.js';
 
 // ---------------------------------------------------------------------------
@@ -711,4 +713,44 @@ test('persistLastActivity: cache entries with unparseable paths are skipped with
     // The valid path resolves cleanly; updateLastActivity should have been called.
     assert.strictEqual(calls.length, 1);
     assert.strictEqual(calls[0].id, 'proj');
+});
+
+// ---------------------------------------------------------------------------
+// Unavailable-store tolerance
+// ---------------------------------------------------------------------------
+
+test('sweep: a project whose store is unavailable is skipped, logged once at info, and never fails the cycle', async () => {
+    const good = { Id: 'good', Repositories: ['repo'], Workspaces: { STABLE: {} } };
+    const pm = {
+        list: () => [{ Id: 'gone-a', Name: 'a' }, { Id: 'gone-b', Name: 'b' }, { Id: 'good', Name: 'good' }],
+        getById: (id: string) => {
+            if (id.startsWith('gone')) throw new StoreUnavailableError(`store of ${id} unavailable`);
+            return good;
+        },
+        updateLastActivity: () => { /* no-op */ },
+    } as unknown as ProjectManager;
+    const logged: Array<{ Severity: string; Source: string; Message: string }> = [];
+    const log = { append: (e: { Severity: string; Source: string; Message: string }) => { logged.push(e); } } as unknown as ErrorLogManager;
+    const fetched: string[] = [];
+    const mgr = new PollingManager(BASE_CONFIG, pm, makeDefaultWorkspaceManager(), async (p) => {
+        fetched.push(p);
+        return makeStatus();
+    }, log);
+
+    mgr.start(0.05);
+    await withTimeout(
+        new Promise<void>((resolve) => {
+            const check = setInterval(() => {
+                if (fetched.length >= 1) { clearInterval(check); resolve(); }
+            }, 10);
+        }),
+        500,
+    );
+    mgr.stop();
+
+    assert.ok(fetched.every((p) => p.includes('good')), 'only the available project is fetched');
+    const infos = logged.filter((e) => e.Severity === 'info');
+    assert.ok(infos.length >= 1);
+    // One entry per cycle names every skipped project together.
+    assert.match(infos[0].Message, /gone-a, gone-b/);
 });

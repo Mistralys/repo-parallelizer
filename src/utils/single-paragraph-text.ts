@@ -41,11 +41,12 @@ export function neutraliseGeneratedMarkers(value: string): string {
 }
 
 /**
- * Collapses CR, LF and CRLF sequences to a single space each and trims
- * leading/trailing whitespace, yielding a single line.
+ * Collapses CR, LF, CRLF and the Unicode line separators U+2028, U+2029 and
+ * U+0085 to a single space each and trims leading/trailing whitespace,
+ * yielding a single line.
  */
 export function collapseToSingleLine(value: string): string {
-    return value.replace(/\r\n|\r|\n/g, ' ').trim();
+    return value.replace(/\r\n|[\r\n\u2028\u2029\u0085]/g, ' ').trim();
 }
 
 /**

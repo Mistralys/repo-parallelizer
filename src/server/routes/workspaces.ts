@@ -9,8 +9,7 @@ import type { ProjectManager } from '../../models/project/project.manager.js';
 import type { AppConfig } from '../../config/config.types.js';
 import type { ErrorLogManager } from '../../error-log/error-log.manager.js';
 import type { WorkspaceInfo } from '../../models/workspace/workspace.types.js';
-import { NotFoundError } from '../../errors.js';
-import { parseJsonBody, sendJson, sendError, isPlainObject } from '../requestUtils.js';
+import { errorStatus, parseJsonBody, sendJson, sendError, isPlainObject, readStringField } from '../requestUtils.js';
 import { getWorkspaceFilePath } from '../../orchestration/vscode-workspace.js';
 import { checkWorkspaceHealth } from '../../orchestration/workspace-health.js';
 import { launchApplication, launchTerminal } from '../app-launcher.js';
@@ -168,27 +167,6 @@ export function registerWorkspaceRoutes(
         }
     }
 
-    /** Reads the `{ text: string }` body; sends a 400 and returns `undefined` when it is malformed. */
-    async function readDirectiveText(req: IncomingMessage, res: ServerResponse): Promise<string | undefined> {
-        let body: unknown;
-        try {
-            body = await parseJsonBody(req);
-        } catch (err) {
-            sendError(res, 400, err instanceof Error ? err.message : 'Invalid request body.');
-            return undefined;
-        }
-        if (!isPlainObject(body)) {
-            sendError(res, 400, 'Request body must be a JSON object.');
-            return undefined;
-        }
-        const text = (body as Record<string, unknown>)['text'];
-        if (typeof text !== 'string') {
-            sendError(res, 400, 'Missing required field: text (string).');
-            return undefined;
-        }
-        return text;
-    }
-
     router.get('/api/projects/:id/workspaces/:wid/directives', (
         _req: IncomingMessage,
         res: ServerResponse,
@@ -197,7 +175,7 @@ export function registerWorkspaceRoutes(
         try {
             sendJson(res, 200, projectManager.listDirectives(params['id'], { kind: 'workspace', workspaceId: params['wid'] }));
         } catch (err) {
-            sendError(res, err instanceof NotFoundError ? 404 : 400, err instanceof Error ? err.message : 'Not found.');
+            sendError(res, errorStatus(err, 400), err instanceof Error ? err.message : 'Not found.');
         }
     });
 
@@ -208,7 +186,7 @@ export function registerWorkspaceRoutes(
     ): Promise<void> => {
         const projectId = params['id'];
         const workspaceId = params['wid'];
-        const text = await readDirectiveText(req, res);
+        const text = await readStringField(req, res, 'text');
         if (text === undefined) return;
 
         try {
@@ -216,7 +194,7 @@ export function registerWorkspaceRoutes(
             regenerateBestEffort('add-workspace-directive', projectId, workspaceId);
             sendJson(res, 201, created);
         } catch (err) {
-            sendError(res, err instanceof NotFoundError ? 404 : 400, err instanceof Error ? err.message : 'Could not add directive.');
+            sendError(res, errorStatus(err, 400), err instanceof Error ? err.message : 'Could not add directive.');
         }
     });
 
@@ -227,7 +205,7 @@ export function registerWorkspaceRoutes(
     ): Promise<void> => {
         const projectId = params['id'];
         const workspaceId = params['wid'];
-        const text = await readDirectiveText(req, res);
+        const text = await readStringField(req, res, 'text');
         if (text === undefined) return;
 
         try {
@@ -237,7 +215,7 @@ export function registerWorkspaceRoutes(
             regenerateBestEffort('update-workspace-directive', projectId, workspaceId);
             sendJson(res, 200, updated);
         } catch (err) {
-            sendError(res, err instanceof NotFoundError ? 404 : 400, err instanceof Error ? err.message : 'Could not update directive.');
+            sendError(res, errorStatus(err, 400), err instanceof Error ? err.message : 'Could not update directive.');
         }
     });
 
@@ -251,7 +229,7 @@ export function registerWorkspaceRoutes(
         try {
             projectManager.removeDirective(projectId, { kind: 'workspace', workspaceId }, params['directiveId']);
         } catch (err) {
-            sendError(res, err instanceof NotFoundError ? 404 : 400, err instanceof Error ? err.message : 'Directive not found.');
+            sendError(res, errorStatus(err, 400), err instanceof Error ? err.message : 'Directive not found.');
             return;
         }
         regenerateBestEffort('delete-workspace-directive', projectId, workspaceId);
@@ -296,7 +274,7 @@ export function registerWorkspaceRoutes(
             }
             return ws;
         } catch (err) {
-            sendError(res, 404, err instanceof Error ? err.message : 'Not found.');
+            sendError(res, errorStatus(err, 404), err instanceof Error ? err.message : 'Not found.');
             return undefined;
         }
     }
@@ -313,11 +291,8 @@ export function registerWorkspaceRoutes(
             const workspaces = workspaceManager.list(params['id']);
             sendJson(res, 200, workspaces.map(withInitialized));
         } catch (err) {
-            if (err instanceof NotFoundError) {
-                sendError(res, 404, err.message);
-            } else {
-                sendError(res, 500, 'Internal server error.');
-            }
+            const status = errorStatus(err, 500);
+            sendError(res, status, status === 500 || !(err instanceof Error) ? 'Internal server error.' : err.message);
         }
     });
 
@@ -360,8 +335,7 @@ export function registerWorkspaceRoutes(
             sendJson(res, 201, created);
         } catch (err) {
             const msg = err instanceof Error ? err.message : 'Could not create workspace.';
-            const is404 = err instanceof NotFoundError;
-            sendError(res, is404 ? 404 : 400, msg);
+            sendError(res, errorStatus(err, 400), msg);
         }
     });
 
@@ -431,8 +405,7 @@ export function registerWorkspaceRoutes(
             sendJson(res, 200, updated);
         } catch (err) {
             const msg = err instanceof Error ? err.message : 'Not found.';
-            const is404 = err instanceof NotFoundError;
-            sendError(res, is404 ? 404 : 400, msg);
+            sendError(res, errorStatus(err, 400), msg);
         }
     });
 
@@ -487,8 +460,7 @@ export function registerWorkspaceRoutes(
             sendJson(res, 200, renamed);
         } catch (err) {
             const msg = err instanceof Error ? err.message : 'Could not rename workspace.';
-            const is404 = err instanceof NotFoundError;
-            sendError(res, is404 ? 404 : 400, msg);
+            sendError(res, errorStatus(err, 400), msg);
         }
     });
 
@@ -507,8 +479,7 @@ export function registerWorkspaceRoutes(
             workspaceManager.remove(projectId, workspaceId);
         } catch (err) {
             const msg = err instanceof Error ? err.message : 'Not found.';
-            const is404 = err instanceof NotFoundError;
-            sendError(res, is404 ? 404 : 400, msg);
+            sendError(res, errorStatus(err, 400), msg);
             return;
         }
 

@@ -120,6 +120,17 @@ export const MAX_CREDENTIAL_TOKEN_LENGTH = 500;
 export const MAX_REPOSITORY_DESCRIPTION_LENGTH = 500;
 
 // ---------------------------------------------------------------------------
+// Project stores — per-field maximum lengths
+// ---------------------------------------------------------------------------
+
+/**
+ * Maximum character length for a registered store's `description` field.
+ * Matches {@link MAX_REPOSITORY_DESCRIPTION_LENGTH} so both descriptions are
+ * validated by the same shared rule.
+ */
+export const MAX_STORE_DESCRIPTION_LENGTH = 500;
+
+// ---------------------------------------------------------------------------
 // Repository-info sync — commit identity and message limits
 // ---------------------------------------------------------------------------
 

@@ -23,7 +23,9 @@ index.ts (entry point)
 
 ```
 startServer(serverConfig)
-  └→ Instantiate managers (same as CLI, including ErrorLogManager(config))
+  └→ Resolve configPath once (config.configPath ?? getConfigPath())
+  └→ Instantiate managers (same as CLI, including ErrorLogManager(config)) plus one shared StoreRegistry(configPath), StoreOrchestrator, StoreMaterializeOrchestrator
+  └→ Migrate workspace files; log store statuses: "[repo-parallelizer] Project stores: <id> (<status>), ..." (read-only, no auto-regeneration)
   └→ Instantiate Router
   └→ Register all REST routes via register*Routes() helpers
   └→ PollingManager.start(intervalSeconds)    # Begin periodic git status polling
@@ -35,7 +37,7 @@ startServer(serverConfig)
 
 ```
 User → POST /api/projects { name, repositoryIds, description?, id? }
-  └→ ProjectManager.create()                  # Validate IDs, write project JSON + index
+  └→ ProjectManager.create()                  # Validate IDs, assertIdFree() (owning store + orphaned workspace folder), then write via the target store's backend (default store unless storeId given)
        └→ Auto-creates STABLE workspace entry with current timestamp
   └→ Return persisted ProjectData record
 ```
@@ -177,6 +179,8 @@ toast UI.
   ├── error-log.json                 # { Entries: [...], SchemaVersion: 1 }
   ├── projects/
   │    └── {project-id}.json         # Full ProjectData (workspaces embedded)
+  ├── stores-state/                  # Created lazily on first write; one file per folder store (Milestone 2)
+  │    └── {store-id}.json           # StoreLocalState: Activity, Notes, aliases, snapshot, reviewed fingerprint; quarantined as .corrupt-{timestamp} if unreadable
   ├── repository-files/              # Created lazily, one store per repository with ≥1 custom file
   │    └── {repo-id}.json            # { Files: [...], SchemaVersion: 1 } — RepositoryFileManager, Milestone 2
   └── repositories/                  # Created lazily, only for repositories with InfoSync.Enabled
@@ -207,9 +211,46 @@ toast UI.
 
 > **Repository custom files store:** `{storageFolder}/repository-files/{repo-id}.json` is `RepositoryFileManager`'s per-repository data document (Milestone 2) — the repository-level counterpart to project custom files, which live inline in `projects/{project-id}.json` (`CustomFiles`) instead of their own per-aggregate file. Keeping it as a separate per-repository JSON document, rather than embedding `Files` in `repositories.json`, keeps the frequently re-read `repositories.json` small. `repositories.json` itself is never read or written by this manager. See `api-surface.md`'s `repository-file.ts` / `repository-file.manager.ts` entries for the model and CRUD contract.
 
+> **Store local state:** `{storageFolder}/stores-state/{store-id}.json` is the machine-local overlay of one folder store (`StoreLocalState`, `api-surface.md`). It is written atomically on every effective change, never travels with the store, is never deleted when a store is unregistered, and an unreadable copy is renamed to `{store-id}.json.corrupt-{timestamp}` on the next write (never overwritten) so Notes survive corruption.
+
 > **Managed main folder:** unlike every path above, `{storageFolder}/repositories/{repo-id}/` is **not** a per-workspace artefact — it is a single, repository-level clone shared across every project/workspace that contains the repository (or none at all). It exists only while `Repository.InfoSync.Enabled` is `true` for that repository, and is removed when sync is disabled, the managed clone is recreated, or the repository itself is deleted (§15). See §16 for its full lifecycle.
 
 ---
+
+### 11a. Folder Store Layout and Write Order
+
+A folder store (`FolderProjectStore`) lives at a registered root: `.workspace/store.json` (marker, written only by `writeMarker()`), `.workspace/projects/{id}/project.json` and `.workspace/projects/{id}/custom-files/{id}/{FileName}`. `LastActivity` and `Notes` never enter this tree; they live in the machine-local `stores-state/{storeId}.json` via `StoreLocalState`.
+
+`write(project)`: assert writable (status `ready`) -> check alias write collisions (`StoreConflictError`) -> translate local repository IDs to store IDs -> serialise -> write content files atomically -> write `project.json` atomically -> remove orphaned content files (symlinks unlinked, not followed). An interruption leaves the old or the new `project.json`. `rename()` writes the new directory, removes the old one, then re-keys local state; `remove()` deletes the directory and the local-state entries. `read(id)` reverses the alias translation, validates via `parseProject()` and merges local state.
+
+
+### 11a-bis. ProjectManager Persistence Routing
+
+`ProjectManager` owns no persistence of its own. Every read resolves the owning backend via `StoreRegistry.locate()`/`backendOf()` (a project in an unavailable store throws `StoreUnavailableError`); every mutator reads the project, edits it and writes it back through that backend, then refreshes the registry's last-known snapshot with the pre-write fingerprint. `create()` picks the target store (default when omitted) and requires it to be available and writable; `create()` and `rename()` first call `assertIdFree()`, which rejects IDs owned by any store and IDs whose `{projectsFolder}/{id}` workspace folder exists without a visible owner (disconnecting a store releases only the registry entry, so the folder keeps the ID reserved). `updateLastActivity()` goes through `backend.writeLocalState()` and is silent when the store is unavailable. `assertWritable()` is the pre-check for callers that must fail before side effects.
+
+**Notes routing (machine-local for folder stores).** For a folder-store project, `Notes` live only in the machine-local overlay (`stores-state/{storeId}.json`), never in `project.json`; default-store projects keep them inline. `WorkspaceManager.update()` calls `setWorkspaceNotes()` when `changes` carry `Notes` and no `Description` (no `DateModified` bump on a folder store, `project.json` bytes unchanged), and `updateWorkspace()` otherwise (Description to `project.json` with dates bumped, Notes to the overlay). `renameWorkspace()` writes the shared record, then re-keys the overlay entry; `removeWorkspace()` clears it. All overlay writes go through `applyLocalNotes()`, a no-op for the default store. `getById()`, `list()` and `WorkspaceManager.list()` return notes from the overlay, so `GET /api/notes` covers both store kinds.
+
+**Moving a project (`moveToStore`).** Resolve source (resuming an interrupted move via `StoreRegistry.holdersOf()`) and target, require target `ready` and source writable, `target.write()` plus `target.writeLocalState()` (Notes, LastActivity), read back and compare, then `source.remove()`. Verification failure removes the partial target copy; a later failure leaves both copies and the next call resumes. Moving into the default store writes the legacy layout with Notes inline. Notes lifecycle: default to folder moves inline notes into the overlay, folder to default restores them inline, folder A to B re-keys them, removing a project clears its overlay entry, and a new project reusing the ID in another store starts with no notes.
+
+### 11b. Store Registry: Configuration Re-read and Snapshot Rules
+
+`StoreRegistry` keeps no cache. With a `configPath`, each public call (1) re-reads `stores` from `config.json` via `parseStores()`; (2) on a read or validation error falls back to the startup `config.stores` and warns once per distinct message; (3) builds the default backend, then one `FolderProjectStore` per registration in order (a registration resolving to the same real path as an earlier one is flagged `duplicateOf` and becomes `path-conflict`). Mutations (`registerStore`/`updateRegistration`/`unregisterStore`) validate with `parseStores()`, call `saveConfigField('stores', ..., configPath)` and then update `config.stores` in place; without `configPath` only the in-memory list changes.
+
+**Reads never write.** `listAllProjects()`, `listStores()`, `locate()` and the other readers leave `stores-state/` byte-identical. The last-known project snapshot (the ID reservation source while a registered store is unavailable) is written only by `refreshSnapshot()`.
+
+**Own-write protocol (callers, e.g. the project manager rewiring):** `fp = registry.fingerprintOf(storeId)` before the write, perform the write, then `registry.refreshSnapshot(storeId, { fingerprintBefore: fp })`. The reviewed fingerprint advances to the new content only if it equalled `fp`, so a foreign change already pending review stays flagged (`contentChangedSinceReview`). Create and connect use `acknowledge()` instead.
+
+### 11c. Store Materialize and Store-Wide Regeneration
+
+`StoreMaterializeOrchestrator` (routed via `/api/stores/:id/materialize` and `/api/stores/:id/regenerate`) re-creates a connected store's projects on this machine.
+
+1. **Preview** (`previewMaterialize`): read each project via `FolderProjectStore.readStoreSide()` (store-side repository IDs), classify references against local repositories and the store's machine-local alias map, add warnings, return with the SCP-versus-https help text. Writes nothing.
+2. **Apply** (`applyMaterialize(storeId, resolutions)`): re-plan, validate resolutions, then per row: `match`/`aliased` unchanged; `create` -> `RepositoryManager.add` (safe URL only, no credential); `alias` -> alias map `validateSet` then write to `stores-state/{storeId}.json`; `create-as` -> checks, add under the chosen local ID, then alias (rolled back on failure). Rejected or missing resolutions leave the row `blocked` with a reason. Audit entries (`store-audit`): `materialize-store`, `set-alias`.
+3. **Regenerate** (`regenerateStore`, also run best-effort at the end of apply): per project, `getById` then `regenerateWorkspace(projectId, workspaceId)` per workspace, each isolated; failures are collected as `failed` entries (`workspaceId: '*'` for a project that cannot be read) and logged as `store-regenerate` warnings. Repository IDs missing from the repository store are skipped silently by `regenerateWorkspace`, so the project renders with local IDs only after aliases/creates are applied.
+4. **Not set up:** the apply result lists workspaces lacking a `.git` clone for some project repository; cloning is the existing per-workspace setup action.
+
+**CLI entry points:** `paralizer storage ...` and `paralizer regenerate --store <id>` reach the same orchestrators through `createStoreServices()` (`src/cli/store-services.ts`), which builds the `StoreRegistry` with `getConfigPath()` so registrations made from the CLI honour `PARALIZER_CONFIG_PATH`. The other CLI groups (`custom-files`, `directives`, `repo-files`, `repo-roles`) still build their own `ProjectManager` without that shared `configPath` registry, so they do not yet honour the override for store registrations.
+
 
 ## 12. Workspace Health Check
 
@@ -374,7 +415,10 @@ User → DELETE /api/repositories/:id
   └→ RepositoryOrchestrator.deleteRepositoryGlobally(repositoryId)
        ├→ repositoryManager.getById(repositoryId)?          # 404 if unknown (orchestrator's own check)
        ├→ resolveRootRealPath(projectsFolder)                # resolved once, reused per project
-       ├→ projectManager.list() → for each project referencing repositoryId:
+       ├→ pre-flight: for each visible project referencing repositoryId, projectManager.assertWritable()
+       │      (read-only store → StoreReadOnlyError naming projects/stores, nothing changed;
+       │       unavailable store → skipped, warning entry names it; check-then-act race documented)
+       ├→ for each affected (writable) project:
        │      └→ removeRepositoryFromProject(projectId, repositoryId)
        │             ├→ project.Repositories.includes(repositoryId)?
        │             │      → throws "is not listed in project" on violation, before any delete
@@ -419,6 +463,8 @@ User → DELETE /api/repositories/:id
               # emitted ONLY after repositoryManager.remove() succeeds
   └→ sendNoContent 204
 ```
+
+**Store guards:** `removeRepositoryFromProject()` calls `projectManager.assertWritable(projectId)` first, so a project in a read-only or unavailable store throws before any clone folder is deleted. `ProjectOrchestrator.deleteProject()` does the same before removing the project folder. `PollingManager` and `WorkspaceArtifactsOrchestrator.regenerateForRepository()` skip projects in unavailable stores (polling logs one aggregated `info` entry per sweep listing the skipped project IDs) and never fail on them. Startup `migrateWorkspaceFiles` receives the merged project IDs across all stores.
 
 **Completion boundaries:** the association check and the two path-traversal guard layers all throw *before* any mutation, so a guard failure or an unlisted repository leaves no `unlink-repository` entry behind (an incomplete project never gets a misleading "success" audit line). Once `projectManager.removeRepository()` succeeds, the audited event is complete and its `unlink-repository` entry is emitted **unconditionally** — a subsequent failure in `workspaceArtifacts.regenerateProject()` (best-effort downstream reconciliation) is caught and logged as a separate `Severity: 'warning'` entry instead of propagating, so it can no longer erase the audit record of a deletion that genuinely happened. If `repositoryManager.remove()` throws after the per-project cascade has already completed, `deleteRepositoryGlobally()` propagates the throw and writes no `delete-repository-global` summary entry — but the `unlink-repository` entries already emitted during the cascade are **not rolled back**, since they describe cascade steps that genuinely did complete. The managed-main-folder removal step and the (Milestone 2) file-store removal step both run only after `repositoryManager.remove()` has succeeded; a removal failure in either is logged as a warning (`Source: 'workspace-info'`) rather than thrown, and the summary audit entry's message gains the corresponding trailing sentence only when that step actually succeeded (or, for the file-store step, did not throw — `removeStore()` no-ops silently when no store exists, so the sentence does not strictly imply a store was present).
 

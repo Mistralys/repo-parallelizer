@@ -56,6 +56,7 @@ import { buildCredentialBadge } from '../utils/dom.js';
 import { buildCustomFilesSection } from './project-custom-files.js';
 import { buildProjectDirectivesSection } from './project-directives.js';
 import { buildRepositoryRoleCell } from './project-repository-roles.js';
+import { buildProjectStorageSection } from './project-storage-section.js';
 
 // ---------------------------------------------------------------------------
 // Router reference — injected from app.js via setRouter()
@@ -799,10 +800,12 @@ function buildRenameSection(project) {
  * Shows a strong warning and confirmation dialog before deletion.
  * On success, navigates back to the dashboard (#/).
  *
- * @param {{ id: string, name: string }} project
+ * @param {{ id: string, name: string, storeId?: string }} project
+ * @param {{ storeId: string, name?: string }|undefined} [store] - The project's
+ *   store when it is in the store list (the ID is used when it is not).
  * @returns {HTMLElement}
  */
-function buildDeleteSection(project) {
+function buildDeleteSection(project, store) {
     const section = document.createElement('section');
     section.className = 'project-delete-section card danger-zone-section';
 
@@ -825,12 +828,15 @@ function buildDeleteSection(project) {
     section.appendChild(deleteBtn);
 
     deleteBtn.addEventListener('click', async () => {
+        const storeSentence = project.storeId && project.storeId !== 'default'
+            ? ` It is also removed from store "${store?.name || project.storeId}" (${project.storeId}), which others may share.`
+            : '';
         try {
             await showConfirm(
                 'Delete Project',
                 `Permanently delete project "${project.name || project.id}"? ` +
                 `All workspaces and cloned repositories will be removed from disk. ` +
-                `This action cannot be undone.`,
+                `This action cannot be undone.` + storeSentence,
             );
         } catch {
             return;
@@ -876,12 +882,13 @@ export async function renderProjectDetail(container, params) {
     // -----------------------------------------------------------------------
     // Data fetching — all three in parallel
     // -----------------------------------------------------------------------
-    let project, workspaces, allRepos;
+    let project, workspaces, allRepos, stores;
     try {
-        [project, workspaces, allRepos] = await Promise.all([
+        [project, workspaces, allRepos, stores] = await Promise.all([
             api.projects.get(projectId),
             api.workspaces.list(projectId),
             api.repositories.list(),
+            api.stores.list().catch(() => []),
         ]);
     } catch (err) {
         container.innerHTML = '';
@@ -958,6 +965,15 @@ export async function renderProjectDetail(container, params) {
     // ---- Metadata section ----
     container.appendChild(buildMetaSection(normProject));
 
+    // ---- Storage section (hidden when only the default store exists) ----
+    const storeList = Array.isArray(stores) ? stores : [];
+    const storageSection = buildProjectStorageSection({
+        project: normProject,
+        stores: storeList,
+        onMoved: refresh,
+    });
+    if (storageSection) container.appendChild(storageSection);
+
     // ---- Tab navigation ----
     const tabNav = document.createElement('nav');
     tabNav.className = 'tab-nav';
@@ -1023,14 +1039,14 @@ export async function renderProjectDetail(container, params) {
             normProject.repositories,
             normAllRepos,
             refresh,
-            project.RepositoryRoles || {},
+            normProject.repositoryRoles,
         ),
     );
     container.appendChild(panels.repositories);
 
     // ---- Custom Files panel ----
     panels['custom-files'].appendChild(
-        buildCustomFilesSection(normProject.id, project.CustomFiles, refresh),
+        buildCustomFilesSection(normProject.id, normProject.customFiles, refresh),
     );
     container.appendChild(panels['custom-files']);
 
@@ -1049,7 +1065,10 @@ export async function renderProjectDetail(container, params) {
     dangerZone.className = 'danger-zone';
 
     dangerZone.appendChild(buildRenameSection(normProject));
-    dangerZone.appendChild(buildDeleteSection(normProject));
+    dangerZone.appendChild(buildDeleteSection(
+        normProject,
+        storeList.find((s) => s.storeId === normProject.storeId),
+    ));
 
     panels.danger.appendChild(dangerZone);
     container.appendChild(panels.danger);

@@ -1,4 +1,5 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { ConflictError, NotFoundError } from '../errors.js';
 
 const BODY_LIMIT = 1 * 1024 * 1024; // 1 MB
 
@@ -124,4 +125,39 @@ export function extractParams(
  */
 export function isPlainObject(value: unknown): value is Record<string, unknown> {
     return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Maps an error to an HTTP status: `NotFoundError` -> 404, any
+ * `ConflictError` -> 409, everything else -> `fallback`.
+ */
+export function errorStatus(err: unknown, fallback: number): number {
+    if (err instanceof NotFoundError) return 404;
+    if (err instanceof ConflictError) return 409;
+    return fallback;
+}
+
+/** Reads a JSON object body with one required string field; sends a 400 and returns `undefined` otherwise. */
+export async function readStringField(
+    req: IncomingMessage,
+    res: ServerResponse,
+    field: string,
+): Promise<string | undefined> {
+    let body: unknown;
+    try {
+        body = await parseJsonBody(req);
+    } catch (err) {
+        sendError(res, 400, err instanceof Error ? err.message : 'Invalid request body.');
+        return undefined;
+    }
+    if (!isPlainObject(body)) {
+        sendError(res, 400, 'Request body must be a JSON object.');
+        return undefined;
+    }
+    const value = body[field];
+    if (typeof value !== 'string') {
+        sendError(res, 400, `Missing required field: ${field} (string).`);
+        return undefined;
+    }
+    return value;
 }

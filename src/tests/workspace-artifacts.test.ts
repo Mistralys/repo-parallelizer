@@ -14,6 +14,7 @@ import { GENERATED_BEGIN_MARKER } from '../orchestration/workspace-index.js';
 import { STABLE_WORKSPACE_ID } from '../models/workspace/workspace.types.js';
 import { ErrorLogManager } from '../error-log/error-log.manager.js';
 import type { AppConfig } from '../config/config.types.js';
+import { StoreUnavailableError } from '../errors.js';
 import { makeTestConfig, createTempDirTracker } from './test-helpers.js';
 
 const makeTempDir = createTempDirTracker('paralizer-workspace-artifacts-test-');
@@ -609,4 +610,60 @@ test('T-28: stored directives and roles reach AGENTS.md and README.md; a legacy 
     const readme = fs.readFileSync(readmePath, 'utf8');
     assert.ok(readme.includes('Role / relations'));
     assert.ok(!readme.includes('Project-wide rule.'));
+});
+
+// ---------------------------------------------------------------------------
+// Multiple stores / unavailable stores
+// ---------------------------------------------------------------------------
+
+function addFolderStore(fx: TestFixture, id: string): string {
+    const root = path.join(path.dirname(fx.config.storageFolder), `${id}-store`);
+    fs.mkdirSync(path.join(root, '.workspace', 'projects'), { recursive: true });
+    fs.writeFileSync(
+        path.join(root, '.workspace', 'store.json'),
+        JSON.stringify({ Kind: 'paralizer-store', Id: id, Name: id, SchemaVersion: 1 }),
+    );
+    fx.config.stores = [{ id, path: root }];
+    return root;
+}
+
+test('regeneration over a default-store and a folder-store project produces the same artefact set', () => {
+    const fx = makeFixture();
+    addFolderStore(fx, 'team');
+    // The manager built before `config.stores` changed does not know the store.
+    const pm = new ProjectManager(fx.config, fx.repoManager);
+    const orchestrator = new WorkspaceArtifactsOrchestrator(fx.config, pm, fx.repoManager);
+    pm.create('Team Project', ['test-repo'], 'Shared.', 'team-project', 'team');
+    for (const id of ['test-project', 'team-project']) {
+        fs.mkdirSync(wsFolder(fx.config, id, STABLE_WORKSPACE_ID), { recursive: true });
+    }
+
+    orchestrator.regenerateForRepository('test-repo');
+
+    const names = (id: string): string[] =>
+        fs.readdirSync(path.dirname(wsFilePath(fx.config, id, STABLE_WORKSPACE_ID)), { recursive: true } as { recursive: true })
+            .map(String).map((n) => n.replace(id, '<id>')).sort();
+    assert.deepStrictEqual(names('team-project'), names('test-project'));
+    assert.ok(fs.existsSync(wsFilePath(fx.config, 'team-project', STABLE_WORKSPACE_ID)));
+
+    orchestrator.removeWorkspace('team-project', STABLE_WORKSPACE_ID);
+    assert.ok(!fs.existsSync(wsFilePath(fx.config, 'team-project', STABLE_WORKSPACE_ID)));
+});
+
+test('regenerateForRepository skips a project of an unavailable store without failing', () => {
+    const fx = makeFixture();
+    const root = addFolderStore(fx, 'team');
+    const pm = new ProjectManager(fx.config, fx.repoManager);
+    const orchestrator = new WorkspaceArtifactsOrchestrator(fx.config, pm, fx.repoManager);
+    pm.create('Team Project', ['test-repo'], 'Shared.', 'team-project', 'team');
+    fs.renameSync(root, `${root}-gone`);
+
+    assert.doesNotThrow(() => orchestrator.regenerateForRepository('test-repo'));
+    // Even when the project is still listed, an unavailable getById is tolerated.
+    const flaky = {
+        list: () => [{ Id: 'team-project', Name: 'x' }],
+        getById: () => { throw new StoreUnavailableError('gone'); },
+    } as unknown as ProjectManager;
+    const flakyOrchestrator = new WorkspaceArtifactsOrchestrator(fx.config, flaky, fx.repoManager);
+    assert.doesNotThrow(() => flakyOrchestrator.regenerateForRepository('test-repo'));
 });

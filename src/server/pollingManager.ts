@@ -6,6 +6,7 @@ import type { GitStatusInfo } from '../git/git.types.js';
 import { fetchAndGetStatus } from '../git/git-status.js';
 import type { ErrorLogManager } from '../error-log/error-log.manager.js';
 import type { ErrorLogContext } from '../error-log/error-log.types.js';
+import { StoreUnavailableError } from '../errors.js';
 
 /**
  * Signature of the function used to fetch live status for a single repo path.
@@ -207,12 +208,25 @@ export class PollingManager {
 
     /**
      * Collects the absolute paths of every repository in every workspace of
-     * every project that currently exists in the data store.
+     * every visible project of every store. Projects of unavailable stores
+     * are skipped (one `info` entry per cycle) and never fail the cycle.
      */
     private getAllRepoPaths(): string[] {
         const repoPaths: string[] = [];
+        const skippedProjectIds: string[] = [];
         for (const entry of this.projectManager.list()) {
-            const project = this.projectManager.getById(entry.Id);
+            let project;
+            try {
+                project = this.projectManager.getById(entry.Id);
+            } catch (err) {
+                // A store that became unavailable between list() and getById()
+                // must not fail the cycle: skip its project.
+                if (err instanceof StoreUnavailableError) {
+                    skippedProjectIds.push(entry.Id);
+                    continue;
+                }
+                throw err;
+            }
             if (!project) continue;
             for (const workspaceId of Object.keys(project.Workspaces)) {
                 for (const repoId of project.Repositories) {
@@ -226,6 +240,16 @@ export class PollingManager {
                     );
                 }
             }
+        }
+        // One info entry per cycle, however many projects were skipped.
+        if (skippedProjectIds.length > 0) {
+            this.errorLogManager?.append({
+                Severity: 'info',
+                Source: 'polling',
+                Operation: 'status-poll',
+                Context: {},
+                Message: `Skipped project(s) in unavailable stores: ${skippedProjectIds.join(', ')}.`,
+            });
         }
         return repoPaths;
     }

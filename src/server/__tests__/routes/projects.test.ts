@@ -6,6 +6,7 @@ import { NotFoundError } from '../../../errors.js';
 import type { ProjectData, ProjectIndexEntry } from '../../../models/project/project.types.js';
 import { mockRequest, mockResponse, type MockResponse } from '../helpers/mock-http.js';
 import { makeMockErrorLogManager } from '../helpers/mock-error-log-manager.js';
+import { StoreUnavailableError, StoreReadOnlyError } from '../../../errors.js';
 
 // ---------------------------------------------------------------------------
 // Mock WorkspaceArtifactsOrchestrator
@@ -128,15 +129,41 @@ function makeProject(id: string, name: string, repoIds: string[] = [], workspace
 class MockProjectManager {
     private store: ProjectData[] = [];
 
+    /** Store of each project; absent means the default store. */
+    storeIds = new Map<string, string>();
+    createStoreIds: Array<string | undefined> = [];
+    moves: Array<{ projectId: string; targetStoreId: string }> = [];
+
     list(): ProjectIndexEntry[] {
-        return this.store.map((p) => ({ Id: p.Id, Name: p.Name }));
+        return this.store.map((p) => ({ Id: p.Id, Name: p.Name, StoreId: this.storeIds.get(p.Id) ?? 'default' }));
+    }
+
+    getStoreIdOf(id: string): string {
+        if (!this.store.some((p) => p.Id === id)) {
+            throw new NotFoundError(`Project with ID "${id}" does not exist.`);
+        }
+        return this.storeIds.get(id) ?? 'default';
+    }
+
+    moveToStore(projectId: string, targetStoreId: string): ProjectData {
+        const project = this.store.find((p) => p.Id === projectId);
+        if (!project) throw new NotFoundError(`Cannot move: project with ID "${projectId}" does not exist.`);
+        if (targetStoreId === 'ghost') throw new NotFoundError(`Store "${targetStoreId}" does not exist.`);
+        if (this.getStoreIdOf(projectId) === targetStoreId) {
+            throw new Error(`Project "${projectId}" already lives in store "${targetStoreId}".`);
+        }
+        this.moves.push({ projectId, targetStoreId });
+        this.storeIds.set(projectId, targetStoreId);
+        return project;
     }
 
     getById(id: string): ProjectData | undefined {
         return this.store.find((p) => p.Id === id);
     }
 
-    create(name: string, repositoryIds: string[], description?: string, id?: string): ProjectData {
+    create(name: string, repositoryIds: string[], description?: string, id?: string, storeId?: string): ProjectData {
+        this.createStoreIds.push(storeId);
+        if (storeId === 'offline') throw new StoreUnavailableError('Store "offline" is not available.');
         const resolvedId = id ?? name.toLowerCase().replace(/\s+/g, '-');
 
         const duplicate = this.store.find((p) => p.Id === resolvedId);
@@ -147,6 +174,7 @@ class MockProjectManager {
         const project = makeProject(resolvedId, name, repositoryIds);
         if (description !== undefined) project.Description = description;
         this.store.push(project);
+        if (storeId !== undefined) this.storeIds.set(resolvedId, storeId);
         return project;
     }
 
@@ -906,4 +934,163 @@ test('GET /api/projects/:id exposes Directives and RepositoryRoles', () => {
     const body = JSON.parse(mock.body) as ProjectData;
     assert.deepEqual(body.RepositoryRoles, { 'repo-a': 'Core' });
     assert.strictEqual(body.Directives?.[0].Text, 'One');
+});
+
+// ---------------------------------------------------------------------------
+// Store errors (WP-018)
+// ---------------------------------------------------------------------------
+
+test('DELETE /api/projects/:id: StoreUnavailableError from getById -> 409', () => {
+    const { router, pm } = buildSut();
+    pm.getById = () => { throw new StoreUnavailableError('Store offline.'); };
+    const mock = mockResponse();
+    router.handle(mockRequest('DELETE', '/api/projects/p1'), mock.res);
+    assert.strictEqual(mock.statusCode, 409);
+    assert.equal(JSON.parse(mock.body).error, 'Store offline.');
+});
+
+test('DELETE /api/projects/:id: StoreReadOnlyError from remove -> 409', () => {
+    const { router, pm } = buildSut();
+    pm.remove = () => { throw new StoreReadOnlyError('Store is read-only.'); };
+    const mock = mockResponse();
+    router.handle(mockRequest('DELETE', '/api/projects/p1'), mock.res);
+    assert.strictEqual(mock.statusCode, 409);
+    assert.equal(JSON.parse(mock.body).error, 'Store is read-only.');
+});
+
+test('DELETE /api/projects/:id: unknown ID still answers 404', () => {
+    const { router } = buildSut();
+    const mock = mockResponse();
+    router.handle(mockRequest('DELETE', '/api/projects/ghost'), mock.res);
+    assert.strictEqual(mock.statusCode, 404);
+});
+
+test('GET /api/projects/:id: getById throwing StoreUnavailableError is answered 409 by the router net', async () => {
+    const { router, pm } = buildSut();
+    pm.getById = () => { throw new StoreUnavailableError('Store offline.'); };
+    const mock = mockResponse();
+    router.handle(mockRequest('GET', '/api/projects/p1'), mock.res);
+    await flushAsync();
+    assert.ok(mock.statusCode !== undefined, 'a response must have been written');
+    assert.strictEqual(mock.statusCode, 409);
+});
+
+// ---------------------------------------------------------------------------
+// Stores (WP-019): storeId on create, StoreId on reads, move
+// ---------------------------------------------------------------------------
+
+test('POST /api/projects: storeId is passed to the manager; omitted otherwise', async () => {
+    const { router, pm } = buildSut();
+    let mock = mockResponse();
+    router.handle(mockRequest('POST', '/api/projects', { name: 'In Team', storeId: 'team' }), mock.res);
+    await flushAsync();
+    assert.strictEqual(mock.statusCode, 201);
+    mock = mockResponse();
+    router.handle(mockRequest('POST', '/api/projects', { name: 'Plain' }), mock.res);
+    await flushAsync();
+    assert.strictEqual(mock.statusCode, 201);
+    assert.deepEqual(pm.createStoreIds, ['team', undefined]);
+});
+
+test('POST /api/projects: invalid storeId type -> 400', async () => {
+    const { router } = buildSut();
+    const mock = mockResponse();
+    router.handle(mockRequest('POST', '/api/projects', { name: 'X', storeId: 5 }), mock.res);
+    await flushAsync();
+    assert.strictEqual(mock.statusCode, 400);
+});
+
+test('POST /api/projects: Store*Error -> 409 with message; orphaned-folder style rejection stays 400', async () => {
+    const { router, pm } = buildSut();
+    let mock = mockResponse();
+    router.handle(mockRequest('POST', '/api/projects', { name: 'X', storeId: 'offline' }), mock.res);
+    await flushAsync();
+    assert.strictEqual(mock.statusCode, 409);
+    assert.match(JSON.parse(mock.body).error, /not available/);
+
+    pm.create = () => { throw new Error('A workspace folder "x" already exists on disk.'); };
+    mock = mockResponse();
+    router.handle(mockRequest('POST', '/api/projects', { name: 'X' }), mock.res);
+    await flushAsync();
+    assert.strictEqual(mock.statusCode, 400);
+    assert.match(JSON.parse(mock.body).error, /workspace folder/);
+});
+
+test('rename: an orphaned-workspace-folder rejection answers 400 with the message', async () => {
+    const { router, pm } = buildSut();
+    pm.seed([makeProject('a', 'A')]);
+    pm.rename = () => { throw new Error('A workspace folder "b" already exists on disk.'); };
+    const mock = mockResponse();
+    router.handle(mockRequest('PUT', '/api/projects/a/rename', { newId: 'b' }), mock.res);
+    await flushAsync();
+    assert.strictEqual(mock.statusCode, 400);
+    assert.match(JSON.parse(mock.body).error, /workspace folder/);
+});
+
+test('GET /api/projects entries carry StoreId; GET /api/projects/:id includes StoreId', () => {
+    const { router, pm } = buildSut();
+    pm.seed([makeProject('a', 'A'), makeProject('b', 'B')]);
+    pm.storeIds.set('b', 'team');
+
+    let mock = mockResponse();
+    router.handle(mockRequest('GET', '/api/projects'), mock.res);
+    const list = JSON.parse(mock.body) as ProjectIndexEntry[];
+    assert.strictEqual(list.find((p) => p.Id === 'a')?.StoreId, 'default');
+    assert.strictEqual(list.find((p) => p.Id === 'b')?.StoreId, 'team');
+
+    mock = mockResponse();
+    router.handle(mockRequest('GET', '/api/projects/b'), mock.res);
+    assert.strictEqual(JSON.parse(mock.body).StoreId, 'team');
+});
+
+test('PUT /api/projects/:id/store moves without regenerating artefacts', async () => {
+    const { router, pm, artifacts } = buildSut();
+    pm.seed([makeProject('a', 'A')]);
+    const mock = mockResponse();
+    router.handle(mockRequest('PUT', '/api/projects/a/store', { storeId: 'team' }), mock.res);
+    await flushAsync();
+    assert.strictEqual(mock.statusCode, 200);
+    assert.strictEqual(JSON.parse(mock.body).StoreId, 'team');
+    assert.deepEqual(pm.moves, [{ projectId: 'a', targetStoreId: 'team' }]);
+    assert.deepEqual(artifacts.calls, []);
+});
+
+test('PUT /api/projects/:id/store: missing storeId 400, unknown project/store 404, same store 400, Store*Error 409', async () => {
+    const { router, pm } = buildSut();
+    pm.seed([makeProject('a', 'A')]);
+    const send = async (id: string, body: unknown): Promise<number | undefined> => {
+        const mock = mockResponse();
+        router.handle(mockRequest('PUT', `/api/projects/${id}/store`, body), mock.res);
+        await flushAsync();
+        return mock.statusCode;
+    };
+    assert.strictEqual(await send('a', {}), 400);
+    assert.strictEqual(await send('a', { storeId: '  ' }), 400);
+    assert.strictEqual(await send('nope', { storeId: 'team' }), 404);
+    assert.strictEqual(await send('a', { storeId: 'ghost' }), 404);
+    assert.strictEqual(await send('a', { storeId: 'default' }), 400);
+    pm.moveToStore = () => { throw new StoreReadOnlyError('Target is read-only.'); };
+    assert.strictEqual(await send('a', { storeId: 'team' }), 409);
+});
+
+test('GET /api/projects/..%2Frepositories answers 404', () => {
+    const { router } = buildSut();
+    const mock = mockResponse();
+    router.handle(mockRequest('GET', '/api/projects/..%2Frepositories'), mock.res);
+    assert.strictEqual(mock.statusCode, 404);
+});
+
+test('PUT /api/projects/:id and custom-file reads: Store*Error -> 409', async () => {
+    const { router, pm } = buildSut();
+    pm.seed([makeProject('a', 'A')]);
+    pm.update = () => { throw new StoreReadOnlyError('Read-only.'); };
+    let mock = mockResponse();
+    router.handle(mockRequest('PUT', '/api/projects/a', { name: 'New' }), mock.res);
+    await flushAsync();
+    assert.strictEqual(mock.statusCode, 409);
+
+    (pm as unknown as { listCustomFiles: () => never }).listCustomFiles = () => { throw new StoreUnavailableError('Offline.'); };
+    mock = mockResponse();
+    router.handle(mockRequest('GET', '/api/projects/a/custom-files'), mock.res);
+    assert.strictEqual(mock.statusCode, 409);
 });

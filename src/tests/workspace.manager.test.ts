@@ -580,3 +580,22 @@ test('workspace operations on project A do not affect project B workspaces', () 
     assert.strictEqual(bWorkspaces[0].WorkspaceID, 'STABLE');
     assert.strictEqual(bWorkspaces[0].Description, 'Stable workspace');
 });
+
+// ─── Inherited-key workspace IDs ─────────────────────────────────────────────
+
+const INHERITED_IDS = ['__proto__', 'constructor', 'toString'];
+
+test('inherited-key workspace IDs never resolve in WorkspaceManager', () => {
+    const base = makeTempDir();
+    const { repoManager, projectManager, workspaceManager } = makeManagers(base);
+    const id = makeProject(projectManager, repoManager);
+    for (const wsId of INHERITED_IDS) {
+        assert.strictEqual(workspaceManager.getById(id, wsId), undefined, wsId);
+        assert.throws(() => workspaceManager.update(id, wsId, { Notes: 'x' }), NotFoundError, wsId);
+        assert.throws(() => workspaceManager.update(id, wsId, { Description: 'x' }), NotFoundError, wsId);
+        assert.throws(() => workspaceManager.rename(id, wsId, 'NEWID'), NotFoundError, wsId);
+        assert.throws(() => workspaceManager.remove(id, wsId), NotFoundError, wsId);
+    }
+    assert.strictEqual(Object.prototype.hasOwnProperty.call(Object.prototype, 'Description'), false);
+    assert.strictEqual(Object.prototype.hasOwnProperty.call(Object.prototype, 'Notes'), false);
+});

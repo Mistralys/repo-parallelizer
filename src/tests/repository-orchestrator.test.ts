@@ -15,6 +15,7 @@ import { ErrorLogManager } from '../error-log/error-log.manager.js';
 import type { RepositoryInfoSyncOrchestrator } from '../orchestration/repository-info-sync.js';
 import type { RepositoryFileManager } from '../models/repository/repository-file.manager.js';
 import type { AppConfig } from '../config/config.types.js';
+import { StoreReadOnlyError, StoreUnavailableError } from '../errors.js';
 import { setupFakeGit, makeTestConfig } from './test-helpers.js';
 
 // ─── Global fixtures ──────────────────────────────────────────────────────────
@@ -1228,4 +1229,103 @@ test('addRepositoryToProject does NOT write a credentials/info log entry for SSH
     const { entries } = errorLogManager.list({ source: 'credentials' });
     const infoEntry = entries.find((e) => e.Severity === 'info');
     assert.strictEqual(infoEntry, undefined, 'SSH clones (credential === null) must NOT produce a credentials/info entry');
+});
+
+// ─── Project stores: read-only / unavailable ──────────────────────────────────
+
+interface StoreFixture {
+    config: AppConfig;
+    root: string;
+    repoManager: RepositoryManager;
+    projectManager: ProjectManager;
+    errorLogManager: ErrorLogManager;
+    orchestrator: RepositoryOrchestrator;
+}
+
+/** `repo-s` is used by `default-proj` (default store) and `team-proj` (folder store `team`); clone folders are made by hand. */
+function makeStoreFixture(): StoreFixture {
+    const base = makeTempDir();
+    const config = makeTestConfig(base);
+    initializeStorage(config);
+    const root = path.join(base, 'team-store');
+    fs.mkdirSync(path.join(root, '.workspace', 'projects'), { recursive: true });
+    fs.writeFileSync(
+        path.join(root, '.workspace', 'store.json'),
+        JSON.stringify({ Kind: 'paralizer-store', Id: 'team', Name: 'Team', SchemaVersion: 1 }),
+    );
+    config.stores = [{ id: 'team', path: root }];
+    const repoManager = new RepositoryManager(config);
+    const projectManager = new ProjectManager(config, repoManager);
+    const workspaceArtifacts = new WorkspaceArtifactsOrchestrator(config, projectManager, repoManager);
+    const errorLogManager = new ErrorLogManager(config);
+    const orchestrator = new RepositoryOrchestrator(config, projectManager, repoManager, workspaceArtifacts, errorLogManager);
+    repoManager.add({ url: 'https://example.com/org/repo-s.git', id: 'repo-s' });
+    projectManager.create('Default Proj', ['repo-s'], undefined, 'default-proj');
+    projectManager.create('Team Proj', ['repo-s'], undefined, 'team-proj', 'team');
+    for (const id of ['default-proj', 'team-proj']) {
+        fs.mkdirSync(path.join(config.projectsFolder, id, 'STABLE', 'repo-s'), { recursive: true });
+    }
+    return { config, root, repoManager, projectManager, errorLogManager, orchestrator };
+}
+
+function setStoreReadOnly(root: string): void {
+    fs.writeFileSync(
+        path.join(root, '.workspace', 'store.json'),
+        JSON.stringify({ Kind: 'paralizer-store', Id: 'team', Name: 'Team', SchemaVersion: 99 }),
+    );
+}
+
+test('removeRepositoryFromProject throws before deleting any clone when the store is read-only', () => {
+    const fx = makeStoreFixture();
+    setStoreReadOnly(fx.root);
+    const projectFile = path.join(fx.root, '.workspace', 'projects', 'team-proj', 'project.json');
+    const before = fs.readFileSync(projectFile);
+
+    assert.throws(() => fx.orchestrator.removeRepositoryFromProject('team-proj', 'repo-s'), StoreReadOnlyError);
+
+    assert.ok(fs.existsSync(path.join(fx.config.projectsFolder, 'team-proj', 'STABLE', 'repo-s')));
+    assert.ok(fs.readFileSync(projectFile).equals(before));
+});
+
+test('removeRepositoryFromProject throws before deleting any clone when the store is unavailable', () => {
+    const fx = makeStoreFixture();
+    fs.renameSync(fx.root, `${fx.root}-gone`);
+
+    assert.throws(() => fx.orchestrator.removeRepositoryFromProject('team-proj', 'repo-s'), StoreUnavailableError);
+    assert.ok(fs.existsSync(path.join(fx.config.projectsFolder, 'team-proj', 'STABLE', 'repo-s')));
+});
+
+test('deleteRepositoryGlobally aborts with StoreReadOnlyError naming project and store, changing nothing', () => {
+    const fx = makeStoreFixture();
+    setStoreReadOnly(fx.root);
+
+    assert.throws(
+        () => fx.orchestrator.deleteRepositoryGlobally('repo-s'),
+        (err: Error) => err instanceof StoreReadOnlyError && err.message.includes('team-proj') && err.message.includes('"team"'),
+    );
+
+    assert.ok(fs.existsSync(path.join(fx.config.projectsFolder, 'default-proj', 'STABLE', 'repo-s')));
+    assert.ok(fs.existsSync(path.join(fx.config.projectsFolder, 'team-proj', 'STABLE', 'repo-s')));
+    assert.deepStrictEqual(fx.projectManager.getById('default-proj')?.Repositories, ['repo-s']);
+    assert.ok(fx.repoManager.getById('repo-s') !== undefined);
+    assert.strictEqual(fx.errorLogManager.list({ source: 'repository-audit' }).entries.length, 0);
+});
+
+test('deleteRepositoryGlobally with an unavailable store processes visible projects and warns about the unchecked store', () => {
+    const fx = makeStoreFixture();
+    fs.renameSync(fx.root, `${fx.root}-gone`);
+
+    fx.orchestrator.deleteRepositoryGlobally('repo-s');
+
+    assert.deepStrictEqual(fx.projectManager.getById('default-proj')?.Repositories, []);
+    assert.ok(!fs.existsSync(path.join(fx.config.projectsFolder, 'default-proj', 'STABLE', 'repo-s')));
+    assert.strictEqual(fx.repoManager.getById('repo-s'), undefined);
+
+    const { entries } = fx.errorLogManager.list({ source: 'repository-audit' });
+    const warning = entries.find((e) => e.Severity === 'warning' && e.Operation === 'delete-repository-global');
+    assert.ok(warning !== undefined, 'expected a warning entry');
+    assert.match(warning.Message, /"team"/);
+    const summary = entries.find((e) => e.Severity === 'audit' && e.Operation === 'delete-repository-global');
+    assert.ok(summary !== undefined);
+    assert.deepStrictEqual(JSON.parse(summary.Details ?? '{}'), { projects: ['default-proj'], uncheckedStores: ['team'] });
 });

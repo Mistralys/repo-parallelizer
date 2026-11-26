@@ -41,6 +41,7 @@ const { window } = dom;
 globalThis.document    = window.document;
 globalThis.window      = window;
 globalThis.location    = window.location;
+globalThis.history     = window.history;
 globalThis.HTMLElement = window.HTMLElement;
 globalThis.CSS         = window.CSS ?? { escape: (s) => s.replace(/[!"#$%&'()*+,./:;<=>?@[\\\]^`{|}~]/g, '\\$&') };
 globalThis.Event       = window.Event;
@@ -532,6 +533,81 @@ test('AC-T7 — buildCredentialRow delete confirmation message shows host and la
         assert.match(expectedMessage, /This action cannot be undone/);
     } finally {
         repositoriesList = [];
+        cleanupContainers();
+    }
+});
+
+// ---------------------------------------------------------------------------
+// WP-022 — tab shell (General / Storage)
+// ---------------------------------------------------------------------------
+
+api.stores = {
+    list: async () => [],
+    aliases: { list: async () => [] },
+};
+
+test('WP-022 — General is the default tab and holds all four sections and the Save footer', async () => {
+    const container = await renderAndWait();
+    try {
+        const general = container.querySelector('#settings-tab-panel-general');
+        assert.ok(general.classList.contains('active'));
+        assert.strictEqual(general.querySelectorAll('section.settings-section').length, 4);
+        assert.ok(general.querySelector('footer.settings-footer'));
+        const storage = container.querySelector('#settings-tab-panel-storage');
+        assert.ok(!storage.classList.contains('active'));
+        assert.strictEqual(storage.children.length, 0, 'Storage tab is built lazily');
+        const labels = [...container.querySelectorAll('nav.tab-nav .tab-btn')].map((b) => b.textContent);
+        assert.deepStrictEqual(labels, ['General', 'Storage']);
+    } finally {
+        cleanupContainers();
+    }
+});
+
+test('WP-022 — clicking Storage activates it, updates the hash without re-render and hides the Save footer', async () => {
+    const container = await renderAndWait();
+    try {
+        const generalSection = container.querySelector('section.settings-section');
+        container.querySelector('.tab-btn[data-tab="storage"]').click();
+        await new Promise((r) => setTimeout(r, 0));
+        assert.strictEqual(window.location.hash, '#/settings/storage');
+        const storage = container.querySelector('#settings-tab-panel-storage');
+        assert.ok(storage.classList.contains('active'));
+        assert.ok(storage.querySelector('.storage-tab'));
+        assert.strictEqual(storage.querySelector('footer.settings-footer'), null);
+        assert.ok(!container.querySelector('#settings-tab-panel-general').classList.contains('active'));
+        assert.strictEqual(container.querySelector('section.settings-section'), generalSection, 'no re-render');
+
+        container.querySelector('.tab-btn[data-tab="general"]').click();
+        assert.strictEqual(window.location.hash, '#/settings');
+    } finally {
+        cleanupContainers();
+    }
+});
+
+test('WP-022 — params.tab = storage opens the Storage tab directly', async () => {
+    const container = document.createElement('div');
+    container.id = 'app';
+    document.body.appendChild(container);
+    try {
+        const cleanup = renderSettings(container, { tab: 'storage' });
+        await new Promise((r) => setTimeout(r, 0));
+        assert.ok(container.querySelector('#settings-tab-panel-storage').classList.contains('active'));
+        assert.ok(container.querySelector('.storage-tab'));
+        assert.strictEqual(typeof cleanup, 'function');
+        cleanup();
+    } finally {
+        cleanupContainers();
+    }
+});
+
+test('WP-022 — an unknown tab falls back to General', async () => {
+    const container = document.createElement('div');
+    container.id = 'app';
+    document.body.appendChild(container);
+    try {
+        renderSettings(container, { tab: 'bogus' });
+        assert.ok(container.querySelector('#settings-tab-panel-general').classList.contains('active'));
+    } finally {
         cleanupContainers();
     }
 });

@@ -9,6 +9,7 @@ import { NotFoundError } from '../../../errors.js';
 import type { WorkspaceInfo } from '../../../models/workspace/workspace.types.js';
 import { mockRequest, mockResponse, type MockResponse } from '../helpers/mock-http.js';
 import { makeMockErrorLogManager } from '../helpers/mock-error-log-manager.js';
+import { StoreUnavailableError } from '../../../errors.js';
 
 // ---------------------------------------------------------------------------
 // Mock WorkspaceArtifactsOrchestrator
@@ -875,4 +876,32 @@ test('T-30: a throwing regeneration does not change the response, but logs a war
     assert.strictEqual(mock.statusCode, 201);
     assert.strictEqual(errorLog.appendedEntries.length, 1);
     assert.strictEqual(errorLog.appendedEntries[0].Severity, 'warning');
+});
+
+// ---------------------------------------------------------------------------
+// Store errors: resolveWorkspace mapping and router safety net (WP-018)
+// ---------------------------------------------------------------------------
+
+test('workspaces resolveWorkspace: StoreUnavailableError -> 409 with message, NotFoundError -> 404', () => {
+    for (const [err, status] of [[new StoreUnavailableError('Store offline.'), 409], [new NotFoundError('gone'), 404]] as const) {
+        const { router, wm } = buildSut();
+        wm.seedProject('proj-a', ['DEV']);
+        wm.getById = () => { throw err; };
+        const mock = mockResponse();
+        router.handle(mockRequest('GET', '/api/projects/proj-a/workspaces/DEV'), mock.res);
+        assert.strictEqual(mock.statusCode, status);
+        assert.equal(JSON.parse(mock.body).error, err.message);
+    }
+});
+
+test('GET .../health: getById throwing StoreUnavailableError is answered 409 by the router net', async () => {
+    const { router } = buildSut({
+        projectManager: { getById: () => { throw new StoreUnavailableError('Store offline.'); } },
+    });
+    const mock = mockResponse();
+    router.handle(mockRequest('GET', '/api/projects/proj-a/workspaces/DEV/health'), mock.res);
+    await flushAsync();
+    assert.ok(mock.statusCode !== undefined, 'a response must have been written');
+    assert.strictEqual(mock.statusCode, 409);
+    assert.equal(JSON.parse(mock.body).error, 'Store offline.');
 });

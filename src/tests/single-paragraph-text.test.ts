@@ -65,3 +65,21 @@ test('normaliseSingleParagraph: enforces max length after collapsing', () => {
 test('normaliseSingleParagraph: rejects marker text naming the field', () => {
     assert.throws(() => normaliseSingleParagraph(GENERATED_BEGIN_MARKER, 500, 'Field'), /Field must not contain/);
 });
+
+// Unicode line separators
+
+test('collapseToSingleLine: U+2028, U+2029, U+0085 collapse to a single space', () => {
+    assert.strictEqual(collapseToSingleLine('a b'), 'a b');
+    assert.strictEqual(collapseToSingleLine('a b'), 'a b');
+    assert.strictEqual(collapseToSingleLine('a\u0085b'), 'a b');
+    assert.strictEqual(collapseToSingleLine(' a \u0085b '), 'a  b');
+    assert.strictEqual(collapseToSingleLine('a\r\n b'), 'a  b');
+});
+
+test('collapseToSingleLine: identity for text without line breaks', () => {
+    assert.strictEqual(collapseToSingleLine('plain text'), 'plain text');
+});
+
+test('normaliseSingleParagraph: rejects a value empty after collapsing Unicode separators', () => {
+    assert.throws(() => normaliseSingleParagraph('  \u0085', 10, 'Directive'), /Directive is required/);
+});

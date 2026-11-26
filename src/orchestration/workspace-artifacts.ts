@@ -20,6 +20,7 @@ import { getToolRoot } from '../utils/paths.js';
 import type { RepositoryInfoSyncOrchestrator } from './repository-info-sync.js';
 import type { ErrorLogManager } from '../error-log/error-log.manager.js';
 import type { RepositoryFileManager } from '../models/repository/repository-file.manager.js';
+import { StoreUnavailableError } from '../errors.js';
 
 /**
  * Overrides accepted by {@link WorkspaceArtifactsOrchestrator.regenerateWorkspace}.
@@ -415,7 +416,8 @@ export class WorkspaceArtifactsOrchestrator {
      * currently lists `repositoryId` among its repositories.
      *
      * Uses `ProjectManager.list()` + `getById()` to enumerate all projects;
-     * projects that do not reference the repository are skipped without error.
+     * projects that do not reference the repository are skipped without error,
+     * as are projects whose store is unavailable.
      *
      * Also triggers a repository info sync for `repositoryId` once up front,
      * independent of project membership — a repository with no project at
@@ -427,7 +429,15 @@ export class WorkspaceArtifactsOrchestrator {
         this.safeSync(repositoryId);
 
         for (const entry of this.projectManager.list()) {
-            const project = this.projectManager.getById(entry.Id);
+            let project;
+            try {
+                project = this.projectManager.getById(entry.Id);
+            } catch (error) {
+                // A store that became unavailable since list(): its projects
+                // cannot be regenerated now; skip rather than fail.
+                if (error instanceof StoreUnavailableError) continue;
+                throw error;
+            }
             if (!project) continue;
             if (!project.Repositories.includes(repositoryId)) continue;
 

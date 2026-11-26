@@ -10,6 +10,14 @@
  *
  *   const repos = await api.repositories.list();
  *   const project = await api.projects.get('my-project');
+ *
+ * Naming rule for removal methods:
+ *   - Top-level entities (a project, a workspace, a repository) are removed
+ *     with `delete(id)`.
+ *   - Items of a nested collection (custom files, directives, aliases,
+ *     credentials, files) are removed with `remove(...)`.
+ *   - Exception by meaning: `api.stores.disconnect(id)` only unregisters a
+ *     store; its folder is left untouched, so it is not a delete.
  */
 
 // ---------------------------------------------------------------------------
@@ -494,6 +502,16 @@ const projects = {
     },
 
     /**
+     * Move a project to another store (no artefact regeneration).
+     * @param {string} id
+     * @param {string} storeId
+     * @returns {Promise<ProjectResponse>} The project data plus `StoreId`.
+     */
+    moveToStore(id, storeId) {
+        return request('PUT', `/api/projects/${encodeURIComponent(id)}/store`, { storeId });
+    },
+
+    /**
      * Add a repository to a project.
      * @param {string} projectId
      * @param {string} repoId
@@ -578,7 +596,7 @@ const projects = {
          * @param {string} fileId
          * @returns {Promise<void>}
          */
-        delete(projectId, fileId) {
+        remove(projectId, fileId) {
             return request(
                 'DELETE',
                 `/api/projects/${encodeURIComponent(projectId)}/custom-files/${encodeURIComponent(fileId)}`,
@@ -1255,11 +1273,160 @@ const notes = {
 // ---------------------------------------------------------------------------
 
 /**
+ * Project store endpoints (`/api/stores`): lifecycle, review, repository
+ * aliases, materialize and regeneration. Responses are passed through as
+ * returned by the server.
+ * @namespace api.stores
+ */
+const stores = {
+    /** @returns {Promise<Object[]>} All stores, built-in default first. */
+    list() {
+        return request('GET', '/api/stores');
+    },
+
+    /**
+     * Preview a folder as a store without registering it.
+     * @param {string} path
+     * @returns {Promise<Object>}
+     */
+    preview(path) {
+        return request('POST', '/api/stores/preview', { path });
+    },
+
+    /**
+     * Create and register a new folder store.
+     * @param {{ path: string, id: string, name: string, description?: string }} data
+     * @returns {Promise<Object>}
+     */
+    create(data) {
+        return request('POST', '/api/stores/create', data);
+    },
+
+    /**
+     * Connect an existing folder store (trust-gated by the server).
+     * @param {string} path
+     * @param {boolean} trustAcknowledged
+     * @returns {Promise<Object>}
+     */
+    connect(path, trustAcknowledged) {
+        return request('POST', '/api/stores/connect', { path, trustAcknowledged });
+    },
+
+    /**
+     * Edit a store.
+     * @param {string} id
+     * @param {{ name?: string, description?: string, path?: string }} data
+     * @returns {Promise<Object>}
+     */
+    update(id, data) {
+        return request('PUT', `/api/stores/${encodeURIComponent(id)}`, data);
+    },
+
+    /**
+     * Disconnect a store (registration only; the folder is left untouched).
+     * @param {string} id
+     * @returns {Promise<Object>}
+     */
+    disconnect(id) {
+        return request('DELETE', `/api/stores/${encodeURIComponent(id)}`);
+    },
+
+    /**
+     * Re-read a store from disk and report changes.
+     * @param {string} id
+     * @returns {Promise<Object>}
+     */
+    refresh(id) {
+        return request('POST', `/api/stores/${encodeURIComponent(id)}/refresh`);
+    },
+
+    /**
+     * Acknowledge the store's current content as reviewed.
+     * @param {string} id
+     * @returns {Promise<Object>}
+     */
+    acknowledge(id) {
+        return request('POST', `/api/stores/${encodeURIComponent(id)}/acknowledge`);
+    },
+
+    /**
+     * Repository aliases of a store.
+     * @namespace api.stores.aliases
+     */
+    aliases: {
+        /**
+         * @param {string} storeId
+         * @returns {Promise<Object[]>}
+         */
+        list(storeId) {
+            return request('GET', `/api/stores/${encodeURIComponent(storeId)}/aliases`);
+        },
+
+        /**
+         * Map a store repository ID to a local repository.
+         * @param {string} storeId
+         * @param {string} storeRepositoryId
+         * @param {string} localId
+         * @returns {Promise<Object>}
+         */
+        set(storeId, storeRepositoryId, localId) {
+            return request(
+                'PUT',
+                `/api/stores/${encodeURIComponent(storeId)}/aliases/${encodeURIComponent(storeRepositoryId)}`,
+                { localId },
+            );
+        },
+
+        /**
+         * @param {string} storeId
+         * @param {string} storeRepositoryId
+         * @returns {Promise<Object>}
+         */
+        remove(storeId, storeRepositoryId) {
+            return request(
+                'DELETE',
+                `/api/stores/${encodeURIComponent(storeId)}/aliases/${encodeURIComponent(storeRepositoryId)}`,
+            );
+        },
+    },
+
+    /**
+     * Materialize preview: classify each store project's repository
+     * references against local repositories.
+     * @param {string} id
+     * @returns {Promise<Object>}
+     */
+    materializePreview(id) {
+        return request('GET', `/api/stores/${encodeURIComponent(id)}/materialize`);
+    },
+
+    /**
+     * Apply materialize.
+     * @param {string} id
+     * @param {Object[]} [resolutions]
+     * @returns {Promise<Object>}
+     */
+    materializeApply(id, resolutions = []) {
+        return request('POST', `/api/stores/${encodeURIComponent(id)}/materialize`, { resolutions });
+    },
+
+    /**
+     * Regenerate workspace artefacts of every project in the store.
+     * @param {string} id
+     * @returns {Promise<Object>}
+     */
+    regenerate(id) {
+        return request('POST', `/api/stores/${encodeURIComponent(id)}/regenerate`);
+    },
+};
+
+/**
  * Namespaced API client.
  *
  * @type {{
  *   repositories: typeof repositories,
  *   projects:     typeof projects,
+ *   stores:       typeof stores,
  *   workspaces:   typeof workspaces,
  *   branches:     typeof branches,
  *   status:       typeof status,
@@ -1272,6 +1439,7 @@ const notes = {
 export const api = {
     repositories,
     projects,
+    stores,
     workspaces,
     branches,
     status,

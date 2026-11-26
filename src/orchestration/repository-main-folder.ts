@@ -1,5 +1,6 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { ConflictError } from '../errors.js';
 import { cloneRepository, setSparseCheckout, FILTER_UNSUPPORTED_WARNING } from '../git/git-clone.js';
 import { getCurrentBranch, getDefaultBranch, switchBranch, branchExists } from '../git/git-branch.js';
 import { getRemoteUrl, remoteUrlsMatch, countAheadBehind } from '../git/git-remote.js';
@@ -75,7 +76,7 @@ export class MainFolderGitError extends Error {
  * actionable instruction ("push an initial commit first") rather than an
  * opaque low-level git error.
  */
-export class MainFolderPreconditionError extends Error {
+export class MainFolderPreconditionError extends ConflictError {
     constructor(message: string) {
         super(message);
         this.name = 'MainFolderPreconditionError';

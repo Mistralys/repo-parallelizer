@@ -4,8 +4,7 @@ import type { ProjectManager } from '../../models/project/project.manager.js';
 import type { WorkspaceArtifactsOrchestrator } from '../../orchestration/workspace-artifacts.js';
 import type { RepositoryOrchestrator } from '../../orchestration/repository-orchestrator.js';
 import type { ErrorLogManager } from '../../error-log/error-log.manager.js';
-import { NotFoundError } from '../../errors.js';
-import { parseJsonBody, sendJson, sendError, isPlainObject } from '../requestUtils.js';
+import { errorStatus, parseJsonBody, sendJson, sendError, isPlainObject, readStringField } from '../requestUtils.js';
 import type { ProjectData } from '../../models/project/project.types.js';
 import type { CustomFileInput } from '../../models/project/custom-file.js';
 
@@ -25,9 +24,10 @@ import type { CustomFileInput } from '../../models/project/custom-file.js';
  * |--------|-------------------------------------------|---------|---------|
  * | GET    | /api/projects                             | 200     | —       |
  * | GET    | /api/projects/:id                         | 200     | 404     |
- * | POST   | /api/projects                             | 201     | 400     |
+ * | POST   | /api/projects                             | 201     | 400/404/409 |
  * | PUT    | /api/projects/:id                         | 200     | 404     |
- * | PUT    | /api/projects/:id/rename                  | 200     | 404/400 |
+ * | PUT    | /api/projects/:id/rename                  | 200     | 404/400/409 |
+ * | PUT    | /api/projects/:id/store                   | 200     | 404/400/409 |
  * | DELETE | /api/projects/:id                         | 204     | 404     |
  * | POST   | /api/projects/:id/repositories            | 200     | 404/400 |
  * | DELETE | /api/projects/:id/repositories/:repoId   | 204     | 404, 500 |
@@ -40,6 +40,13 @@ import type { CustomFileInput } from '../../models/project/custom-file.js';
  * | PUT    | /api/projects/:id/directives/:directiveId | 200     | 404/400 |
  * | DELETE | /api/projects/:id/directives/:directiveId | 204     | 404     |
  * | PUT    | /api/projects/:id/repositories/:repoId/role | 200   | 404/400 |
+ *
+ * `GET /api/projects` entries carry `StoreId`; `GET /api/projects/:id` adds a
+ * `StoreId` field (from `getStoreIdOf`, it is not part of `ProjectData`).
+ * `POST /api/projects` accepts an optional `storeId`; `PUT /:id/store { storeId }`
+ * moves a project to another store without regenerating any artefact. A
+ * `Store*Error` (or any `ConflictError`) thrown by a handler answers 409 with
+ * its message, an unknown store or project 404.
  *
  * The directive and role mutations (request bodies `{ text }` and `{ role }`)
  * are followed by a best-effort `refreshProjectIndexes()` that rewrites the
@@ -131,6 +138,7 @@ export function registerProjectRoutes(
         res: ServerResponse,
         projectId: string,
     ): ProjectData | undefined {
+        // A `StoreUnavailableError` propagates to the router safety net (409).
         const project = projectManager.getById(projectId);
         if (project === undefined) {
             sendError(res, 404, `Project with ID "${projectId}" not found.`);
@@ -161,7 +169,14 @@ export function registerProjectRoutes(
     ): void => {
         const project = resolveProject(res, params['id']);
         if (project === undefined) return;
-        sendJson(res, 200, project);
+        let storeId: string;
+        try {
+            storeId = projectManager.getStoreIdOf(project.Id);
+        } catch (err) {
+            sendError(res, errorStatus(err, 404), err instanceof Error ? err.message : 'Project not found.');
+            return;
+        }
+        sendJson(res, 200, { ...project, StoreId: storeId });
     });
 
     // ------------------------------------------------------------------
@@ -185,11 +200,12 @@ export function registerProjectRoutes(
             return;
         }
 
-        const { name, repositoryIds, description, id } = body as {
+        const { name, repositoryIds, description, id, storeId } = body as {
             name?: unknown;
             repositoryIds?: unknown;
             description?: unknown;
             id?: unknown;
+            storeId?: unknown;
         };
 
         if (typeof name !== 'string' || name.trim() === '') {
@@ -212,14 +228,19 @@ export function registerProjectRoutes(
             }
         }
 
+        if (storeId !== undefined && (typeof storeId !== 'string' || storeId.trim() === '')) {
+            sendError(res, 400, 'Field storeId must be a non-empty string.');
+            return;
+        }
+
         const explicitId = typeof id === 'string' ? id : undefined;
         const desc = typeof description === 'string' ? description : undefined;
 
         try {
-            const project = projectManager.create(name.trim(), repoIds, desc, explicitId);
+            const project = projectManager.create(name.trim(), repoIds, desc, explicitId, storeId);
             sendJson(res, 201, project);
         } catch (err) {
-            sendError(res, 400, err instanceof Error ? err.message : 'Could not create project.');
+            sendError(res, errorStatus(err, 400), err instanceof Error ? err.message : 'Could not create project.');
         }
     });
 
@@ -270,7 +291,30 @@ export function registerProjectRoutes(
 
             sendJson(res, 200, updated);
         } catch (err) {
-            sendError(res, 404, err instanceof Error ? err.message : 'Project not found.');
+            sendError(res, errorStatus(err, 404), err instanceof Error ? err.message : 'Project not found.');
+        }
+    });
+
+    // ------------------------------------------------------------------
+    // PUT /api/projects/:id/store — move to another store
+    // ------------------------------------------------------------------
+    router.put('/api/projects/:id/store', async (
+        req: IncomingMessage,
+        res: ServerResponse,
+        params: Record<string, string>,
+    ): Promise<void> => {
+        const targetStoreId = await readStringField(req, res, 'storeId');
+        if (targetStoreId === undefined) return;
+        if (targetStoreId.trim() === '') {
+            sendError(res, 400, 'Field storeId must be a non-empty string.');
+            return;
+        }
+        try {
+            // No artefact regeneration: the project's content and workspaces are unchanged.
+            const moved = projectManager.moveToStore(params['id'], targetStoreId.trim());
+            sendJson(res, 200, { ...moved, StoreId: targetStoreId.trim() });
+        } catch (err) {
+            sendError(res, errorStatus(err, 400), err instanceof Error ? err.message : 'Could not move project.');
         }
     });
 
@@ -326,8 +370,7 @@ export function registerProjectRoutes(
             sendJson(res, 200, renamed);
         } catch (err) {
             const msg = err instanceof Error ? err.message : 'Could not rename project.';
-            const is404 = err instanceof NotFoundError;
-            sendError(res, is404 ? 404 : 400, msg);
+            sendError(res, errorStatus(err, 400), msg);
         }
     });
 
@@ -344,12 +387,18 @@ export function registerProjectRoutes(
         // Captured before removal — the workspace list is unavailable once the
         // project's data file is gone, and it's needed to remove every
         // workspace's artefact set below.
-        const project = projectManager.getById(projectId);
-
+        let project: ProjectData | undefined;
         try {
+            project = projectManager.getById(projectId);
             projectManager.remove(projectId);
-        } catch {
-            sendError(res, 404, `Project with ID "${projectId}" not found.`);
+        } catch (err) {
+            sendError(
+                res,
+                errorStatus(err, 404),
+                err instanceof Error && errorStatus(err, 404) === 409
+                    ? err.message
+                    : `Project with ID "${projectId}" not found.`,
+            );
             return;
         }
 
@@ -436,7 +485,7 @@ export function registerProjectRoutes(
         try {
             sendJson(res, 200, projectManager.listCustomFiles(params['id']));
         } catch (err) {
-            sendError(res, 404, err instanceof Error ? err.message : 'Project not found.');
+            sendError(res, errorStatus(err, 404), err instanceof Error ? err.message : 'Project not found.');
         }
     });
 
@@ -460,7 +509,7 @@ export function registerProjectRoutes(
             }
             sendJson(res, 201, created);
         } catch (err) {
-            sendError(res, err instanceof NotFoundError ? 404 : 400, err instanceof Error ? err.message : 'Could not add custom file.');
+            sendError(res, errorStatus(err, 400), err instanceof Error ? err.message : 'Could not add custom file.');
         }
     });
 
@@ -488,7 +537,7 @@ export function registerProjectRoutes(
             }
             sendJson(res, 200, updated);
         } catch (err) {
-            sendError(res, err instanceof NotFoundError ? 404 : 400, err instanceof Error ? err.message : 'Could not update custom file.');
+            sendError(res, errorStatus(err, 400), err instanceof Error ? err.message : 'Could not update custom file.');
         }
     });
 
@@ -510,7 +559,7 @@ export function registerProjectRoutes(
             res.writeHead(204, {});
             res.end('');
         } catch (err) {
-            sendError(res, 404, err instanceof Error ? err.message : 'Custom file not found.');
+            sendError(res, errorStatus(err, 404), err instanceof Error ? err.message : 'Custom file not found.');
         }
     });
 
@@ -538,31 +587,6 @@ export function registerProjectRoutes(
         }
     }
 
-    /** Reads a JSON object body with one required string field; sends a 400 and returns `undefined` otherwise. */
-    async function readStringField(
-        req: IncomingMessage,
-        res: ServerResponse,
-        field: string,
-    ): Promise<string | undefined> {
-        let body: unknown;
-        try {
-            body = await parseJsonBody(req);
-        } catch (err) {
-            sendError(res, 400, err instanceof Error ? err.message : 'Invalid request body.');
-            return undefined;
-        }
-        if (!isPlainObject(body)) {
-            sendError(res, 400, 'Request body must be a JSON object.');
-            return undefined;
-        }
-        const value = (body as Record<string, unknown>)[field];
-        if (typeof value !== 'string') {
-            sendError(res, 400, `Missing required field: ${field} (string).`);
-            return undefined;
-        }
-        return value;
-    }
-
     router.get('/api/projects/:id/directives', (
         _req: IncomingMessage,
         res: ServerResponse,
@@ -571,7 +595,7 @@ export function registerProjectRoutes(
         try {
             sendJson(res, 200, projectManager.listDirectives(params['id'], { kind: 'project' }));
         } catch (err) {
-            sendError(res, err instanceof NotFoundError ? 404 : 400, err instanceof Error ? err.message : 'Project not found.');
+            sendError(res, errorStatus(err, 400), err instanceof Error ? err.message : 'Project not found.');
         }
     });
 
@@ -591,7 +615,7 @@ export function registerProjectRoutes(
             refreshIndexesBestEffort('add-directive', projectId);
             sendJson(res, 201, created);
         } catch (err) {
-            sendError(res, err instanceof NotFoundError ? 404 : 400, err instanceof Error ? err.message : 'Could not add directive.');
+            sendError(res, errorStatus(err, 400), err instanceof Error ? err.message : 'Could not add directive.');
         }
     });
 
@@ -611,7 +635,7 @@ export function registerProjectRoutes(
             refreshIndexesBestEffort('update-directive', projectId);
             sendJson(res, 200, updated);
         } catch (err) {
-            sendError(res, err instanceof NotFoundError ? 404 : 400, err instanceof Error ? err.message : 'Could not update directive.');
+            sendError(res, errorStatus(err, 400), err instanceof Error ? err.message : 'Could not update directive.');
         }
     });
 
@@ -624,7 +648,7 @@ export function registerProjectRoutes(
         try {
             projectManager.removeDirective(projectId, { kind: 'project' }, params['directiveId']);
         } catch (err) {
-            sendError(res, err instanceof NotFoundError ? 404 : 400, err instanceof Error ? err.message : 'Directive not found.');
+            sendError(res, errorStatus(err, 400), err instanceof Error ? err.message : 'Directive not found.');
             return;
         }
         refreshIndexesBestEffort('delete-directive', projectId);
@@ -648,7 +672,7 @@ export function registerProjectRoutes(
             refreshIndexesBestEffort('set-repository-role', projectId);
             sendJson(res, 200, { role: stored });
         } catch (err) {
-            sendError(res, err instanceof NotFoundError ? 404 : 400, err instanceof Error ? err.message : 'Could not set repository role.');
+            sendError(res, errorStatus(err, 400), err instanceof Error ? err.message : 'Could not set repository role.');
         }
     });
 
@@ -694,8 +718,7 @@ export function registerProjectRoutes(
             sendJson(res, 200, updated);
         } catch (err) {
             const msg = err instanceof Error ? err.message : 'Could not link repository.';
-            const is404 = err instanceof NotFoundError;
-            sendError(res, is404 ? 404 : 400, msg);
+            sendError(res, errorStatus(err, 400), msg);
         }
     });
 
