@@ -6,7 +6,8 @@ import { NotFoundError } from '../../../errors.js';
 import type { ProjectData, ProjectIndexEntry } from '../../../models/project/project.types.js';
 import { mockRequest, mockResponse, type MockResponse } from '../helpers/mock-http.js';
 import { makeMockErrorLogManager } from '../helpers/mock-error-log-manager.js';
-import { StoreUnavailableError, StoreReadOnlyError } from '../../../errors.js';
+import { StoreUnavailableError, StoreReadOnlyError, StoreConflictError } from '../../../errors.js';
+import { StoreOrchestrator } from '../../../orchestration/store-orchestrator.js';
 
 // ---------------------------------------------------------------------------
 // Mock WorkspaceArtifactsOrchestrator
@@ -256,7 +257,16 @@ function buildSut(): {
     const artifacts = new MockWorkspaceArtifacts();
     const errorLog = makeMockErrorLogManager();
     const repositoryOrchestrator = new FakeRepositoryOrchestrator(pm, artifacts, errorLog);
-    registerProjectRoutes(router, pm as never, artifacts as never, repositoryOrchestrator as never, errorLog);
+    // Real orchestrator over the mock manager: `moveProject` only needs the
+    // manager and the error log (audit).
+    const storeOrchestrator = new StoreOrchestrator({
+        registry: {} as never,
+        projectManager: pm as never,
+        repositories: {} as never,
+        errorLogManager: errorLog,
+        locations: {} as never,
+    });
+    registerProjectRoutes(router, pm as never, artifacts as never, repositoryOrchestrator as never, errorLog, storeOrchestrator);
     return { router, pm, artifacts, errorLog, repositoryOrchestrator };
 }
 
@@ -1053,6 +1063,44 @@ test('PUT /api/projects/:id/store moves without regenerating artefacts', async (
     assert.strictEqual(JSON.parse(mock.body).StoreId, 'team');
     assert.deepEqual(pm.moves, [{ projectId: 'a', targetStoreId: 'team' }]);
     assert.deepEqual(artifacts.calls, []);
+});
+
+test('PUT /api/projects/:id/store writes a move-project audit entry (T-18)', async () => {
+    const { router, pm, errorLog } = buildSut();
+    pm.seed([makeProject('a', 'A')]);
+    const mock = mockResponse();
+    router.handle(mockRequest('PUT', '/api/projects/a/store', { storeId: 'team' }), mock.res);
+    await flushAsync();
+    assert.strictEqual(mock.statusCode, 200);
+    const audits = errorLog.appendedEntries.filter((e) => e.Operation === 'move-project');
+    assert.strictEqual(audits.length, 1);
+    assert.strictEqual(audits[0].Severity, 'audit');
+    const details = JSON.parse(audits[0].Details as string);
+    assert.strictEqual(details.ProjectId, 'a');
+    assert.strictEqual(details.SourceStoreId, 'default');
+    assert.strictEqual(details.TargetStoreId, 'team');
+});
+
+test('PUT /api/projects/:id/store: a failed move writes no audit entry', async () => {
+    const { router, pm, errorLog } = buildSut();
+    pm.seed([makeProject('a', 'A')]);
+    const mock = mockResponse();
+    router.handle(mockRequest('PUT', '/api/projects/a/store', { storeId: 'default' }), mock.res);
+    await flushAsync();
+    assert.strictEqual(mock.statusCode, 400);
+    assert.deepEqual(errorLog.appendedEntries.filter((e) => e.Operation === 'move-project'), []);
+});
+
+test('DELETE /api/projects/:id: a Store*Error from remove is answered 409 with its own message (T-18)', () => {
+    const { router, pm } = buildSut();
+    pm.seed([makeProject('a', 'A')]);
+    let calls = 0;
+    pm.remove = () => { calls++; throw new StoreConflictError('Store is read-only.'); };
+    const mock = mockResponse();
+    router.handle(mockRequest('DELETE', '/api/projects/a'), mock.res);
+    assert.strictEqual(mock.statusCode, 409);
+    assert.strictEqual(JSON.parse(mock.body).error, 'Store is read-only.');
+    assert.strictEqual(calls, 1);
 });
 
 test('PUT /api/projects/:id/store: missing storeId 400, unknown project/store 404, same store 400, Store*Error 409', async () => {

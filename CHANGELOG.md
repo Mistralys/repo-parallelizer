@@ -12,7 +12,25 @@ managed from the command line or the GUI, and repository roles from the command 
 
 - Security: Table cell text can no longer forge generated markers; line breaks are collapsed.
 - Security: The local API rejects foreign Host headers, cross-origin writes and non-JSON write bodies, so a web page can no longer bypass the store connect trust gate.
-- Security: Known low findings, deferred to a follow-up: ssh:// users starting with `-`, trust preview not flagging all auto-executing config paths, store move/regenerate not audit-logged, store re-point needing no trust acknowledgement, no store-wide project or Name/Description caps, check-to-use race for local attackers.
+- Security: Store preview now refuses a store whose `.workspace` folder or marker file is a symlink, and applies the size cap to the marker file as folder stores do.
+- Security: Store repository URLs of the form `ssh://-user@host/...` are now rejected, so a username can no longer inject an ssh option.
+- Security: The store path-overlap check can no longer be skipped; folder stores now always enforce it.
+- Security: The store preview flags custom files that can run code when a folder is opened (for example `.vscode/tasks.json`, `.claude/hooks/**`, `.envrc`); they are flagged, not rejected.
+- Security: The CLI store preview marks custom files that can auto-run code with `[AUTO-RUN CONFIG]`.
+- Security: Re-pointing a store to another folder now requires a trust acknowledgement; an edit without one is refused before anything is written.
+- Security: `paralizer storage edit --path` now requires `--trust`; without it the CLI shows the warning and preview, then exits 1.
+- Security: Moving a project between stores is now audit-logged.
+- Security: Project Name (200 characters), project Description (2000) and workspace Description (2000) are now length-capped on read, write and project move.
+- Security: A store now lists at most 1000 projects; further entries are reported as a `too-many-projects` problem.
+- Security: Store regenerate is now audit-logged (`regenerate-store`, with project, refreshed and failed counts).
+- Security: Known items, deferred to a follow-up: the per-session token for the local API, and the check-to-use race for local attackers (L-6, accepted risk; see the folder store write funnel constraint).
+- Stores: Editing a store now accepts `trustAcknowledged`; re-pointing the path without it answers 400 with the trust warning and a preview of the new folder.
+- Stores: Materialize apply now answers 400 with a specific message for malformed `resolutions` entries.
+- Projects: Moving a project through the REST API now goes through the store orchestrator, so the `move-project` audit entry is written.
+- Security: `paralizer storage` output now escapes terminal control characters in store-sourced text (names, paths, IDs, messages); `--json` output keeps its exact values.
+- Stores: Materialize preview, apply and regenerate on an unavailable or invalid store now answer 409 instead of returning empty results.
+- Projects: A project Name that is blank after trimming is now rejected on create and update.
+- Stores: A store marker with a whitespace-only Name is now invalid.
 - Workspaces: AGENTS.md Agent Directives now list project and workspace rules, project rules first.
 - Workspaces: Directive rule text is shown as a single line and cannot forge generated markers.
 - Workspaces: README and AGENTS Repositories table gained an optional Role / relations column.
@@ -27,15 +45,21 @@ managed from the command line or the GUI, and repository roles from the command 
 - CLI: `paralizer help` now lists the repo-roles command.
 - CLI: Added `paralizer regenerate [<project-id>] [--workspace <ID>]`, refreshing generated workspace files without changing stored data.
 - CLI: Added `paralizer storage` to list, create, connect (trust-gated), edit, disconnect, refresh, review, move, alias and materialize project stores.
+- CLI: Scripts calling `storage edit --path` must now add `--trust`; setting the unchanged path needs none.
 - CLI: Added `paralizer regenerate --store <store-id>` to refresh every project of a store.
 - REST: Added `/api/stores` endpoints to create, connect (trust-gated), edit, disconnect, refresh, acknowledge, alias, materialize and regenerate project stores.
 - REST: Projects accept `storeId` on create, report `StoreId`, and can be moved with `PUT /api/projects/:id/store`; store conflicts answer 409.
 - GUI: Project page gained a Storage section to see the current store and move the project; the delete confirm names a shared store.
 - GUI: Dashboard create-project form gained a store select and project cards a store badge, shown only when a folder store exists.
+- GUI: The materialize dialog now rejects invalid local IDs inline and keeps Apply disabled until they are fixed; the Materialize button shows a busy state.
+- GUI: The alias add form keeps typed values after a rejected add and clears them only after a successful one.
+- GUI: The store connect preview shows an auto-runs badge on custom files that can run code when the folder is opened.
 - GUI: Project page reads repository roles and custom files through the shared project normaliser.
 - Workspaces: Fixed GUI regeneration omitting the Repository Files section; it now matches the CLI.
 - Workspaces: AGENTS.md now has a Workspaces table of sibling workspaces with folder, path, and GUI link.
 - Workspaces: The Workspaces table lists STABLE first, marks the current one, and is skipped for a single workspace.
+- Workspaces: Renaming a workspace to an invalid ID is now rejected before anything is loaded or written.
+- Stores: Unavailable and invalid-marker stores are classified through one shared status set, so every store-aware project operation reports them consistently.
 - Workspaces: Sibling workspaces' Workspaces table now refreshes after create, rename, or delete.
 - Workspaces: A failed sibling refresh is logged as a warning and never affects the operation.
 - Workspaces: AGENTS.md now guides agents to check git state with read-only git commands.
@@ -44,6 +68,10 @@ managed from the command line or the GUI, and repository roles from the command 
 - Workspaces: AGENTS.md now always mentions the `.workspace/` folder and names README, AGENTS, and CLAUDE.
 - Workspaces: Custom Files and Repository Files sections in AGENTS.md gained a clarifying intro.
 - CLI: AGENTS.md CLI section now shows the custom-files and repo-files list commands.
+- Code: Store path guard, overlap check and marker reader now have one shared implementation.
+- Code: Request bodies are now parsed by one shared `readObjectBody` helper in every API route; error responses are unchanged.
+- GUI: `DEFAULT_STORE_ID` and `KEBAB_CASE_PATTERN` now live in the shared constants module, and the dashboard no longer keeps module-level store state.
+- CLI: All command groups now share one service graph, so they honour `PARALIZER_CONFIG_PATH` consistently and see folder stores; the older groups now also write to the error log.
 - Tests: Added coverage for the `repo-roles` command and its help listing.
 - Tests: Added coverage for the repository role cell and the `setRepositoryRole` API client.
 - Tests: Added coverage for the directives API client, list editor, and project and workspace Directives UI.
@@ -58,6 +86,9 @@ managed from the command line or the GUI, and repository roles from the command 
 - Tests: Added coverage for the directive and repository role REST endpoints.
 - Tests: Added coverage for the `directives` command and for ID-prefix resolution without a path.
 - Tests: Added coverage for sibling workspace refresh on create, rename, and delete.
+- Tests: Added coverage for the shared GUI constants, the dashboard with non-ready stores, and `stores.update` passing `trustAcknowledged` through.
+- Tests: Added coverage for the shared store path guard, and for symlinked and oversized markers in store preview.
+- Tests: Added boundary tests for the 51-directive, 500-file and 16 MiB custom-file caps.
 
 ## v1.6.0 - Workspace Info & Custom Files
 

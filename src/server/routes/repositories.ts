@@ -3,7 +3,7 @@ import type { Router } from '../router.js';
 import type { RepositoryManager } from '../../models/repository/repository.manager.js';
 import type { WorkspaceArtifactsOrchestrator } from '../../orchestration/workspace-artifacts.js';
 import type { RepositoryOrchestrator } from '../../orchestration/repository-orchestrator.js';
-import { errorStatus, parseJsonBody, sendJson, sendError, isPlainObject } from '../requestUtils.js';
+import { errorStatus, sendJson, sendError, readObjectBody } from '../requestUtils.js';
 import type { Repository } from '../../models/repository/repository.types.js';
 import type { AppConfig, GitCredentialEntry } from '../../config/config.types.js';
 import type { ErrorLogManager } from '../../error-log/error-log.manager.js';
@@ -255,18 +255,8 @@ export function registerRepositoryRoutes(
         res: ServerResponse,
         _params: Record<string, string>,
     ): Promise<void> => {
-        let body: unknown;
-        try {
-            body = await parseJsonBody(req);
-        } catch (err) {
-            sendError(res, 400, err instanceof Error ? err.message : 'Invalid request body.');
-            return;
-        }
-
-        if (!isPlainObject(body)) {
-            sendError(res, 400, 'Request body must be a JSON object.');
-            return;
-        }
+        const body = await readObjectBody(req, res);
+        if (body === undefined) return;
 
         const { url, name, id, description } = body as {
             url?: unknown;
@@ -311,18 +301,8 @@ export function registerRepositoryRoutes(
         const preUpdateRepo = resolveRepository(res, id);
         if (preUpdateRepo === undefined) return;
 
-        let body: unknown;
-        try {
-            body = await parseJsonBody(req);
-        } catch (err) {
-            sendError(res, 400, err instanceof Error ? err.message : 'Invalid request body.');
-            return;
-        }
-
-        if (!isPlainObject(body)) {
-            sendError(res, 400, 'Request body must be a JSON object.');
-            return;
-        }
+        const body = await readObjectBody(req, res);
+        if (body === undefined) return;
 
         const { name, url, description } = body as { name?: unknown; url?: unknown; description?: unknown };
 
@@ -462,18 +442,8 @@ export function registerRepositoryRoutes(
         const repo = resolveRepository(res, id);
         if (repo === undefined) return;
 
-        let body: unknown;
-        try {
-            body = await parseJsonBody(req);
-        } catch (err) {
-            sendError(res, 400, err instanceof Error ? err.message : 'Invalid request body.');
-            return;
-        }
-
-        if (!isPlainObject(body)) {
-            sendError(res, 400, 'Request body must be a JSON object.');
-            return;
-        }
+        const body = await readObjectBody(req, res);
+        if (body === undefined) return;
 
         const { credentialId } = body as { credentialId?: unknown };
 

@@ -36,13 +36,12 @@ import type { ProjectData } from '../models/project/project.types.js';
 import { FolderProjectStore } from '../models/store/folder-project-store.js';
 import type { RepositoryAlias } from '../models/store/repository-alias.js';
 import { StoreLocalState } from '../models/store/store-local-state.js';
-import { MAX_STORE_NAME_LENGTH, parseStoreMarker, serialiseStoreMarker } from '../models/store/store-marker.js';
+import { MAX_STORE_NAME_LENGTH, readStoreMarkerAt, serialiseStoreMarker } from '../models/store/store-marker.js';
 import type { StoreRegistry } from '../models/store/store-registry.js';
-import { STORE_DISCONNECT_NOTICE, STORE_TRUST_WARNING } from '../models/store/store-trust.js';
+import { STORE_DISCONNECT_NOTICE, STORE_TRUST_WARNING, isAutoExecutingConfigPath } from '../models/store/store-trust.js';
 import {
     DEFAULT_STORE_ID,
     STORE_FOLDER_NAME,
-    STORE_MARKER_FILE,
     STORE_MARKER_KIND,
     STORE_PROJECTS_DIR,
     STORE_SCHEMA_VERSION,
@@ -54,14 +53,11 @@ import {
 } from '../models/store/store.types.js';
 import { ensureDirectory } from '../storage/json-storage.js';
 import { normalizeDescription } from '../utils/description.js';
-import { bestEffortRealpath, isLexicallyContained } from '../utils/path-guard.js';
+import { bestEffortRealpath, pathsOverlap } from '../utils/path-guard.js';
 import { isValidKebabCase } from '../utils/slug.js';
 
 /** `Source` of every audit entry written by this orchestrator. */
 export const STORE_AUDIT_SOURCE = 'store-audit';
-
-/** Maximum size of `store.json` that is read, in bytes (mirrors the backend). */
-const MAX_MARKER_BYTES = 64 * 1024;
 
 /** Statuses of a previewed store in which it may be connected. */
 const CONNECTABLE_STATUSES: ReadonlySet<StoreStatusCode> = new Set<StoreStatusCode>([
@@ -98,6 +94,12 @@ export interface StorePreviewCustomFile {
 
     /** True for a script (shebang or executable extension), see `isExecutableFile`. */
     executable: boolean;
+
+    /**
+     * True when the path is tool configuration that may run code automatically
+     * (see `isAutoExecutingConfigPath`). A heuristic flag, never a rejection.
+     */
+    autoExecuting: boolean;
 }
 
 /** A repository named by a previewed project. */
@@ -160,6 +162,31 @@ export interface EditStoreInput {
     name?: string;
     description?: string;
     path?: string;
+
+    /**
+     * Must be `true` when `path` re-points the store to a different folder:
+     * the new folder's content is brought in just as when connecting.
+     */
+    trustAcknowledged?: boolean;
+}
+
+/**
+ * Thrown by {@link StoreOrchestrator.editStore} when a re-point is requested
+ * without `trustAcknowledged: true`. Carries the trust text and the preview of
+ * the new folder so REST and the CLI can show them and ask again. Deliberately
+ * not a `ConflictError`: it is a missing consent, not a state clash.
+ */
+export class StoreTrustRequiredError extends Error {
+    constructor(
+        storeId: string,
+        /** {@link STORE_TRUST_WARNING}. */
+        readonly warning: string,
+        /** Preview of the folder the store would be re-pointed to. */
+        readonly preview: StorePreview,
+    ) {
+        super(`Re-pointing store "${storeId}" requires an explicit trust acknowledgement. ${warning}`);
+        this.name = 'StoreTrustRequiredError';
+    }
 }
 
 /** Result of {@link StoreOrchestrator.disconnectStore}. */
@@ -187,36 +214,14 @@ function errorMessage(error: unknown): string {
     return error instanceof Error ? error.message : String(error);
 }
 
-/** True when two paths are equal or one contains the other (lexically, or after realpath). */
-function overlaps(a: string, b: string): boolean {
-    const pairs: Array<[string, string]> = [
-        [path.resolve(a), path.resolve(b)],
-        [bestEffortRealpath(path.resolve(a)), bestEffortRealpath(path.resolve(b))],
-    ];
-    return pairs.some(([x, y]) => x === y || isLexicallyContained(x, y) || isLexicallyContained(y, x));
-}
-
-/** Reads and parses `{root}/.workspace/store.json`, refusing symlinks and oversized files. */
+/** Reads the marker at `root` through the shared strict reader. @throws {Error} When it is unusable. */
 function readMarkerAt(root: string): StoreMarker {
-    const markerRel = `${STORE_FOLDER_NAME}/${STORE_MARKER_FILE}`;
-    let text: string;
-    try {
-        const folderStat = fs.lstatSync(path.join(root, STORE_FOLDER_NAME));
-        if (!folderStat.isDirectory()) throw new Error(`"${STORE_FOLDER_NAME}" is not a regular folder.`);
-        const markerPath = path.join(root, STORE_FOLDER_NAME, STORE_MARKER_FILE);
-        const stat = fs.lstatSync(markerPath);
-        if (!stat.isFile() || stat.size > MAX_MARKER_BYTES) {
-            throw new Error(`"${markerRel}" is not a regular file of a sensible size.`);
-        }
-        text = fs.readFileSync(markerPath, 'utf8');
-    } catch (error) {
-        throw new Error(`"${root}" is not a project store: the marker "${markerRel}" is missing or unreadable (${errorMessage(error)}).`);
+    const result = readStoreMarkerAt(root);
+    if (result.ok) return result.marker;
+    if (result.stage === 'read') {
+        throw new Error(`"${root}" is not a project store: ${result.message}`);
     }
-    const parsed = parseStoreMarker(text);
-    if (!parsed.ok) {
-        throw new Error(`"${root}" is not a usable project store: ${parsed.message}`);
-    }
-    return parsed.marker;
+    throw new Error(`"${root}" is not a usable project store: ${result.message}`);
 }
 
 /** Validates a store display name. @returns The trimmed name. */
@@ -386,11 +391,15 @@ export class StoreOrchestrator {
             id: project.Id,
             name: project.Name,
             directives: { project: project.Directives?.length ?? 0, workspaces: workspaceDirectives },
-            customFiles: (project.CustomFiles ?? []).map((file) => ({
-                path: customFileRelativePath(file),
-                label: file.Label,
-                executable: isExecutableFile(file.FileName, file.Content),
-            })),
+            customFiles: (project.CustomFiles ?? []).map((file) => {
+                const filePath = customFileRelativePath(file);
+                return {
+                    path: filePath,
+                    label: file.Label,
+                    executable: isExecutableFile(file.FileName, file.Content),
+                    autoExecuting: isAutoExecutingConfigPath(filePath),
+                };
+            }),
             repositories: references.map((ref) => ({ id: ref.Id, name: ref.Name, url: ref.Url })),
         };
     }
@@ -445,7 +454,7 @@ export class StoreOrchestrator {
             ['storage folder', this.locations.storageFolder],
             ['projects folder', this.locations.projectsFolder],
         ] as const) {
-            if (overlaps(root, other)) {
+            if (pathsOverlap(root, other)) {
                 throw new Error(`The store folder "${root}" overlaps the ${label} "${other}".`);
             }
         }
@@ -562,6 +571,8 @@ export class StoreOrchestrator {
      * @throws {NotFoundError} If the store is not registered.
      * @throws {StoreReadOnlyError} For the default store, or when a marker change is needed on a non-writable store.
      * @throws {StoreConflictError} On an ID conflict at the new path.
+     * @throws {StoreTrustRequiredError} On a re-point without `trustAcknowledged: true`
+     *         (thrown after the preview and conflict checks, before anything is written).
      */
     editStore(storeId: string, changes: EditStoreInput): StoreSummary {
         const registration = this.requireRegistration(storeId, 'edited');
@@ -593,6 +604,9 @@ export class StoreOrchestrator {
                     throw new Error(`The store at "${newRoot}" cannot be used (status: ${preview.status}).${detail}`);
                 }
                 this.throwOnConflicts(this.findConflicts(preview.projects.map((project) => project.id), storeId));
+                if (changes.trustAcknowledged !== true) {
+                    throw new StoreTrustRequiredError(storeId, STORE_TRUST_WARNING, preview);
+                }
                 target = { ...registration, path: newRoot };
                 repointed = true;
             }
@@ -635,12 +649,15 @@ export class StoreOrchestrator {
                 description: nextDescription,
             });
         }
-        if (repointed) this.registry.refreshSnapshot(storeId);
+        if (repointed) {
+            this.registry.acknowledge(storeId);
+            this.registry.refreshSnapshot(storeId);
+        }
 
         this.audit('edit-store', storeId, `Edited store "${storeId}".`, {
             ...(name !== undefined ? { Name: name } : {}),
             ...(descriptionChanged ? { DescriptionChanged: true } : {}),
-            ...(repointed ? { Path: target.path } : {}),
+            ...(repointed ? { Path: target.path, TrustAcknowledged: true } : {}),
         });
         return this.registry.describe(storeId);
     }
@@ -793,9 +810,19 @@ export class StoreOrchestrator {
     /**
      * Moves a project to another store.
      *
+     * Audits `move-project` with the project, its source store (read before
+     * the move) and the target store.
+     *
      * @throws Whatever {@link ProjectManager.moveToStore} throws, unchanged.
      */
     moveProject(projectId: string, targetStoreId: string): ProjectData {
-        return this.projectManager.moveToStore(projectId, targetStoreId);
+        const sourceStoreId = this.projectManager.getStoreIdOf(projectId);
+        const moved = this.projectManager.moveToStore(projectId, targetStoreId);
+        this.audit('move-project', targetStoreId, `Moved project "${projectId}" from store "${sourceStoreId}" to "${targetStoreId}".`, {
+            ProjectId: projectId,
+            SourceStoreId: sourceStoreId,
+            TargetStoreId: targetStoreId,
+        });
+        return moved;
     }
 }

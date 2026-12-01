@@ -23,6 +23,15 @@ test('checkLocalRequest: foreign or missing Host is rejected with 403 (DNS rebin
     assert.equal(checkLocalRequest(req('GET', {}), PORT)?.status, 403);
 });
 
+test('checkLocalRequest: bracketed IPv6 loopback Host is rejected with 403', () => {
+    assert.equal(checkLocalRequest(req('GET', { host: `[::1]:${PORT}` }), PORT)?.status, 403);
+    assert.equal(checkLocalRequest(req('POST', { ...JSON_HEADERS, host: `[::1]:${PORT}` }), PORT)?.status, 403);
+});
+
+test('checkLocalRequest: literal Origin null on a state-changing request is rejected with 403', () => {
+    assert.equal(checkLocalRequest(req('POST', { ...JSON_HEADERS, origin: 'null' }), PORT)?.status, 403);
+});
+
 test('checkLocalRequest: foreign Origin on a state-changing request is rejected with 403', () => {
     for (const method of ['POST', 'PUT', 'DELETE']) {
         const r = checkLocalRequest(req(method, { ...JSON_HEADERS, origin: 'https://evil.example' }), PORT);

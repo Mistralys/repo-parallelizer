@@ -9,6 +9,7 @@ import {
     extractParams,
     errorStatus,
     readStringField,
+    readObjectBody,
 } from '../requestUtils.js';
 import {
     NotFoundError,
@@ -303,6 +304,35 @@ test('readStringField: missing or non-string field -> 400', async () => {
         assert.equal(value, undefined);
         assert.equal(mock.statusCode, 400);
         assert.equal(JSON.parse(mock.body).error, 'Missing required field: text (string).');
+    }
+});
+
+// ---------------------------------------------------------------------------
+// readObjectBody
+// ---------------------------------------------------------------------------
+
+test('readObjectBody: returns the parsed object and writes no response', async () => {
+    const mock = mockResponse();
+    const body = await readObjectBody(mockRequest([Buffer.from('{"a":1}')]), mock.res);
+    assert.deepEqual(body, { a: 1 });
+    assert.equal(mock.statusCode, undefined);
+});
+
+test('readObjectBody: invalid JSON -> 400 with parser message', async () => {
+    const mock = mockResponse();
+    const body = await readObjectBody(mockRequest([Buffer.from('{nope')]), mock.res);
+    assert.equal(body, undefined);
+    assert.equal(mock.statusCode, 400);
+    assert.match(JSON.parse(mock.body).error, /^Invalid JSON body/);
+});
+
+test('readObjectBody: array, scalar and null bodies -> 400', async () => {
+    for (const raw of ['[1]', '5', 'null', '"x"']) {
+        const mock = mockResponse();
+        const body = await readObjectBody(mockRequest([Buffer.from(raw)]), mock.res);
+        assert.equal(body, undefined, raw);
+        assert.equal(mock.statusCode, 400, raw);
+        assert.equal(JSON.parse(mock.body).error, 'Request body must be a JSON object.');
     }
 });
 

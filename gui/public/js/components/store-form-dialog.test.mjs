@@ -82,6 +82,8 @@ test('edit mode disables the ID, sends name and trimmed description (empty clear
     set('name', ' New '); set('description', ' ');
     await submit();
     assert.deepStrictEqual(updateCalls, [{ id: 'team-a', name: 'New', description: '' }]);
+    assert.strictEqual('path' in updateCalls[0], false);
+    assert.strictEqual('trustAcknowledged' in updateCalls[0], false);
     await p;
 });
 

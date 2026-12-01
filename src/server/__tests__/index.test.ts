@@ -469,3 +469,66 @@ test('GET /api/projects/..%2Frepositories answers 404 on a running server', asyn
         cleanup();
     }
 });
+
+// ---------------------------------------------------------------------------
+// T-30: request guard against a live server
+// ---------------------------------------------------------------------------
+
+/** Issues a request with fully caller-controlled headers and returns the status code. */
+function rawStatus(
+    port: number,
+    method: string,
+    urlPath: string,
+    headers: Record<string, string>,
+    payload?: string,
+): Promise<number> {
+    return new Promise((resolve, reject) => {
+        const req = http.request({ host: '127.0.0.1', port, path: urlPath, method, headers }, (res) => {
+            res.resume();
+            res.on('end', () => resolve(res.statusCode ?? 0));
+        });
+        req.on('error', reject);
+        if (payload !== undefined) req.write(payload);
+        req.end();
+    });
+}
+
+test('T-30: request guard on a live server (foreign Host, text/plain, Origin null, same-origin JSON)', async () => {
+    const { storageDir, projectsDir, staticDir, cleanup } = makeTempDirs();
+    try {
+        const configPath = path.join(path.dirname(storageDir), 'config.json');
+        fs.writeFileSync(configPath, JSON.stringify({}));
+        const freePort = await getFreePort();
+        await startServer({
+            serverPort: freePort,
+            staticDir,
+            pollIntervalSeconds: 3600,
+            appConfig: makeAppConfig(storageDir, projectsDir),
+            configPath,
+        });
+        const body = JSON.stringify({});
+        const json = { 'Content-Type': 'application/json', 'Content-Length': String(Buffer.byteLength(body)) };
+
+        assert.strictEqual(await rawStatus(freePort, 'GET', '/api/stores', { Host: 'evil.example' }), 403, 'foreign Host');
+        assert.strictEqual(
+            await rawStatus(freePort, 'POST', '/api/stores/connect', { Host: `127.0.0.1:${freePort}`, 'Content-Type': 'text/plain', 'Content-Length': String(Buffer.byteLength(body)) }, body),
+            415,
+            'text/plain POST',
+        );
+        assert.strictEqual(
+            await rawStatus(freePort, 'POST', '/api/stores/connect', { ...json, Host: `127.0.0.1:${freePort}`, Origin: 'null' }, body),
+            403,
+            'Origin: null POST',
+        );
+        const same = await rawStatus(
+            freePort,
+            'POST',
+            '/api/stores/connect',
+            { ...json, Host: `127.0.0.1:${freePort}`, Origin: `http://127.0.0.1:${freePort}` },
+            body,
+        );
+        assert.ok(same !== 403 && same !== 415, `same-origin JSON POST passes the guard (got ${same})`);
+    } finally {
+        cleanup();
+    }
+});

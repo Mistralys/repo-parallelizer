@@ -24,9 +24,7 @@ import { showStoreMaterializeDialog } from '../components/store-materialize-dial
 import { STORE_DISCONNECT_NOTICE } from '../components/store-trust-warning.js';
 import { normaliseRepo } from '../utils/normalise.js';
 import { clearElement } from '../utils/dom.js';
-
-/** The built-in store's ID (mirrors `DEFAULT_STORE_ID` in `src/models/store/store.types.ts`). */
-const DEFAULT_STORE_ID = 'default';
+import { DEFAULT_STORE_ID } from '../utils/constants.js';
 
 // ---------------------------------------------------------------------------
 // Small DOM helpers
@@ -95,6 +93,10 @@ export function buildAliasPanel(storeId, { onChanged, isDestroyed }) {
 
     let localRepos = [];
 
+    /** Typed values of the add form; they survive `render()` and clear after a successful add. */
+    let draftSource = '';
+    let draftTarget = '';
+
     function showError(message) {
         errorEl.textContent = message;
         errorEl.hidden = !message;
@@ -126,6 +128,22 @@ export function buildAliasPanel(storeId, { onChanged, isDestroyed }) {
             return;
         }
         if (isDestroyed()) return;
+        await load();
+        onChanged();
+    }
+
+    /** Add-form submit: clears the draft only once the server accepted the alias. */
+    async function addAlias(source, target) {
+        showError('');
+        try {
+            await api.stores.aliases.set(storeId, source, target);
+        } catch (err) {
+            if (!isDestroyed()) showError(err.message || 'Failed to add the alias.');
+            return;
+        }
+        if (isDestroyed()) return;
+        draftSource = '';
+        draftTarget = '';
         await load();
         onChanged();
     }
@@ -201,8 +219,12 @@ export function buildAliasPanel(storeId, { onChanged, isDestroyed }) {
         sourceInput.placeholder = 'store repository ID';
         sourceInput.setAttribute('aria-label', 'Store repository ID');
 
-        const targetSelect = buildRepoSelect('', 'Local repository');
+        sourceInput.value = draftSource;
+        sourceInput.addEventListener('input', () => { draftSource = sourceInput.value; });
+
+        const targetSelect = buildRepoSelect(draftTarget, 'Local repository');
         targetSelect.name = 'localId';
+        targetSelect.addEventListener('change', () => { draftTarget = targetSelect.value; });
 
         const addBtn = document.createElement('button');
         addBtn.type = 'submit';
@@ -219,7 +241,7 @@ export function buildAliasPanel(storeId, { onChanged, isDestroyed }) {
                 showError('Enter a store repository ID and choose a local repository.');
                 return;
             }
-            mutate(() => api.stores.aliases.set(storeId, source, targetSelect.value), 'Failed to add the alias.');
+            addAlias(source, targetSelect.value);
         });
         tableHost.appendChild(form);
     }
@@ -394,10 +416,8 @@ export function buildStorageTab() {
             });
             add('Refresh', 'btn-secondary store-refresh-btn', (btn) =>
                 runAction(btn, () => api.stores.refresh(store.storeId), 'Store refreshed.'));
-            add('Materialize', 'btn-secondary store-materialize-btn', async () => {
-                await showStoreMaterializeDialog({ store: asDialogStore(store) });
-                if (!destroyed) await load();
-            });
+            add('Materialize', 'btn-secondary store-materialize-btn', (btn) =>
+                runAction(btn, () => showStoreMaterializeDialog({ store: asDialogStore(store) })));
             add('Regenerate', 'btn-secondary store-regenerate-btn', (btn) =>
                 runAction(btn, async () => {
                     const result = await api.stores.regenerate(store.storeId);

@@ -415,3 +415,49 @@ test('moveToStore aborts on an alias write collision before deleting anything', 
     assert.ok(fs.existsSync(path.join(config.storageFolder, 'projects', 'alpha.json')));
     assert.ok(!fs.existsSync(path.join(root, '.workspace', 'projects', 'alpha')));
 });
+
+test('unavailable store: assertWritable, rename and remove throw StoreUnavailableError; invalid-marker counts as unavailable', () => {
+    const { projectManager, root } = makeSetup();
+    projectManager.create('Team One', ['repo'], undefined, 'team-one', 'team');
+
+    const marker = path.join(root, '.workspace', 'store.json');
+    fs.writeFileSync(marker, '{ not json');
+    assert.throws(() => projectManager.assertWritable('team-one'), StoreUnavailableError);
+    assert.throws(() => projectManager.rename('team-one', 'team-two'), StoreUnavailableError);
+    assert.throws(() => projectManager.remove('team-one'), StoreUnavailableError);
+    assert.throws(() => projectManager.getById('team-one'), StoreUnavailableError);
+    assert.deepStrictEqual(projectManager.listUnavailableStores().map((s) => s.storeId), ['team']);
+
+    fs.rmSync(root, { recursive: true, force: true });
+    assert.throws(() => projectManager.rename('team-one', 'team-two'), StoreUnavailableError);
+    assert.strictEqual(projectManager.getById('unknown-project'), undefined);
+});
+
+test('rename resolves the owning backend with a single registry.locate call', () => {
+    const { config, repoManager } = makeSetup();
+    const registry = new StoreRegistry(config, { repositories: repoManager });
+    const pm = new ProjectManager(config, repoManager, registry);
+    pm.create('Team One', ['repo'], undefined, 'team-one', 'team');
+
+    const original = registry.locate.bind(registry);
+    const located: string[] = [];
+    registry.locate = (id: string) => {
+        located.push(id);
+        return original(id);
+    };
+    pm.rename('team-one', 'team-two');
+    assert.strictEqual(located.filter((id) => id === 'team-one').length, 1);
+    assert.strictEqual(pm.getById('team-two')!.Id, 'team-two');
+});
+
+test('renameWorkspace rejects an invalid new workspace ID and writes nothing', () => {
+    const { projectManager } = makeSetup();
+    projectManager.create('Team One', ['repo'], undefined, 'team-one', 'team');
+    addDev(projectManager, 'team-one');
+    const before = JSON.stringify(projectManager.getById('team-one'));
+
+    for (const bad of ['dev', 'D', '../X', 'TOOLONGWORKSPACE', '']) {
+        assert.throws(() => projectManager.renameWorkspace('team-one', 'DEV', bad, '2030-01-01T00:00:00.000Z'), /invalid workspace ID/);
+    }
+    assert.strictEqual(JSON.stringify(projectManager.getById('team-one')), before);
+});

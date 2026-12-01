@@ -1313,9 +1313,11 @@ const stores = {
     },
 
     /**
-     * Edit a store.
+     * Edit a store. The body is forwarded unchanged, so an optional
+     * `trustAcknowledged` (needed by the server when re-pointing with `path`)
+     * reaches it as given.
      * @param {string} id
-     * @param {{ name?: string, description?: string, path?: string }} data
+     * @param {{ name?: string, description?: string, path?: string, trustAcknowledged?: boolean }} data
      * @returns {Promise<Object>}
      */
     update(id, data) {

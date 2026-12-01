@@ -60,7 +60,7 @@ function setup() {
         locations: config,
     });
     const router = new Router();
-    registerStoreRoutes(router, lifecycle, materialize, registry, errorLog);
+    registerStoreRoutes(router, lifecycle, materialize, registry);
     return { base, config, configPath, repoManager, registry, projectManager, errorLog, router };
 }
 
@@ -303,6 +303,71 @@ test('materialize: preview, apply with resolutions, regenerate; unknown store 40
     assert.equal((await call(s, 'POST', '/api/stores/ghost/regenerate')).status, 404);
 });
 
+test('materialize POST: malformed resolutions elements answer 400 with the parser message (T-17)', async () => {
+    const s = setup();
+    await createTeam(s);
+    const bad: Array<[unknown, string]> = [
+        [['x'], 'resolutions[0] must be an object.'],
+        [[{ storeRepositoryId: 1, action: 'alias', localId: 'a' }], 'resolutions[0].storeRepositoryId must be a string.'],
+        [[{ storeRepositoryId: 'r', action: 'nope', localId: 'a' }], 'resolutions[0].action must be one of: alias, create-as.'],
+        [[{ storeRepositoryId: 'r', action: 'alias', localId: 5 }], 'resolutions[0].localId must be a string.'],
+    ];
+    for (const [resolutions, message] of bad) {
+        const res = await call(s, 'POST', '/api/stores/team/materialize', { resolutions });
+        assert.equal(res.status, 400);
+        assert.equal(res.json.error, message);
+    }
+});
+
+test('materialize/regenerate answer 409 for an unavailable store (T-17)', async () => {
+    const s = setup();
+    const root = await createTeam(s);
+    fs.rmSync(root, { recursive: true, force: true });
+    s.registry.listStores();
+    for (const [method, url] of [
+        ['GET', '/api/stores/team/materialize'],
+        ['POST', '/api/stores/team/materialize'],
+        ['POST', '/api/stores/team/regenerate'],
+    ] as const) {
+        const res = await call(s, method, url, method === 'POST' ? {} : undefined);
+        assert.equal(res.status, 409, `${method} ${url}`);
+    }
+});
+
+test('edit: re-point needs trust acknowledgement; same path and other fields do not (T-17)', async () => {
+    const s = setup();
+    const root = await createTeam(s);
+    const other = path.join(s.base, 'other-root');
+    fs.cpSync(root, other, { recursive: true });
+
+    // Same path, no acknowledgement: allowed.
+    const same = await call(s, 'PUT', '/api/stores/team', { path: root, name: 'Renamed' });
+    assert.equal(same.status, 200);
+    assert.equal(same.json.name, 'Renamed');
+
+    // New path, no acknowledgement: 400 with the trust shape.
+    const denied = await call(s, 'PUT', '/api/stores/team', { path: other });
+    assert.equal(denied.status, 400);
+    assert.equal(denied.json.trustWarning, STORE_TRUST_WARNING);
+    assert.notEqual(denied.json.preview, null);
+    assert.equal(typeof denied.json.error, 'string');
+    assert.equal(readStores(s)[0]['path'], root);
+
+    // Non-boolean acknowledgement: 400 validation.
+    const typed = await call(s, 'PUT', '/api/stores/team', { path: other, trustAcknowledged: 'yes' });
+    assert.equal(typed.status, 400);
+    assert.equal(typed.json.trustWarning, undefined);
+
+    // Acknowledged: 200.
+    const ok = await call(s, 'PUT', '/api/stores/team', { path: other, trustAcknowledged: true });
+    assert.equal(ok.status, 200);
+    assert.equal(readStores(s)[0]['path'], other);
+
+    // Other errors keep their mapping: unknown store 404, default store 409.
+    assert.equal((await call(s, 'PUT', '/api/stores/ghost', { name: 'X' })).status, 404);
+    assert.equal((await call(s, 'PUT', '/api/stores/default', { name: 'X' })).status, 409);
+});
+
 test('Store*Error thrown by an orchestrator is mapped to 409 on every materialize route', async () => {
     const { StoreConflictError } = await import('../../../errors.js');
     const throwing = () => { throw new StoreConflictError('Conflict!'); };
@@ -312,7 +377,6 @@ test('Store*Error thrown by an orchestrator is mapped to 409 on every materializ
         {} as never,
         { previewMaterialize: throwing, applyMaterialize: throwing, regenerateStore: throwing } as never,
         {} as never,
-        makeMockErrorLogManager(),
     );
     for (const [method, url] of [
         ['GET', '/api/stores/t/materialize'],

@@ -12,7 +12,7 @@ import { api } from '../api.js';
 import { showToast } from '../components/toast.js';
 import { createFormField, validateRequired } from '../components/form-helpers.js';
 import { clearElement } from '../utils/dom.js';
-import { APP_NAME_SHORT } from '../utils/constants.js';
+import { APP_NAME_SHORT, DEFAULT_STORE_ID } from '../utils/constants.js';
 
 // ---------------------------------------------------------------------------
 // Debounce helper
@@ -41,12 +41,6 @@ function debounce(fn, wait) {
 
 /** @type {import('../router.js').Router|null} */
 let _router = null;
-
-/** The built-in store's ID (mirrors `DEFAULT_STORE_ID` in `src/models/store/store.types.ts`). */
-const DEFAULT_STORE_ID = 'default';
-
-/** Store list of the current render; empty when `api.stores.list()` failed. @type {Object[]} */
-let _stores = [];
 
 /**
  * Inject the router instance so the dashboard can call `router.navigate()`.
@@ -590,9 +584,10 @@ export function applyFiltersAndSort(filterState, allProjects) {
  * @param {Array<{ fullProject: Object, wsCount: number }>} filtered
  * @param {boolean} hasAnyProjects - Whether the unfiltered project list is
  *   non-empty. Used to choose the correct empty-state message.
+ * @param {Object[]} stores - The loaded store list (empty when it could not be
+ *   loaded); drives the per-card store badge.
  */
-function renderProjectGrid(listContainer, filtered, hasAnyProjects) {
-    const stores = _stores;
+function renderProjectGrid(listContainer, filtered, hasAnyProjects, stores) {
     clearElement(listContainer);
 
     if (filtered.length === 0) {
@@ -632,8 +627,9 @@ function renderProjectGrid(listContainer, filtered, hasAnyProjects) {
  * @param {HTMLElement} listContainer - Element to render the list into.
  * @param {FilterState} filterState   - Current filter/sort state to apply
  *   after the data is loaded.
+ * @param {Object[]} stores           - The loaded store list, passed on to the grid.
  */
-async function renderProjectList(listContainer, filterState) {
+async function renderProjectList(listContainer, filterState, stores) {
     showLoading(listContainer);
 
     let projects;
@@ -651,7 +647,7 @@ async function renderProjectList(listContainer, filterState) {
 
     if (!Array.isArray(projects) || projects.length === 0) {
         _allProjects = [];
-        renderProjectGrid(listContainer, [], false);
+        renderProjectGrid(listContainer, [], false, stores);
         return;
     }
 
@@ -678,7 +674,7 @@ async function renderProjectList(listContainer, filterState) {
     _allProjects = projectDetails;
 
     const filtered = applyFiltersAndSort(filterState, _allProjects);
-    renderProjectGrid(listContainer, filtered, _allProjects.length > 0);
+    renderProjectGrid(listContainer, filtered, _allProjects.length > 0, stores);
 }
 
 // ---------------------------------------------------------------------------
@@ -719,6 +715,9 @@ export async function renderDashboard(container, _params) {
     /** @type {FilterState} */
     const filterState = { search: '', repoId: '', sort: 'alpha' };
 
+    /** Store list of this render; stays empty when `api.stores.list()` fails. @type {Object[]} */
+    let stores = [];
+
     /**
      * Called whenever a toolbar control changes.  Applies the updated
      * filter/sort state to the cached project data without re-fetching.
@@ -728,7 +727,7 @@ export async function renderDashboard(container, _params) {
     const onFilterChange = (newState) => {
         Object.assign(filterState, newState);
         const filtered = applyFiltersAndSort(filterState, _allProjects);
-        renderProjectGrid(listContainer, filtered, _allProjects.length > 0);
+        renderProjectGrid(listContainer, filtered, _allProjects.length > 0, stores);
     };
 
     const toolbar = await buildFilterToolbar(filterState, onFilterChange);
@@ -740,17 +739,17 @@ export async function renderDashboard(container, _params) {
     // -----------------------------------------------------------------------
     // Create Project section
     // -----------------------------------------------------------------------
-    _stores = await api.stores.list().catch(() => []);
-    if (!Array.isArray(_stores)) _stores = [];
+    const loadedStores = await api.stores.list().catch(() => []);
+    stores = Array.isArray(loadedStores) ? loadedStores : [];
     const createSection = buildCreateProjectSection(() => {
         // Re-fetch all project data from the API and re-apply the current
         // filter/sort state so newly created projects appear immediately.
-        renderProjectList(listContainer, filterState);
-    }, _stores);
+        renderProjectList(listContainer, filterState, stores);
+    }, stores);
     container.appendChild(createSection);
 
     // -----------------------------------------------------------------------
     // Initial load
     // -----------------------------------------------------------------------
-    await renderProjectList(listContainer, filterState);
+    await renderProjectList(listContainer, filterState, stores);
 }

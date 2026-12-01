@@ -4,6 +4,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 
 import { NotFoundError, StoreReadOnlyError } from '../errors.js';
+import { STORE_MAX_PROJECTS } from '../models/store/store-project-file.js';
 import { FolderProjectStore } from '../models/store/folder-project-store.js';
 import type { StoreMarker } from '../models/store/store.types.js';
 import {
@@ -321,4 +322,25 @@ test('references: write embeds credential-stripped references built from the loo
     const json = JSON.parse(fs.readFileSync(projectJsonPath(root, 'alpha'), 'utf8'));
     assert.deepEqual(json.Repositories, [{ Id: 'api', Name: 'Repo api', Url: 'https://example.com/org/api.git' }]);
     assert.ok(!JSON.stringify(json).includes('token'));
+});
+
+// ---------------------------------------------------------------------------
+// Project count cap (T-05)
+// ---------------------------------------------------------------------------
+
+test('list: exactly STORE_MAX_PROJECTS projects pass, one more yields one too-many-projects problem', () => {
+    const { store, root } = makeFixture();
+    const idOf = (i: number) => `p-${String(i).padStart(4, '0')}`;
+    for (let i = 0; i < STORE_MAX_PROJECTS; i++) handWriteProject(root, idOf(i), storeProjectJson(idOf(i)));
+    const atCap = store.list();
+    assert.equal(atCap.entries.length, STORE_MAX_PROJECTS);
+    assert.deepEqual(atCap.problems, []);
+    const fingerprintAtCap = store.computeContentFingerprint();
+
+    handWriteProject(root, idOf(STORE_MAX_PROJECTS), storeProjectJson(idOf(STORE_MAX_PROJECTS)));
+    const over = store.list();
+    assert.equal(over.entries.length, STORE_MAX_PROJECTS);
+    assert.deepEqual(over.problems.map((p) => p.code), ['too-many-projects']);
+    // The fingerprint stops at the same limit, so the extra project does not contribute.
+    assert.equal(store.computeContentFingerprint(), fingerprintAtCap);
 });

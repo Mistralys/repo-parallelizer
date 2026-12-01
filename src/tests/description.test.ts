@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { normalizeDescription } from '../utils/description.js';
+import { assertMaxLength, normalizeDescription } from '../utils/description.js';
 
 test('normalizeDescription() trims the value', () => {
     assert.strictEqual(normalizeDescription('  hi  ', 500, 'Repository'), 'hi');
@@ -26,4 +26,17 @@ test('normalizeDescription() measures the trimmed value against the cap', () => 
 
 test('normalizeDescription() rejects non-string values and names the label', () => {
     assert.throws(() => normalizeDescription(42, 500, 'Repository'), /Repository description must be a string/);
+});
+
+test('assertMaxLength() passes at the limit and throws at limit+1 with the label', () => {
+    assert.doesNotThrow(() => assertMaxLength('x'.repeat(10), 10, 'Project name'));
+    assert.throws(
+        () => assertMaxLength('x'.repeat(11), 10, 'Project name'),
+        /^Error: Project name exceeds the maximum length of 10 characters\.$/,
+    );
+});
+
+test('assertMaxLength() does not trim', () => {
+    assert.throws(() => assertMaxLength(' ' + 'x'.repeat(10), 10, 'Label'), /Label exceeds/);
+    assert.doesNotThrow(() => assertMaxLength('   ', 3, 'Label'));
 });

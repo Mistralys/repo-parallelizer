@@ -43,6 +43,9 @@ export const STORE_LOCAL_STATE_DIR = 'stores-state';
 /** Value of the `Kind` field in every valid `store.json`. */
 export const STORE_MARKER_KIND = 'paralizer-store';
 
+/** Problem code: a path inside the store tree is a symlink or escapes the root. */
+export const STORE_PATH_REFUSED = 'path-refused';
+
 // ---------------------------------------------------------------------------
 // Status and problems
 // ---------------------------------------------------------------------------
@@ -61,6 +64,21 @@ export type StoreStatusCode =
     | 'unsupported-version'
     | 'path-conflict'
     | 'read-only';
+
+/**
+ * Statuses of a store whose projects cannot be read at all (as opposed to the
+ * readable-but-not-writable ones). Every caller that must tell "unavailable"
+ * from "read-only" uses this set, so a new store-aware caller cannot forget one.
+ */
+export const UNAVAILABLE_STORE_STATUSES: ReadonlySet<StoreStatusCode> = new Set<StoreStatusCode>([
+    'unavailable',
+    'invalid-marker',
+]);
+
+/** Whether `status` is one of {@link UNAVAILABLE_STORE_STATUSES}. */
+export function isUnavailableStoreStatus(status: StoreStatusCode): boolean {
+    return UNAVAILABLE_STORE_STATUSES.has(status);
+}
 
 /** A problem found while reading a store or one of its projects. */
 export interface StoreProblem {

@@ -17,12 +17,10 @@
  * The command logic is dependency-injected ({@link RepoFilesCliDeps}) so it
  * can be tested without a config file, a TTY, or the real process streams.
  */
-import { loadConfig } from '../config/config.js';
-import { RepositoryManager } from '../models/repository/repository.manager.js';
-import { RepositoryFileManager } from '../models/repository/repository-file.manager.js';
-import { ProjectManager } from '../models/project/project.manager.js';
-import { WorkspaceArtifactsOrchestrator } from '../orchestration/workspace-artifacts.js';
-import { RepositoryInfoSyncOrchestrator } from '../orchestration/repository-info-sync.js';
+import { createCoreServices } from './store-services.js';
+import type { RepositoryFileManager } from '../models/repository/repository-file.manager.js';
+import type { WorkspaceArtifactsOrchestrator } from '../orchestration/workspace-artifacts.js';
+import type { RepositoryInfoSyncOrchestrator } from '../orchestration/repository-info-sync.js';
 import {
     repositoryFileRelativePath,
     type RepositoryFile,
@@ -151,20 +149,13 @@ export async function runRepoFilesCommand(args: string[], deps: RepoFilesCliDeps
 }
 
 /**
- * Builds the real dependencies: loads `config.json`, instantiates the
- * managers and the artefact orchestrator, and wires the process streams.
+ * Builds the real dependencies from the shared core service graph
+ * (`createCoreServices()`) and wires the process streams.
  *
  * @throws {Error} If the config cannot be loaded.
  */
 export function createDefaultRepoFilesDeps(): RepoFilesCliDeps {
-    const config = loadConfig();
-    const repoManager = new RepositoryManager(config);
-    const fileManager = new RepositoryFileManager(config, repoManager);
-    const projectManager = new ProjectManager(config, repoManager);
-    const infoSync = new RepositoryInfoSyncOrchestrator(config, repoManager, fileManager);
-    const artifacts = new WorkspaceArtifactsOrchestrator(
-        config, projectManager, repoManager, infoSync, undefined, fileManager,
-    );
+    const { repositoryFileManager: fileManager, repositoryInfoSync: infoSync, artifacts } = createCoreServices();
     return {
         fileManager,
         infoSync,

@@ -1,17 +1,26 @@
 /**
- * Pure parse / validate / serialise logic for a store's `store.json` marker.
- * No filesystem access.
+ * Parse / validate / serialise logic for a store's `store.json` marker, plus
+ * {@link readStoreMarkerAt}, the one filesystem reader of that file. Parsing
+ * and serialising stay pure.
  */
+import * as fs from 'node:fs';
 import { MAX_STORE_DESCRIPTION_LENGTH } from '../../config/config.constants.js';
 import { isValidKebabCase } from '../../utils/slug.js';
 import { normalizeDescription } from '../../utils/description.js';
 import { getOwn, hasOwnKey } from '../../utils/own-property.js';
 import {
     DEFAULT_STORE_ID,
+    STORE_FOLDER_NAME,
+    STORE_MARKER_FILE,
     STORE_MARKER_KIND,
+    STORE_PATH_REFUSED,
     STORE_SCHEMA_VERSION,
     type StoreMarker,
 } from './store.types.js';
+import { guardedStorePath, StorePathError } from './store-path.js';
+
+/** Maximum size of `store.json` that is read, in bytes. */
+export const MAX_MARKER_BYTES = 64 * 1024;
 
 /** Maximum length of a marker `Name`. */
 export const MAX_STORE_NAME_LENGTH = 120;
@@ -102,7 +111,7 @@ export function parseStoreMarker(text: string): StoreMarkerParseResult {
         return invalid(`Store marker Id "${DEFAULT_STORE_ID}" is reserved.`);
     }
     const name = migrated['Name'];
-    if (typeof name !== 'string' || name.length < 1 || name.length > MAX_STORE_NAME_LENGTH) {
+    if (typeof name !== 'string' || name.trim().length < 1 || name.length > MAX_STORE_NAME_LENGTH) {
         return invalid(`Store marker Name must be 1-${MAX_STORE_NAME_LENGTH} characters.`);
     }
     let description: string | undefined;
@@ -147,4 +156,50 @@ export function serialiseStoreMarker(marker: StoreMarker): string {
         throw new Error(check.message);
     }
     return text;
+}
+
+/**
+ * Result of {@link readStoreMarkerAt}. `stage` tells a read failure (missing,
+ * unreadable, refused path) from a parse failure of readable text.
+ */
+export type StoreMarkerReadResult =
+    | { ok: true; marker: StoreMarker }
+    | {
+        ok: false;
+        code: 'invalid-marker' | 'unsupported-version' | typeof STORE_PATH_REFUSED;
+        message: string;
+        stage: 'read' | 'parse';
+    };
+
+/**
+ * Reads and parses `{root}/.workspace/store.json` through
+ * {@link guardedStorePath}: a symlinked `.workspace` or marker is refused
+ * (`path-refused`), and the marker must be a regular file of at most
+ * {@link MAX_MARKER_BYTES}. Never throws.
+ */
+export function readStoreMarkerAt(root: string): StoreMarkerReadResult {
+    const markerRel = `${STORE_FOLDER_NAME}/${STORE_MARKER_FILE}`;
+    let text: string;
+    try {
+        const markerPath = guardedStorePath(root, markerRel);
+        const stat = fs.lstatSync(markerPath);
+        if (!stat.isFile() || stat.size > MAX_MARKER_BYTES) {
+            throw new Error(`"${markerRel}" is not a regular file of a sensible size.`);
+        }
+        text = fs.readFileSync(markerPath, 'utf8');
+    } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        if (error instanceof StorePathError) {
+            return { ok: false, code: STORE_PATH_REFUSED, message, stage: 'read' };
+        }
+        return {
+            ok: false,
+            code: 'invalid-marker',
+            message: `The store marker "${markerRel}" is missing or unreadable: ${message}`,
+            stage: 'read',
+        };
+    }
+    const parsed = parseStoreMarker(text);
+    if (!parsed.ok) return { ok: false, code: parsed.code, message: parsed.message, stage: 'parse' };
+    return { ok: true, marker: parsed.marker };
 }

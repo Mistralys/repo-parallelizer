@@ -9,7 +9,7 @@ import type { ProjectManager } from '../../models/project/project.manager.js';
 import type { AppConfig } from '../../config/config.types.js';
 import type { ErrorLogManager } from '../../error-log/error-log.manager.js';
 import type { WorkspaceInfo } from '../../models/workspace/workspace.types.js';
-import { errorStatus, parseJsonBody, sendJson, sendError, isPlainObject, readStringField } from '../requestUtils.js';
+import { errorStatus, sendJson, sendError, readStringField, readObjectBody } from '../requestUtils.js';
 import { getWorkspaceFilePath } from '../../orchestration/vscode-workspace.js';
 import { checkWorkspaceHealth } from '../../orchestration/workspace-health.js';
 import { launchApplication, launchTerminal } from '../app-launcher.js';
@@ -304,18 +304,8 @@ export function registerWorkspaceRoutes(
         res: ServerResponse,
         params: Record<string, string>,
     ): Promise<void> => {
-        let body: unknown;
-        try {
-            body = await parseJsonBody(req);
-        } catch (err) {
-            sendError(res, 400, err instanceof Error ? err.message : 'Invalid request body.');
-            return;
-        }
-
-        if (!isPlainObject(body)) {
-            sendError(res, 400, 'Request body must be a JSON object.');
-            return;
-        }
+        const body = await readObjectBody(req, res);
+        if (body === undefined) return;
 
         const { workspaceId, description } = body as {
             workspaceId?: unknown;
@@ -360,18 +350,8 @@ export function registerWorkspaceRoutes(
         res: ServerResponse,
         params: Record<string, string>,
     ): Promise<void> => {
-        let body: unknown;
-        try {
-            body = await parseJsonBody(req);
-        } catch (err) {
-            sendError(res, 400, err instanceof Error ? err.message : 'Invalid request body.');
-            return;
-        }
-
-        if (!isPlainObject(body)) {
-            sendError(res, 400, 'Request body must be a JSON object.');
-            return;
-        }
+        const body = await readObjectBody(req, res);
+        if (body === undefined) return;
 
         const { description, notes } = body as { description?: unknown; notes?: unknown };
 
@@ -417,18 +397,8 @@ export function registerWorkspaceRoutes(
         res: ServerResponse,
         params: Record<string, string>,
     ): Promise<void> => {
-        let body: unknown;
-        try {
-            body = await parseJsonBody(req);
-        } catch (err) {
-            sendError(res, 400, err instanceof Error ? err.message : 'Invalid request body.');
-            return;
-        }
-
-        if (!isPlainObject(body)) {
-            sendError(res, 400, 'Request body must be a JSON object.');
-            return;
-        }
+        const body = await readObjectBody(req, res);
+        if (body === undefined) return;
 
         const { newId } = body as { newId?: unknown };
 

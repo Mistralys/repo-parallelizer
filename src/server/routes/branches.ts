@@ -2,7 +2,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Router } from '../router.js';
 import type { BranchOrchestrator } from '../../orchestration/branch-orchestrator.js';
 import type { WorkspaceManager } from '../../models/workspace/workspace.manager.js';
-import { errorStatus, parseJsonBody, sendJson, sendError, isPlainObject } from '../requestUtils.js';
+import { errorStatus, sendJson, sendError, isPlainObject, readObjectBody } from '../requestUtils.js';
 import type { BranchInfo } from '../../git/git.types.js';
 import type { WorkspaceInfo } from '../../models/workspace/workspace.types.js';
 
@@ -117,18 +117,8 @@ export function registerBranchRoutes(
         // Validate workspace existence before touching the filesystem.
         if (resolveWorkspace(res, projectId, workspaceId) === undefined) return;
 
-        let body: unknown;
-        try {
-            body = await parseJsonBody(req);
-        } catch (err) {
-            sendError(res, 400, err instanceof Error ? err.message : 'Invalid request body.');
-            return;
-        }
-
-        if (!isPlainObject(body)) {
-            sendError(res, 400, 'Request body must be a JSON object.');
-            return;
-        }
+        const body = await readObjectBody(req, res);
+        if (body === undefined) return;
 
         const { assignments } = body as { assignments?: unknown };
 

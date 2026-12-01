@@ -41,26 +41,22 @@ import type { AppConfig, StoreRegistrationConfig } from '../../config/config.typ
 import { NotFoundError, StoreConflictError, StoreReadOnlyError } from '../../errors.js';
 import { ensureDirectory, writeFileAtomic } from '../../storage/json-storage.js';
 import { hasOwnKey } from '../../utils/own-property.js';
-import {
-    bestEffortRealpath,
-    escapesRootViaRealpath,
-    isLexicallyContained,
-    pruneEmptyParents,
-    resolveRootRealPath,
-} from '../../utils/path-guard.js';
+import { pathsOverlap, pruneEmptyParents } from '../../utils/path-guard.js';
 import { isValidKebabCase } from '../../utils/slug.js';
 import { customFileRelativePath } from '../project/custom-file.js';
 import type { ProjectData, ProjectIndexEntry } from '../project/project.types.js';
 import type { ProjectStoreBackend, ProjectStoreListResult } from './project-store-backend.js';
 import { RepositoryAliasMap } from './repository-alias.js';
 import { buildReferences, type RepositoryReference } from './repository-reference.js';
-import { parseStoreMarker, serialiseStoreMarker } from './store-marker.js';
+import { parseStoreMarker, readStoreMarkerAt, serialiseStoreMarker } from './store-marker.js';
+import { guardedStorePath } from './store-path.js';
 import { StoreLocalState } from './store-local-state.js';
 import {
     computeProjectFingerprint,
     parseProject,
     serialiseProject,
     STORE_CUSTOM_FILES_DIR,
+    STORE_MAX_PROJECTS,
     STORE_PROJECT_FILE,
     type ParsedProject,
     type StoreFileSource,
@@ -68,6 +64,7 @@ import {
 import {
     STORE_FOLDER_NAME,
     STORE_MARKER_FILE,
+    STORE_PATH_REFUSED,
     STORE_PROJECTS_DIR,
     type BackendStatus,
     type LocalRepositoryLookup,
@@ -78,11 +75,8 @@ import {
     type StoreStatusCode,
 } from './store.types.js';
 
-/** Maximum size of `store.json` that is read, in bytes. */
-const MAX_MARKER_BYTES = 64 * 1024;
-
-/** Problem code: a path inside the store tree is a symlink or escapes the root. */
-export const STORE_PATH_REFUSED = 'path-refused';
+/** Problem code: a path inside the store tree is a symlink or escapes the root. Re-exported from `store.types.ts`. */
+export { STORE_PATH_REFUSED };
 
 /** Problem code: a repository alias makes a project unrepresentable on this machine. */
 export const ALIAS_COLLISION = 'alias-collision';
@@ -99,58 +93,6 @@ export type FolderStoreLocations = Pick<AppConfig, 'storageFolder' | 'projectsFo
     /** ID of the earlier registration that resolves to the same real folder. */
     duplicateOf?: string;
 };
-
-// ---------------------------------------------------------------------------
-// Path guard
-// ---------------------------------------------------------------------------
-
-/** Thrown by {@link guardedStorePath} when a path must not be touched. */
-class StorePathError extends Error {
-    constructor(message: string) {
-        super(message);
-        this.name = 'StorePathError';
-    }
-}
-
-/**
- * Resolves a `/`-separated path below `root` and refuses anything unsafe:
- * empty, `.` or `..` segments, backslashes, lexical escape, realpath escape,
- * and any existing component below `root` that is a symlink (the store root
- * itself may be reached through symlinks). Components that do not exist yet
- * are fine; call again after creating directories.
- *
- * @throws {StorePathError} When the path is unsafe.
- */
-function guardedStorePath(root: string, relativePath: string): string {
-    const segments = relativePath.split('/');
-    for (const segment of segments) {
-        if (segment === '' || segment === '.' || segment === '..' || /[\\\0]/.test(segment)) {
-            throw new StorePathError(`Unsafe path segment in "${relativePath}".`);
-        }
-    }
-    const resolvedRoot = path.resolve(root);
-    const target = path.resolve(resolvedRoot, ...segments);
-    if (target === resolvedRoot || !isLexicallyContained(target, resolvedRoot)) {
-        throw new StorePathError(`"${relativePath}" is outside the store.`);
-    }
-    if (escapesRootViaRealpath(target, resolveRootRealPath(resolvedRoot))) {
-        throw new StorePathError(`"${relativePath}" resolves outside the store.`);
-    }
-    let current = resolvedRoot;
-    for (const segment of segments) {
-        current = path.join(current, segment);
-        let stat: fs.Stats;
-        try {
-            stat = fs.lstatSync(current);
-        } catch {
-            break; // Does not exist (yet): nothing below it can be a symlink.
-        }
-        if (stat.isSymbolicLink()) {
-            throw new StorePathError(`"${relativePath}" passes through a symbolic link.`);
-        }
-    }
-    return target;
-}
 
 /** Reads files of one project directory through the path guard. */
 class FolderFileSource implements StoreFileSource {
@@ -206,15 +148,6 @@ const READABLE_STATUSES: ReadonlySet<StoreStatusCode> = new Set<StoreStatusCode>
     'read-only',
 ]);
 
-/** True when two paths are equal or one contains the other (lexically, or after realpath). */
-function overlaps(a: string, b: string): boolean {
-    const pairs: Array<[string, string]> = [
-        [path.resolve(a), path.resolve(b)],
-        [bestEffortRealpath(path.resolve(a)), bestEffortRealpath(path.resolve(b))],
-    ];
-    return pairs.some(([x, y]) => x === y || isLexicallyContained(x, y) || isLexicallyContained(y, x));
-}
-
 function errorMessage(error: unknown): string {
     return error instanceof Error ? error.message : String(error);
 }
@@ -243,14 +176,15 @@ export class FolderProjectStore implements ProjectStoreBackend {
      * @param registration  The store registration from `config.json`.
      * @param localState    Machine-local state of this store.
      * @param repositories  This machine's registered repositories.
-     * @param locations     Storage and projects folders, for the overlap check;
-     *                      when omitted no `path-conflict` is ever reported.
+     * @param locations     Storage and projects folders for the overlap check
+     *                      (required, so the safety check can never be skipped
+     *                      by a forgotten argument).
      */
     constructor(
         private readonly registration: StoreRegistrationConfig,
         private readonly localState: StoreLocalState,
         private readonly repositories: LocalRepositoryLookup,
-        private readonly locations?: FolderStoreLocations,
+        private readonly locations: FolderStoreLocations,
     ) {
         this.storeId = registration.id;
         this.root = path.resolve(registration.path);
@@ -274,7 +208,7 @@ export class FolderProjectStore implements ProjectStoreBackend {
             };
         }
 
-        if (this.locations?.duplicateOf !== undefined) {
+        if (this.locations.duplicateOf !== undefined) {
             return {
                 status: 'path-conflict',
                 problems: [{
@@ -286,48 +220,24 @@ export class FolderProjectStore implements ProjectStoreBackend {
             };
         }
 
-        if (this.locations !== undefined) {
-            for (const [label, other] of [
-                ['storage folder', this.locations.storageFolder],
-                ['projects folder', this.locations.projectsFolder],
-            ] as const) {
-                if (overlaps(this.root, other)) {
-                    return {
-                        status: 'path-conflict',
-                        problems: [{
-                            code: 'path-conflict',
-                            message: `The store folder "${this.root}" overlaps the ${label} "${other}".`,
-                        }],
-                    };
-                }
+        for (const [label, other] of [
+            ['storage folder', this.locations.storageFolder],
+            ['projects folder', this.locations.projectsFolder],
+        ] as const) {
+            if (pathsOverlap(this.root, other)) {
+                return {
+                    status: 'path-conflict',
+                    problems: [{
+                        code: 'path-conflict',
+                        message: `The store folder "${this.root}" overlaps the ${label} "${other}".`,
+                    }],
+                };
             }
         }
 
-        const markerRel = `${STORE_FOLDER_NAME}/${STORE_MARKER_FILE}`;
-        let text: string;
-        try {
-            const markerPath = guardedStorePath(this.root, markerRel);
-            const stat = fs.lstatSync(markerPath);
-            if (!stat.isFile() || stat.size > MAX_MARKER_BYTES) {
-                throw new Error(`"${markerRel}" is not a regular file of a sensible size.`);
-            }
-            text = fs.readFileSync(markerPath, 'utf8');
-        } catch (error) {
-            const refused = error instanceof StorePathError;
-            return {
-                status: 'invalid-marker',
-                problems: [{
-                    code: refused ? STORE_PATH_REFUSED : 'invalid-marker',
-                    message: refused
-                        ? errorMessage(error)
-                        : `The store marker "${markerRel}" is missing or unreadable: ${errorMessage(error)}`,
-                }],
-            };
-        }
-
-        const parsed = parseStoreMarker(text);
+        const parsed = readStoreMarkerAt(this.root);
         if (!parsed.ok) {
-            return { status: parsed.code, problems: [{ code: parsed.code, message: parsed.message }] };
+            return { status: parsed.code === STORE_PATH_REFUSED ? 'invalid-marker' : parsed.code, problems: [{ code: parsed.code, message: parsed.message }] };
         }
         if (parsed.marker.Id !== this.storeId) {
             return {
@@ -368,7 +278,9 @@ export class FolderProjectStore implements ProjectStoreBackend {
         for (const name of this.projectDirNames().names) {
             if (!isValidKebabCase(name)) continue;
             const parsed = parseProject(new FolderFileSource(this.root, this.projectRelativeDir(name)), name);
-            if (parsed.ok) lines.push(`${name}:${computeProjectFingerprint(parsed.parsed)}`);
+            if (!parsed.ok) continue;
+            lines.push(`${name}:${computeProjectFingerprint(parsed.parsed)}`);
+            if (lines.length >= STORE_MAX_PROJECTS) break;
         }
         return createHash('sha256').update(lines.join('\n'), 'utf8').digest('hex');
     }
@@ -535,6 +447,13 @@ export class FolderProjectStore implements ProjectStoreBackend {
         const { names, problems } = this.projectDirNames();
         const entries: ProjectIndexEntry[] = [];
         for (const name of names) {
+            if (entries.length >= STORE_MAX_PROJECTS) {
+                problems.push({
+                    code: 'too-many-projects',
+                    message: `The store holds more than ${STORE_MAX_PROJECTS} projects; the rest are ignored.`,
+                });
+                break;
+            }
             if (!isValidKebabCase(name)) {
                 problems.push(this.problem(name, 'invalid-project', `"${name}" is not a valid project ID (kebab-case).`));
                 continue;
@@ -745,13 +664,11 @@ export class FolderProjectStore implements ProjectStoreBackend {
      */
     writeMarker(marker: StoreMarker): void {
         const text = serialiseStoreMarker(marker);
-        if (this.locations !== undefined) {
-            for (const other of [this.locations.storageFolder, this.locations.projectsFolder]) {
-                if (overlaps(this.root, other)) {
-                    throw new StoreReadOnlyError(
-                        `Cannot write the marker: the store folder "${this.root}" overlaps "${other}".`,
-                    );
-                }
+        for (const other of [this.locations.storageFolder, this.locations.projectsFolder]) {
+            if (pathsOverlap(this.root, other)) {
+                throw new StoreReadOnlyError(
+                    `Cannot write the marker: the store folder "${this.root}" overlaps "${other}".`,
+                );
             }
         }
         const relative = `${STORE_FOLDER_NAME}/${STORE_MARKER_FILE}`;

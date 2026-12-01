@@ -25,7 +25,7 @@ test('isSafeStoreRepositoryUrl accepts https, ssh and scp-style URLs', () => {
 test('isSafeStoreRepositoryUrl rejects unsafe URLs', () => {
     for (const url of [
         '', ' https://x/y', 'file:///tmp/r', '/abs/path', 'ext::sh -c id', 'http://h/r', 'git://h/r',
-        'https://-evil.com/r', 'ssh://-oProxyCommand=x/r', 'git@-host:o/r', '-oProxyCommand=x',
+        'https://-evil.com/r', 'ssh://-oProxyCommand=x/r', 'ssh://-oProxyCommand@host/x', 'ssh://-u@host/x', 'ssh://%2Du@host/x', 'git@-host:o/r', '-oProxyCommand=x',
         'https://token@github.com/o/r', 'https://user:pw@github.com/o/r', 'ssh://git:pw@host/r',
         'https://host/r with space', 'https://host/r\nx', 'relative/path', 'git@host',
     ]) {

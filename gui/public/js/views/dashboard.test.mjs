@@ -524,3 +524,23 @@ test('WP-023 — chosen store is sent as storeId; the default choice omits it', 
     api.projects.create = async () => ({});
     container.remove();
 });
+
+test('WP-013 — only non-ready folder stores: no create select and the dashboard still renders', async () => {
+    api.stores.list = async () => [_DEFAULT_STORE, { ..._TEAM_STORE, status: 'unavailable' }];
+    const container = await renderAndWait();
+    assert.equal(container.querySelector('[name="storeId"]'), null);
+    assert.ok(container.querySelector('.project-card'));
+    container.remove();
+});
+
+test('WP-013 — a render with stores does not leak them into the next render', async () => {
+    api.stores.list = async () => [_DEFAULT_STORE, _TEAM_STORE];
+    const first = await renderAndWait();
+    assert.ok(first.querySelector('select[name="storeId"]'));
+    first.remove();
+    api.stores.list = async () => { throw new Error('boom'); };
+    const second = await renderAndWait();
+    assert.equal(second.querySelector('[name="storeId"]'), null);
+    assert.equal(second.querySelector('.project-store-badge'), null);
+    second.remove();
+});

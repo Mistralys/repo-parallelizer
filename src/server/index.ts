@@ -211,11 +211,11 @@ export function startServer(config: ServerConfig): Promise<void> {
     registerRepositoryRoutes(router, repoManager, config.appConfig, workspaceArtifactsOrchestrator, repositoryOrchestrator, errorLogManager);
     registerRepositoryInfoSyncRoutes(router, repoManager, repositoryInfoSyncOrchestrator, workspaceArtifactsOrchestrator, errorLogManager);
     registerRepositoryFileRoutes(router, repoManager, repositoryFileManager, repositoryInfoSyncOrchestrator, workspaceArtifactsOrchestrator, errorLogManager);
-    registerProjectRoutes(router, projectManager, workspaceArtifactsOrchestrator, repositoryOrchestrator, errorLogManager);
+    registerProjectRoutes(router, projectManager, workspaceArtifactsOrchestrator, repositoryOrchestrator, errorLogManager, storeOrchestrator);
     registerWorkspaceRoutes(router, workspaceManager, workspaceOrchestrator, config.appConfig, projectManager, errorLogManager, workspaceArtifactsOrchestrator);
     registerBranchRoutes(router, branchOrchestrator, workspaceManager);
     registerStatusRoutes(router, pollingManager, projectManager, workspaceManager, config.appConfig);
-    registerStoreRoutes(router, storeOrchestrator, storeMaterializeOrchestrator, storeRegistry, errorLogManager);
+    registerStoreRoutes(router, storeOrchestrator, storeMaterializeOrchestrator, storeRegistry);
     registerConfigRoutes({ router, appConfig: config.appConfig, configPath, pollingManager, errorLogManager });
     registerErrorLogRoutes(router, errorLogManager);
     registerNotesRoutes(router, projectManager, workspaceManager);

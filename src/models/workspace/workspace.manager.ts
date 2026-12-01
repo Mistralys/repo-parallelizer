@@ -4,6 +4,8 @@ import type { ProjectManager } from '../project/project.manager.js';
 import { isValidWorkspaceId } from '../../utils/slug.js';
 import { hasOwnKey, getOwn } from '../../utils/own-property.js';
 import { NotFoundError } from '../../errors.js';
+import { MAX_WORKSPACE_DESCRIPTION_LENGTH } from '../../config/config.constants.js';
+import { assertMaxLength } from '../../utils/description.js';
 import { STABLE_WORKSPACE_ID } from './workspace.types.js';
 import type { WorkspaceInfo } from './workspace.types.js';
 
@@ -110,6 +112,10 @@ export class WorkspaceManager {
             );
         }
 
+        if (description !== undefined) {
+            assertMaxLength(description, MAX_WORKSPACE_DESCRIPTION_LENGTH, 'Workspace description');
+        }
+
         const project = this.projectManager.getById(projectId);
         if (!project) {
             throw new NotFoundError(
@@ -150,6 +156,10 @@ export class WorkspaceManager {
      * @throws {Error} If the workspace does not exist.
      */
     update(projectId: string, workspaceId: string, changes: { Description?: string; Notes?: string }): WorkspaceInfo {
+        if (changes.Description !== undefined) {
+            assertMaxLength(changes.Description, MAX_WORKSPACE_DESCRIPTION_LENGTH, 'Workspace description');
+        }
+
         const project = this.projectManager.getById(projectId);
         if (!project) {
             throw new NotFoundError(

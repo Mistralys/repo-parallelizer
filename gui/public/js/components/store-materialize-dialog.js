@@ -26,6 +26,7 @@
 import { createModalShell } from './modal-shell.js';
 import { api } from '../api.js';
 import { clearElement } from '../utils/dom.js';
+import { KEBAB_CASE_PATTERN } from '../utils/constants.js';
 
 /** Row status to explanatory text. */
 export const MATERIALIZE_STATUS_TEXT = {
@@ -45,13 +46,17 @@ const ACTION_LABELS = {
 /** Statuses that offer resolution controls. */
 const RESOLVABLE = new Set(['create', 'blocked-id-conflict', 'blocked-url-conflict', 'unresolvable']);
 
+/** Inline message shown for a local ID that is not kebab-case. */
+const INVALID_LOCAL_ID_TEXT = 'Use lowercase letters, digits and single hyphens (for example "my-app").';
+
 /**
  * Build the resolution controls of one row.
  *
  * @param {Object} row - A `RepositoryResolutionRow`.
- * @returns {{ element: HTMLElement, getResolution: () => (Object|null) }}
+ * @param {() => void} [onValidityChange] - Called whenever the validity of the local ID may have changed.
+ * @returns {{ element: HTMLElement, getResolution: () => (Object|null), isValid: () => boolean }}
  */
-function buildResolutionControls(row) {
+function buildResolutionControls(row, onValidityChange = () => {}) {
     const wrap = document.createElement('div');
     wrap.className = 'store-resolution';
 
@@ -85,17 +90,36 @@ function buildResolutionControls(row) {
         localInput.value = suggestion.localId;
     }
 
+    const inputError = document.createElement('p');
+    inputError.className = 'error-message store-resolution-error';
+    inputError.setAttribute('role', 'alert');
+    inputError.hidden = true;
+
+    /** A hidden or empty local ID is ignored; a non-empty one must be kebab-case. */
+    function isValid() {
+        const value = localInput.value.trim();
+        return actionSelect.value === '' || value === '' || KEBAB_CASE_PATTERN.test(value);
+    }
+
     function syncInput() {
         localInput.hidden = actionSelect.value === '';
+        const valid = isValid();
+        inputError.hidden = valid;
+        inputError.textContent = valid ? '' : INVALID_LOCAL_ID_TEXT;
+        localInput.setAttribute('aria-invalid', valid ? 'false' : 'true');
+        onValidityChange();
     }
     actionSelect.addEventListener('change', syncInput);
+    localInput.addEventListener('input', syncInput);
     syncInput();
 
     wrap.appendChild(actionSelect);
     wrap.appendChild(localInput);
+    wrap.appendChild(inputError);
 
     return {
         element: wrap,
+        isValid,
         getResolution() {
             const action = actionSelect.value;
             const localId = localInput.value.trim();
@@ -167,6 +191,7 @@ export function showStoreMaterializeDialog({ store }) {
     return new Promise((resolve) => {
         let applied = null;
         let controls = [];
+        let previewReady = false;
 
         const body = document.createElement('div');
         body.className = 'store-materialize-body';
@@ -212,6 +237,11 @@ export function showStoreMaterializeDialog({ store }) {
         shell.modal.appendChild(errorEl);
         shell.modal.appendChild(actions);
         closeBtn.addEventListener('click', close);
+
+        /** Apply stays disabled while any resolution carries an invalid local ID. */
+        function syncApplyEnabled() {
+            applyBtn.disabled = !previewReady || controls.some((c) => !c.isValid());
+        }
 
         function renderPreview(preview) {
             clearElement(body);
@@ -278,7 +308,7 @@ export function showStoreMaterializeDialog({ store }) {
 
                     const resTd = document.createElement('td');
                     if (RESOLVABLE.has(row.status) && (row.allowedActions || []).length > 0) {
-                        const ctl = buildResolutionControls(row);
+                        const ctl = buildResolutionControls(row, syncApplyEnabled);
                         controls.push(ctl);
                         resTd.appendChild(ctl.element);
                     } else {
@@ -292,7 +322,8 @@ export function showStoreMaterializeDialog({ store }) {
                 body.appendChild(table);
             });
 
-            applyBtn.disabled = false;
+            previewReady = true;
+            syncApplyEnabled();
         }
 
         applyBtn.addEventListener('click', async () => {
@@ -311,7 +342,7 @@ export function showStoreMaterializeDialog({ store }) {
                 if (destroyed) return;
                 errorEl.textContent = err.message || 'Could not materialize the store.';
                 errorEl.hidden = false;
-                applyBtn.disabled = false;
+                syncApplyEnabled();
             } finally {
                 closeBtn.disabled = false;
                 shell.setBusy(false);

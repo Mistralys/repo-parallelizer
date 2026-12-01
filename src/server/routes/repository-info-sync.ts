@@ -16,7 +16,7 @@ import type {
     RepositoryFileImportSelection,
 } from '../../orchestration/repository-info.js';
 import { NotFoundError } from '../../errors.js';
-import { parseJsonBody, sendJson, sendError, isPlainObject } from '../requestUtils.js';
+import { sendJson, sendError, isPlainObject, readObjectBody } from '../requestUtils.js';
 import { MAX_INFO_COMMIT_MESSAGE_LENGTH } from '../../config/config.constants.js';
 
 const IMPORTABLE_FIELDS: readonly RepositoryInfoImportField[] = ['Name', 'Description'];
@@ -118,30 +118,6 @@ export function registerRepositoryInfoSyncRoutes(
         }
 
         sendError(res, 500, err instanceof Error ? err.message : 'Internal server error.');
-    }
-
-    /**
-     * Reads and parses the JSON request body, sending a `400` and returning
-     * `undefined` when the body is missing/malformed or is not a JSON object.
-     */
-    async function readObjectBody(
-        req: IncomingMessage,
-        res: ServerResponse,
-    ): Promise<Record<string, unknown> | undefined> {
-        let body: unknown;
-        try {
-            body = await parseJsonBody(req);
-        } catch (err) {
-            sendError(res, 400, err instanceof Error ? err.message : 'Invalid request body.');
-            return undefined;
-        }
-
-        if (!isPlainObject(body)) {
-            sendError(res, 400, 'Request body must be a JSON object.');
-            return undefined;
-        }
-
-        return body;
     }
 
     /**

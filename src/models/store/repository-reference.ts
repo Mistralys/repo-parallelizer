@@ -86,13 +86,23 @@ export function buildReferences(
     return references;
 }
 
+/** True when a URL component, raw or percent-decoded, starts with `-` (option injection). */
+function startsWithDash(component: string): boolean {
+    if (component.startsWith('-')) return true;
+    try {
+        return decodeURIComponent(component).startsWith('-');
+    } catch {
+        return true; // Malformed escape: refuse conservatively.
+    }
+}
+
 const HOST_RE = /^[A-Za-z0-9._\-[\]:]+$/;
 
 /**
  * True when a reference URL taken from a store is safe to register and clone:
  * https, ssh:// or scp-style (`git@host:path`) only. Rejects `file://`,
- * absolute paths, `ext::`-style transports, plain `http`/`git`, hosts starting
- * with `-` (option injection), whitespace/control characters and embedded
+ * absolute paths, `ext::`-style transports, plain `http`/`git`, hosts and ssh
+ * users starting with `-` (option injection), whitespace/control characters and embedded
  * credentials. Built on {@link isAllowedCloneUrl} so the prefix list is not duplicated.
  */
 export function isSafeStoreRepositoryUrl(url: string): boolean {
@@ -111,6 +121,7 @@ export function isSafeStoreRepositoryUrl(url: string): boolean {
         }
         if (parsed.password !== '') return false;
         if (parsed.protocol === 'https:' && parsed.username !== '') return false;
+        if (parsed.protocol === 'ssh:' && startsWithDash(parsed.username)) return false;
         return parsed.hostname !== '' && !parsed.hostname.startsWith('-');
     }
 

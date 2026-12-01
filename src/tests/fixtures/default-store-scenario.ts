@@ -192,10 +192,10 @@ export function runDefaultStoreScenario(): ScenarioResult {
             });
         });
         step('rename workspace', () => {
-            pm.renameWorkspace('alpha-project', 'DEV', 'DEV2', new Date().toISOString());
+            pm.renameWorkspace('alpha-project', 'DEV', 'DEVB', new Date().toISOString());
         });
         step('remove workspace directive', () => {
-            const scope = { kind: 'workspace', workspaceId: 'DEV2' } as const;
+            const scope = { kind: 'workspace', workspaceId: 'DEVB' } as const;
             const list = pm.listDirectives('alpha-project', scope);
             pm.removeDirective('alpha-project', scope, list[0].Id);
         });
@@ -207,7 +207,7 @@ export function runDefaultStoreScenario(): ScenarioResult {
             pm.updateLastActivity('alpha-project', new Date().toISOString());
         });
         step('remove workspace', () => {
-            pm.removeWorkspace('alpha-project', 'DEV2');
+            pm.removeWorkspace('alpha-project', 'DEVB');
         });
         step('rename project', () => {
             pm.rename('alpha-project', 'omega-project');

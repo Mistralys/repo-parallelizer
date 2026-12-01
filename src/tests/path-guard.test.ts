@@ -11,6 +11,7 @@ import {
     isDirectoryShaped,
     guardedFileTarget,
     pruneEmptyParents,
+    pathsOverlap,
     MAX_SYMLINK_RESOLUTION_DEPTH,
 } from '../utils/path-guard.js';
 
@@ -200,4 +201,36 @@ test('pruneEmptyParents() does not climb past the given root to a shared-prefix 
     // Nothing to assert on removal (the dir is outside root by design) —
     // the call must simply not throw and must leave the root untouched.
     assert.equal(fs.existsSync(root), true);
+});
+
+// ─── pathsOverlap ─────────────────────────────────────────────────────────────
+
+test('pathsOverlap() is true for equal paths (equality counts as overlap)', () => {
+    const root = makeCase();
+    assert.equal(pathsOverlap(root, root), true);
+});
+
+test('pathsOverlap() is true for nested paths in both directions', () => {
+    const root = makeCase();
+    const nested = path.join(root, 'a', 'b');
+    fs.mkdirSync(nested, { recursive: true });
+    assert.equal(pathsOverlap(root, nested), true);
+    assert.equal(pathsOverlap(nested, root), true);
+});
+
+test('pathsOverlap() is true for an overlap that exists only through a symlinked parent', () => {
+    const root = makeCase();
+    const real = path.join(root, 'real');
+    fs.mkdirSync(path.join(real, 'inner'), { recursive: true });
+    const link = path.join(root, 'link');
+    fs.symlinkSync(real, link);
+    assert.equal(pathsOverlap(path.join(link, 'inner'), real), true);
+    assert.equal(pathsOverlap(real, path.join(link, 'inner')), true);
+});
+
+test('pathsOverlap() is false for siblings, including a shared name prefix', () => {
+    const root = makeCase();
+    fs.mkdirSync(path.join(root, 'a'));
+    fs.mkdirSync(path.join(root, 'a-b'));
+    assert.equal(pathsOverlap(path.join(root, 'a'), path.join(root, 'a-b')), false);
 });

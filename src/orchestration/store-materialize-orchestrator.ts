@@ -26,11 +26,12 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import type { AppConfig } from '../config/config.types.js';
 import type { ErrorLogManager } from '../error-log/error-log.manager.js';
-import { NotFoundError } from '../errors.js';
+import { NotFoundError, StoreUnavailableError } from '../errors.js';
 import { remoteUrlsMatch } from '../git/git-remote.js';
 import type { ProjectManager } from '../models/project/project.manager.js';
 import type { RepositoryManager } from '../models/repository/repository.manager.js';
 import { FolderProjectStore } from '../models/store/folder-project-store.js';
+import type { ProjectStoreBackend } from '../models/store/project-store-backend.js';
 import { RepositoryAliasMap } from '../models/store/repository-alias.js';
 import {
     isSafeStoreRepositoryUrl,
@@ -41,6 +42,7 @@ import {
     type ResolutionStatus,
 } from '../models/store/repository-reference.js';
 import type { StoreRegistry } from '../models/store/store-registry.js';
+import { isUnavailableStoreStatus } from '../models/store/store.types.js';
 import { isValidKebabCase } from '../utils/slug.js';
 import { STORE_AUDIT_SOURCE } from './store-orchestrator.js';
 import type { WorkspaceArtifactsOrchestrator } from './workspace-artifacts.js';
@@ -189,6 +191,49 @@ function errorMessage(error: unknown): string {
     return error instanceof Error ? error.message : String(error);
 }
 
+/** Result of {@link parseMaterializeResolutions}. */
+export type ParseMaterializeResolutionsResult =
+    | { ok: true; resolutions: MaterializeResolution[] }
+    | { ok: false; message: string };
+
+const MATERIALIZE_ACTIONS: ReadonlyArray<ResolutionAction> = ['alias', 'create-as'];
+
+/**
+ * Validates the shape of an untrusted resolutions list (an HTTP body field or
+ * built CLI input): an array whose every element is a plain object with a
+ * string `storeRepositoryId`, an allowed `action` and a string `localId`.
+ * The values themselves are judged later by `applyMaterialize`, which keeps a
+ * row blocked with a reason; this only guarantees the shape.
+ */
+export function parseMaterializeResolutions(value: unknown): ParseMaterializeResolutionsResult {
+    if (!Array.isArray(value)) {
+        return { ok: false, message: 'Field resolutions must be an array.' };
+    }
+    const resolutions: MaterializeResolution[] = [];
+    for (const [index, element] of value.entries()) {
+        const where = `resolutions[${index}]`;
+        if (typeof element !== 'object' || element === null || Array.isArray(element)) {
+            return { ok: false, message: `${where} must be an object.` };
+        }
+        const record = element as Record<string, unknown>;
+        if (typeof record['storeRepositoryId'] !== 'string') {
+            return { ok: false, message: `${where}.storeRepositoryId must be a string.` };
+        }
+        if (typeof record['action'] !== 'string' || !MATERIALIZE_ACTIONS.includes(record['action'] as ResolutionAction)) {
+            return { ok: false, message: `${where}.action must be one of: ${MATERIALIZE_ACTIONS.join(', ')}.` };
+        }
+        if (typeof record['localId'] !== 'string') {
+            return { ok: false, message: `${where}.localId must be a string.` };
+        }
+        resolutions.push({
+            storeRepositoryId: record['storeRepositoryId'],
+            action: record['action'] as ResolutionAction,
+            localId: record['localId'],
+        });
+    }
+    return { ok: true, resolutions };
+}
+
 // ---------------------------------------------------------------------------
 // Orchestrator
 // ---------------------------------------------------------------------------
@@ -247,10 +292,7 @@ export class StoreMaterializeOrchestrator {
      * @throws {StoreUnavailableError} If the store cannot be read.
      */
     private readReferences(storeId: string): Array<{ projectId: string; references: RepositoryReference[] }> {
-        const backend = this.registry.getBackend(storeId);
-        if (backend === undefined) {
-            throw new NotFoundError(`Store "${storeId}" does not exist.`);
-        }
+        const backend = this.requireReadableFolderBackend(storeId);
         if (!(backend instanceof FolderProjectStore)) return [];
 
         const result: Array<{ projectId: string; references: RepositoryReference[] }> = [];
@@ -260,6 +302,27 @@ export class StoreMaterializeOrchestrator {
             result.push({ projectId: entry.Id, references: parsed.references });
         }
         return result;
+    }
+
+    /**
+     * The backend of a store whose projects can be read (the default store
+     * qualifies; it is simply not a folder store).
+     *
+     * @throws {NotFoundError} If the store does not exist.
+     * @throws {StoreUnavailableError} If the store folder is missing or its marker is invalid.
+     */
+    private requireReadableFolderBackend(storeId: string): ProjectStoreBackend {
+        const backend = this.registry.getBackend(storeId);
+        if (backend === undefined) {
+            throw new NotFoundError(`Store "${storeId}" does not exist.`);
+        }
+        const status = backend.describe();
+        if (isUnavailableStoreStatus(status.status)) {
+            throw new StoreUnavailableError(
+                `Store "${storeId}" is not available at "${status.rootPath}" (status: ${status.status}).`,
+            );
+        }
+        return backend;
     }
 
     /** The first reference seen per store repository ID, in order. */
@@ -529,13 +592,10 @@ export class StoreMaterializeOrchestrator {
      * `workspaceId: '*'`. Projects shadowed by another store are skipped.
      *
      * @throws {NotFoundError} If the store does not exist.
-     * @throws {StoreUnavailableError} If the store cannot be listed. Never throws for a single project or workspace.
+     * @throws {StoreUnavailableError} If the store is unavailable. Never throws for a single project or workspace.
      */
     regenerateStore(storeId: string): StoreRegenerateResult {
-        const backend = this.registry.getBackend(storeId);
-        if (backend === undefined) {
-            throw new NotFoundError(`Store "${storeId}" does not exist.`);
-        }
+        const backend = this.requireReadableFolderBackend(storeId);
 
         const projects: StoreRegenerateProjectResult[] = [];
         for (const entry of backend.list().entries) {
@@ -567,6 +627,13 @@ export class StoreMaterializeOrchestrator {
                 }
             }
         }
+
+        this.log('audit', STORE_AUDIT_SOURCE, 'regenerate-store', `Regenerated store "${storeId}".`, {
+            StoreId: storeId,
+            Projects: projects.length,
+            Refreshed: projects.reduce((sum, p) => sum + p.refreshed.length, 0),
+            Failed: projects.reduce((sum, p) => sum + p.failed.length, 0),
+        });
         return { projects };
     }
 

@@ -24,7 +24,13 @@
  * hand-written file is ignored.
  */
 import { createHash } from 'node:crypto';
-import { MAX_REPOSITORY_DESCRIPTION_LENGTH } from '../../config/config.constants.js';
+import {
+    MAX_PROJECT_DESCRIPTION_LENGTH,
+    MAX_PROJECT_NAME_LENGTH,
+    MAX_REPOSITORY_DESCRIPTION_LENGTH,
+    MAX_WORKSPACE_DESCRIPTION_LENGTH,
+} from '../../config/config.constants.js';
+import { assertMaxLength } from '../../utils/description.js';
 import { hasOwnKey } from '../../utils/own-property.js';
 import { isValidKebabCase, isValidWorkspaceId } from '../../utils/slug.js';
 import { containsGeneratedMarker } from '../../utils/single-paragraph-text.js';
@@ -62,6 +68,9 @@ export const STORE_MAX_REPOSITORIES = 200;
 
 /** Maximum number of workspaces in one project. */
 export const STORE_MAX_WORKSPACES = 200;
+
+/** Maximum number of projects read from one store (bounds `list()` and the store fingerprint). */
+export const STORE_MAX_PROJECTS = 1000;
 
 /** Maximum number of problems reported for one project (bounds the output of a hostile file). */
 const MAX_PROBLEMS = 50;
@@ -139,6 +148,12 @@ export function customFileContentPath(file: Pick<CustomFile, 'Id' | 'FileName'>)
  * @throws {Error} When a repository ID of the project has no reference.
  */
 export function serialiseProject(data: ProjectData, repoRefs: ReadonlyArray<RepositoryReference>): StoreFileSet {
+    assertMaxLength(data.Name, MAX_PROJECT_NAME_LENGTH, `Project "${data.Id}" name`);
+    assertMaxLength(data.Description, MAX_PROJECT_DESCRIPTION_LENGTH, `Project "${data.Id}" description`);
+    for (const [id, ws] of Object.entries(data.Workspaces)) {
+        assertMaxLength(ws.Description, MAX_WORKSPACE_DESCRIPTION_LENGTH, `Workspace "${id}" description`);
+    }
+
     const refById = new Map(repoRefs.map((ref) => [ref.Id, ref]));
     const references = data.Repositories.map((id) => {
         const ref = refById.get(id);
@@ -384,6 +399,9 @@ function parseWorkspaces(raw: unknown, problems: ProblemCollector): Record<strin
         const description = readString(entry, 'Description', where, problems, { required: false });
         const created = readString(entry, 'DateCreated', where, problems, { required: true });
         const modified = readString(entry, 'DateModified', where, problems, { required: true });
+        if (description !== undefined && description.length > MAX_WORKSPACE_DESCRIPTION_LENGTH) {
+            problems.add(`${where}: "Description" is longer than ${MAX_WORKSPACE_DESCRIPTION_LENGTH} characters.`);
+        }
         checkNoMarker(description, `${where}: "Description"`, problems);
         if (created === undefined || modified === undefined) continue;
 
@@ -613,6 +631,12 @@ export function parseProject(source: StoreFileSource, projectId: string): ParseP
     const description = readString(raw, 'Description', 'Project', problems, { required: false });
     const created = readString(raw, 'DateCreated', 'Project', problems, { required: true });
     const modified = readString(raw, 'DateModified', 'Project', problems, { required: true });
+    if (name !== undefined && name.length > MAX_PROJECT_NAME_LENGTH) {
+        problems.add(`Project: "Name" is longer than ${MAX_PROJECT_NAME_LENGTH} characters.`);
+    }
+    if (description !== undefined && description.length > MAX_PROJECT_DESCRIPTION_LENGTH) {
+        problems.add(`Project: "Description" is longer than ${MAX_PROJECT_DESCRIPTION_LENGTH} characters.`);
+    }
     checkNoMarker(name, 'Project "Name"', problems);
     checkNoMarker(description, 'Project "Description"', problems);
 

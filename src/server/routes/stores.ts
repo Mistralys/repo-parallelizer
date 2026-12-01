@@ -1,11 +1,12 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Router } from '../router.js';
 import type { StoreRegistry } from '../../models/store/store-registry.js';
-import type { StoreOrchestrator } from '../../orchestration/store-orchestrator.js';
-import type { StoreMaterializeOrchestrator, MaterializeResolution } from '../../orchestration/store-materialize-orchestrator.js';
-import type { ErrorLogManager } from '../../error-log/error-log.manager.js';
+import { StoreTrustRequiredError } from '../../orchestration/store-orchestrator.js';
+import type { StoreOrchestrator, EditStoreInput } from '../../orchestration/store-orchestrator.js';
+import { parseMaterializeResolutions } from '../../orchestration/store-materialize-orchestrator.js';
+import type { StoreMaterializeOrchestrator } from '../../orchestration/store-materialize-orchestrator.js';
 import { STORE_TRUST_WARNING } from '../../models/store/store-trust.js';
-import { errorStatus, isPlainObject, parseJsonBody, readStringField, sendError, sendJson } from '../requestUtils.js';
+import { errorStatus, readStringField, sendError, sendJson, readObjectBody } from '../requestUtils.js';
 
 // ---------------------------------------------------------------------------
 // Route registration
@@ -42,6 +43,10 @@ import { errorStatus, isPlainObject, parseJsonBody, readStringField, sendError, 
  * `{ error, trustWarning, preview }` (the preview is `null` when the folder
  * cannot be previewed) and nothing is registered.
  *
+ * `PUT /api/stores/:id` takes an optional boolean `trustAcknowledged`, passed
+ * unchanged to `editStore`. A re-point of `path` without it is answered 400
+ * with the same `{ error, trustWarning, preview }` shape as connect.
+ *
  * Configuration persistence happens inside the shared `StoreRegistry`, which
  * holds the explicit `configPath`; `registry` is used here for the list only.
  */
@@ -50,29 +55,7 @@ export function registerStoreRoutes(
     storeOrchestrator: StoreOrchestrator,
     materializeOrchestrator: StoreMaterializeOrchestrator,
     registry: StoreRegistry,
-    // Reserved for audit/diagnostic entries of future store routes; the
-    // orchestrators write the store audit trail themselves.
-    _errorLogManager: ErrorLogManager,
 ): void {
-    /** Parses a JSON object body; sends a 400 and returns `undefined` on failure. */
-    async function readObjectBody(
-        req: IncomingMessage,
-        res: ServerResponse,
-    ): Promise<Record<string, unknown> | undefined> {
-        let body: unknown;
-        try {
-            body = await parseJsonBody(req);
-        } catch (err) {
-            sendError(res, 400, err instanceof Error ? err.message : 'Invalid request body.');
-            return undefined;
-        }
-        if (!isPlainObject(body)) {
-            sendError(res, 400, 'Request body must be a JSON object.');
-            return undefined;
-        }
-        return body;
-    }
-
     /** Sends `err` with its mapped status; unrecognised errors fall back to `fallback`. */
     function fail(res: ServerResponse, err: unknown, fallback: number, defaultMessage: string): void {
         sendError(res, errorStatus(err, fallback), err instanceof Error ? err.message : defaultMessage);
@@ -189,7 +172,14 @@ export function registerStoreRoutes(
         const body = await readObjectBody(req, res);
         if (body === undefined) return;
 
-        const changes: { name?: string; description?: string; path?: string } = {};
+        const changes: EditStoreInput = {};
+        if (body['trustAcknowledged'] !== undefined) {
+            if (typeof body['trustAcknowledged'] !== 'boolean') {
+                sendError(res, 400, 'Field trustAcknowledged must be a boolean.');
+                return;
+            }
+            changes.trustAcknowledged = body['trustAcknowledged'];
+        }
         for (const field of ['name', 'path'] as const) {
             const read = optionalString(res, body, field);
             if (!read.ok) return;
@@ -211,6 +201,10 @@ export function registerStoreRoutes(
         try {
             sendJson(res, 200, storeOrchestrator.editStore(params['id'], changes));
         } catch (err) {
+            if (err instanceof StoreTrustRequiredError) {
+                sendJson(res, 400, { error: err.message, trustWarning: err.warning, preview: err.preview });
+                return;
+            }
             fail(res, err, 400, 'Could not edit the store.');
         }
     });
@@ -321,17 +315,17 @@ export function registerStoreRoutes(
         const body = await readObjectBody(req, res);
         if (body === undefined) return;
 
-        const resolutions = body['resolutions'];
-        if (resolutions !== undefined && !Array.isArray(resolutions)) {
-            sendError(res, 400, 'Field resolutions must be an array.');
-            return;
+        let resolutions: ReturnType<typeof parseMaterializeResolutions> = { ok: true, resolutions: [] };
+        if (body['resolutions'] !== undefined) {
+            resolutions = parseMaterializeResolutions(body['resolutions']);
+            if (!resolutions.ok) {
+                sendError(res, 400, resolutions.message);
+                return;
+            }
         }
 
         try {
-            const result = materializeOrchestrator.applyMaterialize(
-                params['id'],
-                (resolutions ?? []) as MaterializeResolution[],
-            );
+            const result = materializeOrchestrator.applyMaterialize(params['id'], resolutions.resolutions);
             sendJson(res, 200, result);
         } catch (err) {
             fail(res, err, 400, 'Could not materialize the store.');

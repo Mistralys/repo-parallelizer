@@ -7,6 +7,7 @@ import { RepositoryManager } from '../models/repository/repository.manager.js';
 import { ProjectManager } from '../models/project/project.manager.js';
 import { WorkspaceManager } from '../models/workspace/workspace.manager.js';
 import { NotFoundError } from '../errors.js';
+import { MAX_WORKSPACE_DESCRIPTION_LENGTH } from '../config/config.constants.js';
 import { createTempDirTracker, makeTestConfig } from './test-helpers.js';
 
 const makeTempDir = createTempDirTracker('paralizer-workspace-test-');
@@ -598,4 +599,19 @@ test('inherited-key workspace IDs never resolve in WorkspaceManager', () => {
     }
     assert.strictEqual(Object.prototype.hasOwnProperty.call(Object.prototype, 'Description'), false);
     assert.strictEqual(Object.prototype.hasOwnProperty.call(Object.prototype, 'Notes'), false);
+});
+
+// ─── Description length cap ──────────────────────────────────────────────────
+
+test('create and update reject an over-cap Description and store the cap untrimmed', () => {
+    const { repoManager, projectManager, workspaceManager } = makeManagers(makeTempDir());
+    const projectId = makeProject(projectManager, repoManager);
+    const tooLong = 'w'.repeat(MAX_WORKSPACE_DESCRIPTION_LENGTH + 1);
+    assert.throws(() => workspaceManager.create(projectId, 'DEV', tooLong), /Workspace description exceeds the maximum length of 2000/);
+    assert.strictEqual(workspaceManager.getById(projectId, 'DEV'), undefined);
+
+    const padded = ` ${'w'.repeat(MAX_WORKSPACE_DESCRIPTION_LENGTH - 2)} `;
+    assert.strictEqual(workspaceManager.create(projectId, 'DEV', padded).Description, padded);
+    assert.throws(() => workspaceManager.update(projectId, 'DEV', { Description: tooLong }), /Workspace description exceeds/);
+    assert.strictEqual(workspaceManager.getById(projectId, 'DEV')?.Description, padded);
 });

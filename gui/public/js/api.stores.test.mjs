@@ -114,3 +114,8 @@ test('naming rule: customFiles.delete no longer exists; stores use disconnect/al
     assert.equal(api.stores.delete, undefined);
     assert.equal(api.stores.aliases.delete, undefined);
 });
+
+test('update forwards trustAcknowledged unchanged', async () => {
+    await api.stores.update('s', { path: '/new', trustAcknowledged: true });
+    assert.deepEqual(calls[0].body, { path: '/new', trustAcknowledged: true });
+});

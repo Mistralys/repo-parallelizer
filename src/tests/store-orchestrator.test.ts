@@ -6,12 +6,12 @@ import { createHash } from 'node:crypto';
 
 import { initializeStorage } from '../storage/json-storage.js';
 import { ErrorLogManager } from '../error-log/error-log.manager.js';
-import { NotFoundError, StoreConflictError, StoreReadOnlyError } from '../errors.js';
+import { ConflictError, NotFoundError, StoreConflictError, StoreReadOnlyError } from '../errors.js';
 import { ProjectManager } from '../models/project/project.manager.js';
 import { RepositoryManager } from '../models/repository/repository.manager.js';
 import { StoreRegistry } from '../models/store/store-registry.js';
 import { STORE_DISCONNECT_NOTICE, STORE_TRUST_WARNING } from '../models/store/store-trust.js';
-import { StoreOrchestrator, STORE_AUDIT_SOURCE, type StoreOrchestratorDeps } from '../orchestration/store-orchestrator.js';
+import { StoreOrchestrator, StoreTrustRequiredError, STORE_AUDIT_SOURCE, type StoreOrchestratorDeps } from '../orchestration/store-orchestrator.js';
 import { createTempDirTracker, makeTestConfig } from './test-helpers.js';
 import { handWriteProject, storeProjectJson, tree } from './fixtures/folder-store-fixture.js';
 
@@ -119,6 +119,20 @@ test('previewStore reports no local state for a fresh store and rejects a folder
     const empty = path.join(s.base, 'empty');
     fs.mkdirSync(empty);
     assert.throws(() => s.orchestrator.previewStore(empty), /not a project store/);
+});
+
+test('previewStore refuses a store whose .workspace folder is a symlink', () => {
+    const s = setup();
+    const real = path.join(s.base, 'real-store');
+    fs.mkdirSync(path.join(real, '.workspace', 'projects'), { recursive: true });
+    fs.writeFileSync(
+        path.join(real, '.workspace', 'store.json'),
+        JSON.stringify({ Kind: 'paralizer-store', Id: 'linked', Name: 'Linked', SchemaVersion: 1 }),
+    );
+    const linked = path.join(s.base, 'linked-store');
+    fs.mkdirSync(linked);
+    fs.symlinkSync(path.join(real, '.workspace'), path.join(linked, '.workspace'));
+    assert.throws(() => s.orchestrator.previewStore(linked), /not a project store.*(resolves outside the store|symbolic link)/);
 });
 
 // ---------------------------------------------------------------------------
@@ -348,7 +362,7 @@ test('editStore path re-pointing validates marker ID equality and conflicts', ()
     // A valid new location is accepted (the folder was moved).
     const moved = path.join(s.base, 'moved');
     fs.renameSync(root, moved);
-    const summary = s.orchestrator.editStore('team', { path: moved });
+    const summary = s.orchestrator.editStore('team', { path: moved, trustAcknowledged: true });
     assert.strictEqual(summary.status, 'ready');
     assert.strictEqual(readConfigStores(s)[0].path, moved);
     assert.strictEqual(s.projectManager.getById('mine')?.Name, 'Mine');
@@ -547,4 +561,103 @@ test('moveProject delegates to ProjectManager.moveToStore and surfaces its error
     assert.throws(() => s.orchestrator.moveProject('alpha', 'nope'), NotFoundError);
     assert.throws(() => s.orchestrator.moveProject('missing', 'team'), NotFoundError);
     assert.throws(() => s.orchestrator.moveProject('alpha', 'team'), /already/);
+});
+
+// ---------------------------------------------------------------------------
+// Re-point trust gate (T-15), auto-executing flag (T-14), move audit (T-16)
+// ---------------------------------------------------------------------------
+
+test('previewStore flags auto-executing config files without rejecting them (T-14)', () => {
+    const s = setup();
+    const root = newStore(s, 'team');
+    s.projectManager.create('Alpha', [], undefined, 'alpha', 'team');
+    const add = (Directory: string, FileName: string) => s.projectManager.addCustomFile('alpha', {
+        Directory, FileName, Label: FileName, Description: '', Content: '{}', ListInAgents: false,
+    });
+    add('.vscode', 'tasks.json');
+    add('docs', 'tasks.json');
+    add('', '.envrc');
+
+    const files = Object.fromEntries(
+        s.orchestrator.previewStore(root).projects[0].customFiles.map((file) => [file.path, file.autoExecuting]),
+    );
+    assert.deepStrictEqual(files, { '.vscode/tasks.json': true, 'docs/tasks.json': false, '.envrc': true });
+});
+
+function repointSetup() {
+    const s = setup();
+    const root = newStore(s, 'team', 'Team');
+    s.projectManager.create('Mine', [], undefined, 'mine', 'team');
+    const moved = path.join(s.base, 'moved');
+    fs.renameSync(root, moved);
+    return { s, root, moved };
+}
+
+test('editStore re-point without trustAcknowledged throws StoreTrustRequiredError and changes nothing (T-15)', () => {
+    const { s, root, moved } = repointSetup();
+    const stateBefore = JSON.stringify(s.registry.describe('team'));
+    const configBefore = fs.readFileSync(s.configPath, 'utf8');
+
+    for (const input of [{ path: moved }, { path: moved, trustAcknowledged: false }]) {
+        let caught: unknown;
+        try {
+            s.orchestrator.editStore('team', input);
+        } catch (error) {
+            caught = error;
+        }
+        assert.ok(caught instanceof StoreTrustRequiredError);
+        assert.ok(!(caught instanceof ConflictError));
+        assert.strictEqual(caught.warning, STORE_TRUST_WARNING);
+        assert.strictEqual(caught.preview.path, moved);
+        assert.strictEqual(caught.message, `Re-pointing store "team" requires an explicit trust acknowledgement. ${STORE_TRUST_WARNING}`);
+    }
+    assert.strictEqual(fs.readFileSync(s.configPath, 'utf8'), configBefore);
+    assert.strictEqual(readConfigStores(s)[0].path, root);
+    assert.strictEqual(JSON.stringify(s.registry.describe('team')).length, stateBefore.length);
+    assert.strictEqual(auditEntries(s, 'edit-store').length, 0);
+});
+
+test('editStore re-point with trustAcknowledged re-points, marks reviewed and audits (T-15)', () => {
+    const { s, moved } = repointSetup();
+    fs.writeFileSync(path.join(s.base, 'unrelated'), 'x');
+
+    const summary = s.orchestrator.editStore('team', { path: moved, trustAcknowledged: true });
+
+    assert.strictEqual(readConfigStores(s)[0].path, moved);
+    assert.strictEqual(summary.contentChangedSinceReview, false);
+    const entries = auditEntries(s, 'edit-store');
+    assert.strictEqual(entries.length, 1);
+    const details = JSON.parse(entries[0].Details ?? '{}');
+    assert.strictEqual(details.TrustAcknowledged, true);
+    assert.strictEqual(details.Path, moved);
+});
+
+test('editStore needs no acknowledgement for a name-only edit or a path resolving to the current folder (T-15)', () => {
+    const s = setup();
+    const root = newStore(s, 'team', 'Team');
+
+    assert.doesNotThrow(() => s.orchestrator.editStore('team', { name: 'Renamed' }));
+    assert.doesNotThrow(() => s.orchestrator.editStore('team', { path: root }));
+    assert.doesNotThrow(() => s.orchestrator.editStore('team', { path: `${root}${path.sep}.` }));
+    assert.doesNotThrow(() => s.orchestrator.editStore('team', { path: `${root}${path.sep}` }));
+    assert.strictEqual(readConfigStores(s)[0].path, root);
+    assert.strictEqual(auditEntries(s, 'edit-store').every((entry) => JSON.parse(entry.Details ?? '{}').TrustAcknowledged === undefined), true);
+});
+
+test('moveProject writes exactly one move-project audit entry with source and target (T-16)', () => {
+    const s = setup();
+    newStore(s, 'team');
+    s.projectManager.create('Alpha', [], undefined, 'alpha');
+
+    s.orchestrator.moveProject('alpha', 'team');
+
+    const entries = auditEntries(s, 'move-project');
+    assert.strictEqual(entries.length, 1);
+    const details = JSON.parse(entries[0].Details ?? '{}');
+    assert.strictEqual(details.ProjectId, 'alpha');
+    assert.strictEqual(details.SourceStoreId, 'default');
+    assert.strictEqual(details.TargetStoreId, 'team');
+
+    assert.throws(() => s.orchestrator.moveProject('alpha', 'team'), /already/);
+    assert.strictEqual(auditEntries(s, 'move-project').length, 1);
 });

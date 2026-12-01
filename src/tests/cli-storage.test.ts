@@ -10,7 +10,7 @@ import { ProjectManager } from '../models/project/project.manager.js';
 import { RepositoryManager } from '../models/repository/repository.manager.js';
 import { StoreRegistry } from '../models/store/store-registry.js';
 import { STORE_DISCONNECT_NOTICE, STORE_TRUST_WARNING } from '../models/store/store-trust.js';
-import { StoreOrchestrator } from '../orchestration/store-orchestrator.js';
+import { StoreOrchestrator, StoreTrustRequiredError, type StorePreview } from '../orchestration/store-orchestrator.js';
 import { StoreMaterializeOrchestrator } from '../orchestration/store-materialize-orchestrator.js';
 import { WorkspaceArtifactsOrchestrator } from '../orchestration/workspace-artifacts.js';
 import {
@@ -22,7 +22,7 @@ import {
     EXIT_SYNC_FAILED,
     type StorageCliDeps,
 } from '../cli/storage.js';
-import { createDefaultRegenerateDeps } from '../cli/regenerate.js';
+import { createDefaultRegenerateDeps, runRegenerateCommand } from '../cli/regenerate.js';
 import { getToolRoot } from '../utils/paths.js';
 import { createTempDirTracker, makeTestConfig } from './test-helpers.js';
 import { handWriteProject, storeProjectJson } from './fixtures/folder-store-fixture.js';
@@ -55,7 +55,7 @@ function setup() {
         err: (t) => { err += t; },
     };
     return {
-        base, config, configPath, repoManager, registry, projectManager, stores,
+        base, config, configPath, repoManager, registry, projectManager, stores, materialize,
         run: (...args: string[]) => runStorageCommand(args, deps),
         stdout: () => out,
         stderr: () => err,
@@ -374,6 +374,125 @@ test('materialize --apply exits 2 when the follow-up regeneration failed', async
 });
 
 // ---------------------------------------------------------------------------
+// terminal-safe output sink
+// ---------------------------------------------------------------------------
+
+const ESC = '\x1b';
+
+/** Fake collaborators that return store-sourced text carrying control characters. */
+function hostileDeps() {
+    let out = '';
+    let err = '';
+    const hostileStore = {
+        storeId: 'evil', kind: 'folder', rootPath: `/tmp/${ESC}[2Jroot`, status: 'ok', writable: true,
+        problems: [{ code: 'x', projectId: 'p1', message: `bad ${ESC}[31mred` }],
+        name: `Evil${ESC}[0m`, description: 'two\nlines', conflicts: 0, danglingAliases: 0,
+        contentChangedSinceReview: true,
+    };
+    const preview = {
+        path: `/tmp/a${ESC}b`,
+        marker: { id: 'evil', name: 'Evil' },
+        status: 'ok', problems: [], conflicts: [], idRegistered: false, hasLocalState: false,
+        projects: [{
+            id: 'p1', name: `Proj${ESC}[31mX\rY`, directives: { project: 0, workspaces: 0 },
+            customFiles: [{ path: `dir/${ESC}[31mfile\r.md`, label: 'l', executable: false, autoExecuting: false }],
+            repositories: [],
+        }],
+    };
+    const deps = {
+        registry: { listStores: () => [hostileStore] },
+        stores: {
+            previewStore: () => preview,
+            listAliases: () => [{ storeRepositoryId: `src${ESC}[1mid`, localRepositoryId: 'local', dangling: false }],
+            moveProject: () => { throw new Error(`boom ${ESC}[31mmsg`); },
+        },
+        materialize: {
+            previewMaterialize: () => ({ storeId: 'evil', projects: [], warnings: [], help: `h\x7f\u0085` }),
+            applyMaterialize: () => ({ storeId: 'evil', rows: [], notSetUp: [], note: 'a\x7fb\u0085c' }),
+        },
+        out: (t: string) => { out += t; },
+        err: (t: string) => { err += t; },
+    } as unknown as StorageCliDeps;
+    return { deps, out: () => out, err: () => err };
+}
+
+const RAW_CONTROL = /[\x00-\x09\x0b-\x1f\x7f-\x9f]/;
+
+test('connect preview prints project name and file path with control characters escaped (T-22)', async () => {
+    const h = hostileDeps();
+    assert.strictEqual(await runStorageCommand(['connect', '/tmp/x'], h.deps), EXIT_ERROR);
+    assert.ok(!RAW_CONTROL.test(h.out()), 'stdout has no raw control character');
+    assert.ok(!RAW_CONTROL.test(h.err()), 'stderr has no raw control character');
+    assert.match(h.out(), /Proj\\x1b\[31mX\\x0dY/);
+    assert.match(h.out(), /dir\/\\x1b\[31mfile\\x0d\.md/);
+    // Multi-line output keeps its line breaks.
+    assert.ok(h.out().split('\n').length > 3);
+});
+
+test('show and alias list print root path, alias source ID and problem message escaped (T-22)', async () => {
+    const h = hostileDeps();
+    assert.strictEqual(await runStorageCommand(['show', 'evil'], h.deps), EXIT_OK);
+    assert.ok(!RAW_CONTROL.test(h.out()));
+    assert.match(h.out(), /\/tmp\/\\x1b\[2Jroot/);
+    assert.match(h.out(), /bad \\x1b\[31mred/);
+    assert.match(h.out(), /src\\x1b\[1mid -> local/);
+    assert.match(h.out(), /two\nlines/, 'LF inside the text is kept');
+
+    const aliases = hostileDeps();
+    assert.strictEqual(await runStorageCommand(['alias', 'list', 'evil'], aliases.deps), EXIT_OK);
+    assert.ok(!RAW_CONTROL.test(aliases.out()));
+    assert.match(aliases.out(), /src\\x1b\[1mid -> local/);
+});
+
+test('an orchestrator error whose message carries ESC reaches err escaped (T-22)', async () => {
+    const h = hostileDeps();
+    assert.strictEqual(await runStorageCommand(['move', 'p1', 'evil'], h.deps), EXIT_ERROR);
+    assert.ok(!RAW_CONTROL.test(h.err()));
+    assert.match(h.err(), /^Error: boom \\x1b\[31mmsg\n$/);
+});
+
+test('list --json and materialize --json (preview and --apply) parse to the value with no raw DEL/C1 (T-22)', async () => {
+    const h = hostileDeps();
+    assert.strictEqual(await runStorageCommand(['list', '--json'], h.deps), EXIT_OK);
+    assert.ok(!RAW_CONTROL.test(h.out()));
+    const stores = JSON.parse(h.out());
+    assert.strictEqual(stores[0].rootPath, `/tmp/${ESC}[2Jroot`);
+    assert.strictEqual(stores[0].name, `Evil${ESC}[0m`);
+
+    const preview = hostileDeps();
+    assert.strictEqual(await runStorageCommand(['materialize', 'evil', '--json'], preview.deps), EXIT_OK);
+    assert.ok(!RAW_CONTROL.test(preview.out()));
+    assert.strictEqual(JSON.parse(preview.out()).help, 'h\x7f\u0085');
+
+    const apply = hostileDeps();
+    assert.strictEqual(await runStorageCommand(['materialize', 'evil', '--apply', '--json'], apply.deps), EXIT_OK);
+    assert.ok(!RAW_CONTROL.test(apply.out()));
+    assert.strictEqual(JSON.parse(apply.out()).note, 'a\x7fb\u0085c');
+});
+
+test('materialize and regenerate --store on an unavailable store exit non-zero with the same message (T-22)', async () => {
+    const s = setup();
+    const root = await newStore(s, 'team');
+    fs.rmSync(root, { recursive: true, force: true });
+    s.reset();
+
+    assert.strictEqual(await s.run('materialize', 'team'), EXIT_ERROR);
+    const materializeMessage = s.stderr();
+    assert.match(materializeMessage, /^Error: /);
+
+    let regenErr = '';
+    const code = await runRegenerateCommand(['--store', 'team'], {
+        projectManager: s.projectManager,
+        artifacts: { regenerateWorkspace: () => undefined },
+        storeRegenerator: s.materialize,
+        err: (t: string) => { regenErr += t; },
+        out: () => undefined,
+    });
+    assert.strictEqual(code, EXIT_ERROR);
+    assert.strictEqual(regenErr, materializeMessage);
+});
+
+// ---------------------------------------------------------------------------
 // default deps honour PARALIZER_CONFIG_PATH
 // ---------------------------------------------------------------------------
 
@@ -412,4 +531,67 @@ test('default storage and regenerate deps write only the PARALIZER_CONFIG_PATH f
         else process.env['PARALIZER_CONFIG_PATH'] = previous;
     }
     assert.strictEqual(hashFile(realConfig), realHash, 'the real tool-root config.json must be untouched');
+});
+
+// ---------------------------------------------------------------------------
+// edit --path trust gate and auto-run marker (T-22)
+// ---------------------------------------------------------------------------
+
+function repointPreview(autoExecuting: boolean): StorePreview {
+    return {
+        path: '/tmp/new-root',
+        marker: { id: 'team', name: 'Team' },
+        status: 'ok', problems: [], conflicts: [], idRegistered: true, hasLocalState: false,
+        projects: [{
+            id: 'p1', name: 'Proj', directives: { project: 0, workspaces: 0 },
+            customFiles: [{ path: '.husky/pre-commit', label: 'hook', executable: true, autoExecuting }],
+            repositories: [],
+        }],
+    } as unknown as StorePreview;
+}
+
+function repointDeps() {
+    let out = '';
+    let err = '';
+    const calls: Array<Record<string, unknown>> = [];
+    const deps = {
+        stores: {
+            editStore: (_id: string, changes: Record<string, unknown>) => {
+                calls.push(changes);
+                if (changes.trustAcknowledged !== true) {
+                    throw new StoreTrustRequiredError('team', STORE_TRUST_WARNING, repointPreview(true));
+                }
+                return { storeId: 'team' };
+            },
+        },
+        out: (t: string) => { out += t; },
+        err: (t: string) => { err += t; },
+    } as unknown as StorageCliDeps;
+    return { deps, calls, out: () => out, err: () => err };
+}
+
+test('edit --path without --trust prints warning, preview with [AUTO-RUN CONFIG], exits 1; with --trust it passes trustAcknowledged', async () => {
+    const h = repointDeps();
+    assert.strictEqual(await runStorageCommand(['edit', 'team', '--path', '/tmp/new-root'], h.deps), EXIT_ERROR);
+    assert.ok(h.err().includes(STORE_TRUST_WARNING));
+    assert.match(h.out(), /file \.husky\/pre-commit \[EXECUTABLE\] \[AUTO-RUN CONFIG\]/);
+    assert.match(h.err(), /Nothing was changed\. Review the preview, then re-run with --trust\./);
+    assert.strictEqual(h.calls[0].trustAcknowledged, false);
+
+    const trusted = repointDeps();
+    assert.strictEqual(await runStorageCommand(['edit', 'team', '--path', '/tmp/new-root', '--trust'], trusted.deps), EXIT_OK);
+    assert.strictEqual(trusted.calls[0].trustAcknowledged, true);
+});
+
+test('edit --path equal to the current path succeeds without --trust', async () => {
+    const s = setup();
+    const root = await newStore(s, 'team');
+    s.reset();
+    assert.strictEqual(await s.run('edit', 'team', '--path', root), EXIT_OK, s.stderr());
+});
+
+test('preview omits [AUTO-RUN CONFIG] for ordinary files', async () => {
+    const h = hostileDeps();
+    await runStorageCommand(['connect', '/tmp/x'], h.deps);
+    assert.ok(!h.out().includes('[AUTO-RUN CONFIG]'));
 });

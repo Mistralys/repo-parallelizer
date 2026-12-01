@@ -103,6 +103,20 @@ export function renderStorePreview(target, preview) {
         const execList = buildList('Executable files', executables);
         if (execList) box.appendChild(execList);
 
+        const autoRuns = (project.customFiles || []).filter((f) => f.autoExecuting);
+        if (autoRuns.length > 0) {
+            const list = buildList('Auto-runs', autoRuns.map((f) => `${f.path} (${f.label})`));
+            if (list) {
+                list.classList.add('store-preview-auto-runs');
+                const badge = document.createElement('span');
+                badge.className = 'store-status-badge store-status-badge--auto-runs';
+                badge.textContent = 'auto-runs';
+                badge.title = 'This file is a configuration file that tools run automatically.';
+                list.insertBefore(badge, list.firstChild);
+                box.appendChild(list);
+            }
+        }
+
         const repoList = buildList(
             'Repositories to be cloned',
             (project.repositories || []).map((r) => `${r.name || r.id}: ${r.url}`),

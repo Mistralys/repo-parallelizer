@@ -5,13 +5,15 @@ import * as path from 'node:path';
 
 import { initializeStorage } from '../storage/json-storage.js';
 import { ErrorLogManager } from '../error-log/error-log.manager.js';
-import { NotFoundError } from '../errors.js';
+import { NotFoundError, StoreUnavailableError } from '../errors.js';
 import { ProjectManager } from '../models/project/project.manager.js';
 import { RepositoryManager } from '../models/repository/repository.manager.js';
+import { FolderProjectStore } from '../models/store/folder-project-store.js';
 import { StoreRegistry } from '../models/store/store-registry.js';
 import { STORE_AUDIT_SOURCE, StoreOrchestrator } from '../orchestration/store-orchestrator.js';
 import {
     MATERIALIZE_URL_LIMIT_HELP,
+    parseMaterializeResolutions,
     StoreMaterializeOrchestrator,
     type MaterializeResolution,
     type StoreMaterializeOrchestratorDeps,
@@ -286,4 +288,137 @@ test('regenerateStore: a failing workspace does not stop the others; a failing p
 test('regenerateStore of an empty store returns an empty result', () => {
     const s = setup();
     assert.deepEqual(s.orchestrator.regenerateStore('team'), { projects: [] });
+});
+
+// ---------------------------------------------------------------------------
+// Unavailable stores answer 409 (T-11)
+// ---------------------------------------------------------------------------
+
+test('preview, apply and regenerate throw StoreUnavailableError for a removed folder and an invalid marker', () => {
+    const s = setup();
+    ownerProject(s, 'alpha', [ref('fresh', 'https://example.com/org/fresh.git')]);
+    s.registry.refreshSnapshot('team');
+
+    const expectUnavailable = () => {
+        assert.throws(() => s.orchestrator.previewMaterialize('team'), StoreUnavailableError);
+        assert.throws(() => s.orchestrator.applyMaterialize('team'), StoreUnavailableError);
+        assert.throws(() => s.orchestrator.regenerateStore('team'), StoreUnavailableError);
+        assert.throws(() => s.orchestrator.previewMaterialize('team'), new RegExp(s.root.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+    };
+
+    const markerPath = path.join(s.root, '.workspace', 'store.json');
+    const markerText = fs.readFileSync(markerPath, 'utf8');
+    fs.writeFileSync(markerPath, '{ not json');
+    expectUnavailable();
+    fs.writeFileSync(markerPath, markerText);
+    assert.doesNotThrow(() => s.orchestrator.previewMaterialize('team'));
+
+    fs.rmSync(s.root, { recursive: true, force: true });
+    expectUnavailable();
+    assert.equal(s.repoManager.getById('fresh'), undefined, 'nothing is registered for an unavailable store');
+});
+
+test('the default store still yields empty rows; regenerateStore of a store writes one audit entry with counts (T-11)', () => {
+    const s = setup();
+    assert.deepEqual(s.orchestrator.previewMaterialize('default').projects, []);
+
+    s.repoManager.add({ url: 'https://example.com/org/api.git', id: 'api' });
+    ownerProject(s, 'alpha', [ref('api', 'https://example.com/org/api.git')]);
+    s.registry.refreshSnapshot('team');
+    const realRegenerate = s.artifacts.regenerateWorkspace.bind(s.artifacts);
+    s.artifacts.regenerateWorkspace = (projectId, workspaceId, overrides) => {
+        if (workspaceId === 'DEV') throw new Error('disk full');
+        return realRegenerate(projectId, workspaceId, overrides);
+    };
+
+    s.orchestrator.regenerateStore('team');
+    const entries = s.errorLog.list({ source: STORE_AUDIT_SOURCE }).entries.filter((e) => e.Operation === 'regenerate-store');
+    assert.equal(entries.length, 1);
+    assert.deepEqual(JSON.parse(entries[0].Details ?? '{}'), { StoreId: 'team', Projects: 1, Refreshed: 1, Failed: 1 });
+});
+
+test('applyMaterialize reports regenerateError instead of throwing when the best-effort regenerate fails', () => {
+    const s = setup();
+    ownerProject(s, 'alpha', [ref('fresh', 'https://example.com/org/fresh.git')]);
+    s.registry.refreshSnapshot('team');
+    s.orchestrator.regenerateStore = () => { throw new Error('boom'); };
+    const result = s.orchestrator.applyMaterialize('team');
+    assert.equal(result.regenerateError, 'boom');
+    assert.equal(result.regenerate, undefined);
+    assert.equal(result.rows.find((r) => r.storeRepositoryId === 'fresh')?.outcome, 'created');
+});
+
+// ---------------------------------------------------------------------------
+// parseMaterializeResolutions (T-12)
+// ---------------------------------------------------------------------------
+
+test('parseMaterializeResolutions rejects malformed input and accepts a valid list', () => {
+    for (const bad of [
+        null, undefined, 5, 'x', {},
+        [null], [5], [[]],
+        [{ action: 'alias', localId: 'a' }],
+        [{ storeRepositoryId: 5, action: 'alias', localId: 'a' }],
+        [{ storeRepositoryId: 'a', localId: 'a' }],
+        [{ storeRepositoryId: 'a', action: 'delete', localId: 'a' }],
+        [{ storeRepositoryId: 'a', action: 'alias' }],
+        [{ storeRepositoryId: 'a', action: 'alias', localId: 7 }],
+    ]) {
+        const result = parseMaterializeResolutions(bad);
+        assert.equal(result.ok, false, JSON.stringify(bad));
+        assert.ok(!result.ok && result.message.length > 0);
+    }
+    const valid = [
+        { storeRepositoryId: 'a', action: 'alias', localId: 'b' },
+        { storeRepositoryId: 'c', action: 'create-as', localId: 'd' },
+    ];
+    assert.deepEqual(parseMaterializeResolutions(valid), { ok: true, resolutions: valid });
+    assert.deepEqual(parseMaterializeResolutions([]), { ok: true, resolutions: [] });
+});
+
+// ---------------------------------------------------------------------------
+// Unsafe URL, notSetUp, warning once (T-13)
+// ---------------------------------------------------------------------------
+
+test('apply: an unsafe store URL is rejected for create and create-as', () => {
+    const s = setup();
+    ownerProject(s, 'alpha', [ref('fresh', 'https://example.com/org/fresh.git')]);
+    s.registry.refreshSnapshot('team');
+    // The parser already refuses unsafe URLs, so simulate a backend that hands one over.
+    // The registry builds fresh backends per call, so the prototype is patched.
+    const proto = FolderProjectStore.prototype;
+    const real = proto.readStoreSide;
+    proto.readStoreSide = function (this: FolderProjectStore, id: string) {
+        const parsed = real.call(this, id);
+        if (parsed) parsed.references = parsed.references.map((r) => ({ ...r, Url: 'file:///etc/passwd' }));
+        return parsed;
+    };
+    try {
+        const created = s.orchestrator.applyMaterialize('team');
+        assert.equal(created.rows[0].outcome, 'blocked');
+        const createdAs = s.orchestrator.applyMaterialize('team', [resolution('fresh', 'create-as', 'other-id')]);
+        assert.equal(createdAs.rows[0].outcome, 'blocked');
+    } finally {
+        proto.readStoreSide = real;
+    }
+    assert.equal(s.repoManager.list().length, 0);
+});
+
+test('apply: notSetUp lists a workspace that lacks a clone', () => {
+    const s = setup();
+    ownerProject(s, 'alpha', [ref('fresh', 'https://example.com/org/fresh.git')]);
+    s.registry.refreshSnapshot('team');
+    const result = s.orchestrator.applyMaterialize('team');
+    const stable = result.notSetUp.find((w) => w.projectId === 'alpha' && w.workspaceId === 'STABLE');
+    assert.deepEqual(stable?.missingRepositoryIds, ['fresh']);
+});
+
+test('preview: the alias-url-differs warning is emitted once even when several projects share the alias', () => {
+    const s = setup();
+    s.repoManager.add({ url: 'https://example.com/org/local-a.git', id: 'local-a' });
+    s.registry.localStateOf('team').setRepositoryAliases({ 'aliased-id': 'local-a' });
+    ownerProject(s, 'alpha', [ref('aliased-id', 'https://example.com/different/url.git')]);
+    ownerProject(s, 'beta', [ref('aliased-id', 'https://example.com/different/url.git')]);
+    s.registry.refreshSnapshot('team');
+    const warnings = s.orchestrator.previewMaterialize('team').warnings.filter((w) => w.code === 'alias-url-differs');
+    assert.equal(warnings.length, 1);
 });

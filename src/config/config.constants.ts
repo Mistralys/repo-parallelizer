@@ -130,6 +130,18 @@ export const MAX_REPOSITORY_DESCRIPTION_LENGTH = 500;
  */
 export const MAX_STORE_DESCRIPTION_LENGTH = 500;
 
+/**
+ * Maximum character length for a project `Name`. Enforced at every write entry
+ * (manager, `serialiseProject`) and when a store project file is parsed.
+ */
+export const MAX_PROJECT_NAME_LENGTH = 200;
+
+/** Maximum character length for a project `Description`. */
+export const MAX_PROJECT_DESCRIPTION_LENGTH = 2000;
+
+/** Maximum character length for a workspace `Description`. */
+export const MAX_WORKSPACE_DESCRIPTION_LENGTH = 2000;
+
 // ---------------------------------------------------------------------------
 // Repository-info sync — commit identity and message limits
 // ---------------------------------------------------------------------------

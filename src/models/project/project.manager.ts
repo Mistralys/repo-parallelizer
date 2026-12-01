@@ -12,8 +12,10 @@ import type { ProjectData, ProjectIndexEntry, ProjectWorkspace } from './project
 import { StoreRegistry } from '../store/store-registry.js';
 import type { ProjectStoreBackend } from '../store/project-store-backend.js';
 import type { ProjectLocalStatePatch } from '../store/store.types.js';
-import { DEFAULT_STORE_ID } from '../store/store.types.js';
+import { DEFAULT_STORE_ID, isUnavailableStoreStatus } from '../store/store.types.js';
 import { STABLE_WORKSPACE_ID } from '../workspace/workspace.types.js';
+import { MAX_PROJECT_DESCRIPTION_LENGTH, MAX_PROJECT_NAME_LENGTH } from '../../config/config.constants.js';
+import { assertMaxLength } from '../../utils/description.js';
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { validateDirectiveInput, type AgentDirective, type AgentDirectiveInput, type DirectiveScope } from './directive.js';
@@ -21,6 +23,26 @@ import { validateRepositoryRole } from './repository-role.js';
 import { validateCustomFileInput, type CustomFile, type CustomFileInput } from './custom-file.js';
 
 const SCHEMA_VERSION = 1;
+
+
+/**
+ * Rejects a project name that is blank after trimming or over the length cap.
+ * The value itself is stored untrimmed.
+ */
+function assertProjectName(name: unknown): void {
+    if (typeof name !== 'string' || name.trim() === '') {
+        throw new Error('Project name must not be empty.');
+    }
+    assertMaxLength(name, MAX_PROJECT_NAME_LENGTH, 'Project name');
+}
+
+/** Rejects a project description over the length cap; the value is stored untrimmed. */
+function assertProjectDescription(description: unknown): void {
+    if (typeof description !== 'string') {
+        throw new Error('Project description must be a string.');
+    }
+    assertMaxLength(description, MAX_PROJECT_DESCRIPTION_LENGTH, 'Project description');
+}
 
 /**
  * Provides CRUD operations over the persisted projects of all project stores.
@@ -59,14 +81,32 @@ export class ProjectManager {
      * @throws {StoreUnavailableError} If the project lives in an unavailable store.
      */
     private loadProject(id: string): ProjectData | undefined {
+        const located = this.requireLocatedBackend(id);
+        return located?.read(id);
+    }
+
+    /**
+     * Resolves the backend owning a visible project.
+     *
+     * @param notFoundMessage  Message of the `NotFoundError` thrown for an
+     *                         unknown project; when omitted `undefined` is
+     *                         returned instead of throwing.
+     * @throws {StoreUnavailableError} If the project lives in an unavailable store.
+     */
+    private requireLocatedBackend(id: string, notFoundMessage: string): ProjectStoreBackend;
+    private requireLocatedBackend(id: string): ProjectStoreBackend | undefined;
+    private requireLocatedBackend(id: string, notFoundMessage?: string): ProjectStoreBackend | undefined {
         const location = this.registry.locate(id);
         if (location === undefined) {
+            if (notFoundMessage !== undefined) {
+                throw new NotFoundError(notFoundMessage);
+            }
             return undefined;
         }
         if (location.kind === 'unavailable') {
             throw this.unavailableError(id, location.storeId, location.rootPath, location.status);
         }
-        return location.backend.read(id);
+        return location.backend;
     }
 
     private unavailableError(projectId: string, storeId: string, rootPath: string, status: string): StoreUnavailableError {
@@ -111,7 +151,7 @@ export class ProjectManager {
         if (status.writable) {
             return backend;
         }
-        if (status.status === 'unavailable' || status.status === 'invalid-marker') {
+        if (isUnavailableStoreStatus(status.status)) {
             throw new StoreUnavailableError(
                 `Store "${storeId}" is not available at "${status.rootPath}" (status: ${status.status}).`,
             );
@@ -190,17 +230,11 @@ export class ProjectManager {
      * @throws {StoreReadOnlyError} If the owning store is readable but not writable.
      */
     assertWritable(projectId: string): void {
-        const location = this.registry.locate(projectId);
-        if (location === undefined) {
-            throw new NotFoundError(`Project with ID "${projectId}" does not exist.`);
-        }
-        if (location.kind === 'unavailable') {
-            throw this.unavailableError(projectId, location.storeId, location.rootPath, location.status);
-        }
-        const status = location.backend.describe();
+        const backend = this.requireLocatedBackend(projectId, `Project with ID "${projectId}" does not exist.`);
+        const status = backend.describe();
         if (!status.writable) {
             throw new StoreReadOnlyError(
-                `Project "${projectId}" lives in store "${location.storeId}", which is read-only ` +
+                `Project "${projectId}" lives in store "${backend.storeId}", which is read-only ` +
                 `(status: ${status.status}).`,
             );
         }
@@ -215,7 +249,7 @@ export class ProjectManager {
     listUnavailableStores(): Array<{ storeId: string; rootPath: string; status: string }> {
         return this.registry
             .listStores()
-            .filter((store) => store.status === 'unavailable' || store.status === 'invalid-marker')
+            .filter((store) => isUnavailableStoreStatus(store.status))
             .map((store) => ({ storeId: store.storeId, rootPath: store.rootPath, status: store.status }));
     }
 
@@ -269,6 +303,9 @@ export class ProjectManager {
         id?: string,
         storeId?: string,
     ): ProjectData {
+        assertProjectName(name);
+        if (description !== undefined) assertProjectDescription(description);
+
         let resolvedId = id;
         if (resolvedId) {
             resolvedId = resolvedId.trim();
@@ -331,6 +368,8 @@ export class ProjectManager {
             throw new NotFoundError(`Cannot update: project with ID "${id}" does not exist.`);
         }
 
+        if (changes.Name !== undefined) assertProjectName(changes.Name);
+        if (changes.Description !== undefined) assertProjectDescription(changes.Description);
         if (changes.Name !== undefined) {
             project.Name = changes.Name;
         }
@@ -364,14 +403,11 @@ export class ProjectManager {
             );
         }
 
-        const project = this.loadProject(oldId);
+        const notFound = `Cannot rename: project with ID "${oldId}" does not exist.`;
+        const backend = this.requireLocatedBackend(oldId, notFound);
+        const project = backend.read(oldId);
         if (!project) {
-            throw new NotFoundError(`Cannot rename: project with ID "${oldId}" does not exist.`);
-        }
-
-        const backend = this.registry.backendOf(oldId);
-        if (backend === undefined) {
-            throw new NotFoundError(`Cannot rename: project with ID "${oldId}" does not exist.`);
+            throw new NotFoundError(notFound);
         }
         this.checkIdFree(newId, 'Cannot rename: a project');
 
@@ -393,14 +429,7 @@ export class ProjectManager {
      * @throws {StoreReadOnlyError} If the owning store is not writable.
      */
     remove(id: string): void {
-        const location = this.registry.locate(id);
-        if (location === undefined) {
-            throw new NotFoundError(`Cannot remove: project with ID "${id}" does not exist.`);
-        }
-        if (location.kind === 'unavailable') {
-            throw this.unavailableError(id, location.storeId, location.rootPath, location.status);
-        }
-        const { backend } = location;
+        const backend = this.requireLocatedBackend(id, `Cannot remove: project with ID "${id}" does not exist.`);
         this.withSnapshot(backend, () => backend.remove(id));
     }
 
@@ -930,9 +959,10 @@ export class ProjectManager {
     /**
      * Renames a workspace key in the Workspaces map, updates the entry's
      * `DateModified` to the supplied timestamp, and persists the project.
-     * No format or uniqueness validation is performed — WorkspaceManager is
-     * responsible for all business-rule checks before calling this method.
+     * Uniqueness checks stay with WorkspaceManager; the new ID's format is
+     * re-validated here so a direct caller cannot write an invalid key.
      *
+     * @throws {Error} If `newId` is not a valid workspace ID.
      * @throws {Error} If the project does not exist.
      */
     renameWorkspace(
@@ -941,6 +971,9 @@ export class ProjectManager {
         newId: string,
         dateModified: string,
     ): ProjectData {
+        if (!isValidWorkspaceId(newId)) {
+            throw new Error(`Cannot renameWorkspace: invalid workspace ID "${newId}".`);
+        }
         const project = this.loadProject(projectId);
         if (!project) {
             throw new NotFoundError(`Cannot renameWorkspace: project with ID "${projectId}" does not exist.`);
@@ -1008,7 +1041,7 @@ export class ProjectManager {
 
         const targetStatus = target.describe();
         if (targetStatus.status !== 'ready') {
-            if (targetStatus.status === 'unavailable' || targetStatus.status === 'invalid-marker') {
+            if (isUnavailableStoreStatus(targetStatus.status)) {
                 throw new StoreUnavailableError(
                     `Store "${targetStoreId}" is not available at "${targetStatus.rootPath}" (status: ${targetStatus.status}).`,
                 );

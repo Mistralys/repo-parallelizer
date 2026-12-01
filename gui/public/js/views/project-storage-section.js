@@ -9,9 +9,7 @@
 
 import { api } from '../api.js';
 import { showToast } from '../components/toast.js';
-
-/** The built-in store's ID (mirrors `DEFAULT_STORE_ID` in `src/models/store/store.types.ts`). */
-const DEFAULT_STORE_ID = 'default';
+import { DEFAULT_STORE_ID } from '../utils/constants.js';
 
 /**
  * @param {Object} store

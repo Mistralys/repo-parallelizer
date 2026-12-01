@@ -21,8 +21,23 @@ export function normalizeDescription(value: unknown, maxLength: number, label: s
         throw new Error(`${label} description must be a string.`);
     }
     const trimmed = value.trim();
-    if (trimmed.length > maxLength) {
-        throw new Error(`${label} description exceeds the maximum length of ${maxLength} characters.`);
-    }
+    assertMaxLength(trimmed, maxLength, `${label} description`);
     return trimmed === '' ? undefined : trimmed;
+}
+
+/**
+ * Length-only rule shared by every description/name cap. Does not trim: the
+ * value is measured as given, so callers that persist untrimmed values keep
+ * their stored bytes unchanged.
+ *
+ * @param value     String to measure.
+ * @param maxLength Maximum allowed length (inclusive).
+ * @param label     Subject name used in the error message (e.g. `Project name`).
+ *
+ * @throws {Error} If `value.length` exceeds `maxLength`.
+ */
+export function assertMaxLength(value: string, maxLength: number, label: string): void {
+    if (value.length > maxLength) {
+        throw new Error(`${label} exceeds the maximum length of ${maxLength} characters.`);
+    }
 }

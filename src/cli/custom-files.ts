@@ -11,12 +11,9 @@
  * The command logic is dependency-injected ({@link CustomFilesCliDeps}) so it
  * can be tested without a config file, a TTY, or the real process streams.
  */
-import { loadConfig } from '../config/config.js';
-import { RepositoryManager } from '../models/repository/repository.manager.js';
-import { RepositoryFileManager } from '../models/repository/repository-file.manager.js';
-import { ProjectManager } from '../models/project/project.manager.js';
-import { WorkspaceArtifactsOrchestrator } from '../orchestration/workspace-artifacts.js';
-import { RepositoryInfoSyncOrchestrator } from '../orchestration/repository-info-sync.js';
+import { createCoreServices } from './store-services.js';
+import type { ProjectManager } from '../models/project/project.manager.js';
+import type { WorkspaceArtifactsOrchestrator } from '../orchestration/workspace-artifacts.js';
 import {
     customFileRelativePath,
     isExecutableFile,
@@ -144,20 +141,13 @@ export async function runCustomFilesCommand(args: string[], deps: CustomFilesCli
 }
 
 /**
- * Builds the real dependencies: loads `config.json`, instantiates the
- * managers and the artefact orchestrator, and wires the process streams.
+ * Builds the real dependencies from the shared core service graph
+ * (`createCoreServices()`) and wires the process streams.
  *
  * @throws {Error} If the config cannot be loaded.
  */
 export function createDefaultCustomFilesDeps(): CustomFilesCliDeps {
-    const config = loadConfig();
-    const repoManager = new RepositoryManager(config);
-    const repositoryFileManager = new RepositoryFileManager(config, repoManager);
-    const projectManager = new ProjectManager(config, repoManager);
-    const repositoryInfoSync = new RepositoryInfoSyncOrchestrator(config, repoManager, repositoryFileManager);
-    const artifacts = new WorkspaceArtifactsOrchestrator(
-        config, projectManager, repoManager, repositoryInfoSync, undefined, repositoryFileManager,
-    );
+    const { projectManager, artifacts } = createCoreServices();
     return {
         projectManager,
         artifacts,

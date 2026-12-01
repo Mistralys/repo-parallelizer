@@ -3,8 +3,9 @@ import type { Router } from '../router.js';
 import type { ProjectManager } from '../../models/project/project.manager.js';
 import type { WorkspaceArtifactsOrchestrator } from '../../orchestration/workspace-artifacts.js';
 import type { RepositoryOrchestrator } from '../../orchestration/repository-orchestrator.js';
+import type { StoreOrchestrator } from '../../orchestration/store-orchestrator.js';
 import type { ErrorLogManager } from '../../error-log/error-log.manager.js';
-import { errorStatus, parseJsonBody, sendJson, sendError, isPlainObject, readStringField } from '../requestUtils.js';
+import { errorStatus, sendJson, sendError, readStringField, readObjectBody } from '../requestUtils.js';
 import type { ProjectData } from '../../models/project/project.types.js';
 import type { CustomFileInput } from '../../models/project/custom-file.js';
 
@@ -91,6 +92,11 @@ export function registerProjectRoutes(
      */
     repositoryOrchestrator: RepositoryOrchestrator,
     errorLogManager: ErrorLogManager,
+    /**
+     * Store orchestrator; `PUT /:id/store` calls `moveProject()` on it so a
+     * move writes the `move-project` audit entry, as the CLI does.
+     */
+    storeOrchestrator: StoreOrchestrator,
 ): void {
     /**
      * Records a `Severity: 'warning'` entry when an artefact-choke-point call
@@ -187,18 +193,8 @@ export function registerProjectRoutes(
         res: ServerResponse,
         _params: Record<string, string>,
     ): Promise<void> => {
-        let body: unknown;
-        try {
-            body = await parseJsonBody(req);
-        } catch (err) {
-            sendError(res, 400, err instanceof Error ? err.message : 'Invalid request body.');
-            return;
-        }
-
-        if (!isPlainObject(body)) {
-            sendError(res, 400, 'Request body must be a JSON object.');
-            return;
-        }
+        const body = await readObjectBody(req, res);
+        if (body === undefined) return;
 
         const { name, repositoryIds, description, id, storeId } = body as {
             name?: unknown;
@@ -254,18 +250,8 @@ export function registerProjectRoutes(
     ): Promise<void> => {
         const id = params['id'];
 
-        let body: unknown;
-        try {
-            body = await parseJsonBody(req);
-        } catch (err) {
-            sendError(res, 400, err instanceof Error ? err.message : 'Invalid request body.');
-            return;
-        }
-
-        if (!isPlainObject(body)) {
-            sendError(res, 400, 'Request body must be a JSON object.');
-            return;
-        }
+        const body = await readObjectBody(req, res);
+        if (body === undefined) return;
 
         const { name, description } = body as { name?: unknown; description?: unknown };
 
@@ -311,7 +297,7 @@ export function registerProjectRoutes(
         }
         try {
             // No artefact regeneration: the project's content and workspaces are unchanged.
-            const moved = projectManager.moveToStore(params['id'], targetStoreId.trim());
+            const moved = storeOrchestrator.moveProject(params['id'], targetStoreId.trim());
             sendJson(res, 200, { ...moved, StoreId: targetStoreId.trim() });
         } catch (err) {
             sendError(res, errorStatus(err, 400), err instanceof Error ? err.message : 'Could not move project.');
@@ -328,18 +314,8 @@ export function registerProjectRoutes(
     ): Promise<void> => {
         const oldId = params['id'];
 
-        let body: unknown;
-        try {
-            body = await parseJsonBody(req);
-        } catch (err) {
-            sendError(res, 400, err instanceof Error ? err.message : 'Invalid request body.');
-            return;
-        }
-
-        if (!isPlainObject(body)) {
-            sendError(res, 400, 'Request body must be a JSON object.');
-            return;
-        }
+        const body = await readObjectBody(req, res);
+        if (body === undefined) return;
 
         const { newId } = body as { newId?: unknown };
 
@@ -392,10 +368,11 @@ export function registerProjectRoutes(
             project = projectManager.getById(projectId);
             projectManager.remove(projectId);
         } catch (err) {
+            const status = errorStatus(err, 404);
             sendError(
                 res,
-                errorStatus(err, 404),
-                err instanceof Error && errorStatus(err, 404) === 409
+                status,
+                err instanceof Error && status === 409
                     ? err.message
                     : `Project with ID "${projectId}" not found.`,
             );
@@ -436,18 +413,8 @@ export function registerProjectRoutes(
         req: IncomingMessage,
         res: ServerResponse,
     ): Promise<CustomFileInput | undefined> {
-        let body: unknown;
-        try {
-            body = await parseJsonBody(req);
-        } catch (err) {
-            sendError(res, 400, err instanceof Error ? err.message : 'Invalid request body.');
-            return undefined;
-        }
-
-        if (!isPlainObject(body)) {
-            sendError(res, 400, 'Request body must be a JSON object.');
-            return undefined;
-        }
+        const body = await readObjectBody(req, res);
+        if (body === undefined) return undefined;
 
         const b = body as Record<string, unknown>;
         for (const key of ['fileName', 'label', 'content'] as const) {
@@ -686,18 +653,8 @@ export function registerProjectRoutes(
     ): Promise<void> => {
         const projectId = params['id'];
 
-        let body: unknown;
-        try {
-            body = await parseJsonBody(req);
-        } catch (err) {
-            sendError(res, 400, err instanceof Error ? err.message : 'Invalid request body.');
-            return;
-        }
-
-        if (!isPlainObject(body)) {
-            sendError(res, 400, 'Request body must be a JSON object.');
-            return;
-        }
+        const body = await readObjectBody(req, res);
+        if (body === undefined) return;
 
         const { repositoryId } = body as { repositoryId?: unknown };
 

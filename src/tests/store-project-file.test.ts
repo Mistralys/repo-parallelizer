@@ -12,6 +12,11 @@ import {
     type StoreFileSet,
     type StoreFileSource,
 } from '../models/store/store-project-file.js';
+import {
+    MAX_PROJECT_DESCRIPTION_LENGTH,
+    MAX_PROJECT_NAME_LENGTH,
+    MAX_WORKSPACE_DESCRIPTION_LENGTH,
+} from '../config/config.constants.js';
 import type { RepositoryReference } from '../models/store/repository-reference.js';
 import type { ProjectData } from '../models/project/project.types.js';
 
@@ -392,4 +397,93 @@ test('fingerprint ignores timestamps, LastActivity and Notes', () => {
     assert.equal(computeProjectFingerprint(ok(serialiseProject(data, REFS))), base);
     // computed directly on data carrying Notes and LastActivity as well
     assert.equal(computeProjectFingerprint({ project: data, references: REFS }), base);
+});
+
+// ---------------------------------------------------------------------------
+// Length caps (T-05 parser part, T-09 cap part)
+// ---------------------------------------------------------------------------
+
+test('project Name, project Description and workspace Description: cap passes, cap+1 is a problem', () => {
+    const wsJson = (description: string) => ({
+        STABLE: { Description: description, DateCreated: 'x', DateModified: 'x' },
+    });
+    const atCap = baseJson({
+        Name: 'n'.repeat(MAX_PROJECT_NAME_LENGTH),
+        Description: 'd'.repeat(MAX_PROJECT_DESCRIPTION_LENGTH),
+        Workspaces: wsJson('w'.repeat(MAX_WORKSPACE_DESCRIPTION_LENGTH)),
+    });
+    assert.ok(parseProject(memorySource(hand(atCap)), 'demo').ok);
+
+    assert.match(invalid(hand(baseJson({ Name: 'n'.repeat(MAX_PROJECT_NAME_LENGTH + 1) }))), /"Name" is longer than 200/);
+    assert.match(
+        invalid(hand(baseJson({ Description: 'd'.repeat(MAX_PROJECT_DESCRIPTION_LENGTH + 1) }))),
+        /"Description" is longer than 2000/,
+    );
+    assert.match(
+        invalid(hand(baseJson({ Workspaces: wsJson('w'.repeat(MAX_WORKSPACE_DESCRIPTION_LENGTH + 1)) }))),
+        /Workspace "STABLE": "Description" is longer than 2000/,
+    );
+});
+
+test('serialiseProject throws, naming the field, for an over-cap value and accepts the cap', () => {
+    assert.doesNotThrow(() => serialiseProject(project({ Name: 'n'.repeat(MAX_PROJECT_NAME_LENGTH) }), REFS));
+    assert.throws(
+        () => serialiseProject(project({ Name: 'n'.repeat(MAX_PROJECT_NAME_LENGTH + 1) }), REFS),
+        /name exceeds the maximum length of 200/,
+    );
+    assert.throws(
+        () => serialiseProject(project({ Description: 'd'.repeat(MAX_PROJECT_DESCRIPTION_LENGTH + 1) }), REFS),
+        /description exceeds the maximum length of 2000/,
+    );
+    const ws = project().Workspaces;
+    ws['DEV'] = { ...ws['DEV'], Description: 'w'.repeat(MAX_WORKSPACE_DESCRIPTION_LENGTH + 1) };
+    assert.throws(
+        () => serialiseProject(project({ Workspaces: ws }), REFS),
+        /Workspace "DEV" description exceeds the maximum length of 2000/,
+    );
+});
+
+// ---------------------------------------------------------------------------
+// Boundaries of the custom-file and directive caps (T-06)
+// ---------------------------------------------------------------------------
+
+test('directives: 50 pass, 51 are a problem', () => {
+    const directives = (count: number) =>
+        Array.from({ length: count }, (_, i) => ({ Id: `d${i}`, Text: `Rule ${i}`, DateModified: 'x' }));
+    assert.ok(parseProject(memorySource(hand(baseJson({ Directives: directives(50) }))), 'demo').ok);
+    assert.match(invalid(hand(baseJson({ Directives: directives(51) }))), /At most 50 directives/);
+});
+
+test('custom files: 500 pass, 501 are a problem', () => {
+    const build = (count: number) => {
+        const entries = [];
+        const files: Record<string, string> = {};
+        for (let i = 0; i < count; i++) {
+            entries.push(cf({ Id: `c${i}`, FileName: `f${i}.txt`, Label: `L${i}` }));
+            files[`custom-files/c${i}/f${i}.txt`] = 'x';
+        }
+        return hand(baseJson({ CustomFiles: entries }), files);
+    };
+    assert.ok(parseProject(memorySource(build(500)), 'demo').ok);
+    assert.match(invalid(build(501)), /"CustomFiles" has more than 500 entries/);
+});
+
+test('custom files: a combined 16 MiB passes, one byte more is a problem', () => {
+    const perFile = 256 * 1024;
+    const build = (count: number, extraByte: boolean) => {
+        const entries = [];
+        const files: Record<string, string> = {};
+        for (let i = 0; i < count; i++) {
+            entries.push(cf({ Id: `c${i}`, FileName: `f${i}.txt`, Label: `L${i}` }));
+            files[`custom-files/c${i}/f${i}.txt`] = 'a'.repeat(perFile);
+        }
+        if (extraByte) {
+            entries.push(cf({ Id: 'extra', FileName: 'extra.txt', Label: 'Extra' }));
+            files['custom-files/extra/extra.txt'] = 'b';
+        }
+        return hand(baseJson({ CustomFiles: entries }), files);
+    };
+    const count = (16 * 1024 * 1024) / perFile;
+    assert.ok(parseProject(memorySource(build(count, false)), 'demo').ok);
+    assert.match(invalid(build(count, true)), /combined size of the custom files is too large/);
 });

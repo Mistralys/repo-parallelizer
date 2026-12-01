@@ -149,3 +149,63 @@ test('cleanup stops a pending load from rendering', async () => {
     await tick();
     assert.strictEqual(fresh.element.querySelector('.storage-table'), null);
 });
+
+// ---------------------------------------------------------------------------
+// WP-014: busy state, alias form drafts, 409 on Regenerate (T-25)
+// ---------------------------------------------------------------------------
+
+test('the Materialize button is disabled while the dialog opens (T-25)', async () => {
+    await tick();
+    const original = api.stores.materializePreview;
+    api.stores.materializePreview = async () => ({ storeId: 'team-a', projects: [], warnings: [], help: '' });
+    const b = rowBtn('team-a', '.store-materialize-btn');
+    b.click();
+    assert.strictEqual(b.disabled, true);
+    await tick();
+    assert.ok(document.querySelector('.modal-overlay'));
+    [...document.querySelectorAll('.modal button')].find((x) => x.textContent === 'Close').click();
+    await tick(); await tick();
+    api.stores.materializePreview = original;
+});
+
+test('the alias add form keeps typed values after a rejected add and clears them after a successful add (T-25)', async () => {
+    await tick();
+    rowBtn('team-a', '.store-aliases-btn').click();
+    await tick(); await tick();
+    const originalSet = api.stores.aliases.set;
+    const type = (source, local) => {
+        const form = document.querySelector('.store-alias-add');
+        const src = form.querySelector('[name="storeRepositoryId"]');
+        src.value = source; src.dispatchEvent(new window.Event('input'));
+        const sel = form.querySelector('[name="localId"]');
+        sel.value = local; sel.dispatchEvent(new window.Event('change'));
+        return form;
+    };
+
+    api.stores.aliases.set = async () => { throw new Error('Alias rejected.'); };
+    let form = type('sr9', 'r2');
+    form.dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }));
+    await tick(); await tick();
+    assert.strictEqual(document.querySelector('.store-alias-panel .error-message').textContent, 'Alias rejected.');
+    form = document.querySelector('.store-alias-add');
+    assert.strictEqual(form.querySelector('[name="storeRepositoryId"]').value, 'sr9');
+    assert.strictEqual(form.querySelector('[name="localId"]').value, 'r2');
+
+    api.stores.aliases.set = originalSet;
+    form.dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }));
+    await tick(); await tick(); await tick();
+    form = document.querySelector('.store-alias-add');
+    assert.strictEqual(form.querySelector('[name="storeRepositoryId"]').value, '');
+    assert.strictEqual(form.querySelector('[name="localId"]').value, 'r1');
+});
+
+test('a 409 from Regenerate reaches the user as an error toast (T-25)', async () => {
+    await tick();
+    const original = api.stores.regenerate;
+    api.stores.regenerate = async () => { throw new Error('Store "team-a" is unavailable.'); };
+    rowBtn('team-a', '.store-regenerate-btn').click();
+    await tick(); await tick();
+    const toast = document.querySelector('#toast-container').textContent;
+    assert.ok(toast.includes('Store "team-a" is unavailable.'), toast);
+    api.stores.regenerate = original;
+});

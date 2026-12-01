@@ -16,7 +16,7 @@
 import type { StoreRegistry } from '../models/store/store-registry.js';
 import type { StoreSummary } from '../models/store/store.types.js';
 import { STORE_TRUST_WARNING } from '../models/store/store-trust.js';
-import type { StoreOrchestrator, StorePreview } from '../orchestration/store-orchestrator.js';
+import { StoreTrustRequiredError, type StoreOrchestrator, type StorePreview } from '../orchestration/store-orchestrator.js';
 import type {
     StoreMaterializeOrchestrator,
     MaterializeResolution,
@@ -32,6 +32,7 @@ import {
     requirePositionals,
 } from './file-command-helpers.js';
 import { createStoreServices } from './store-services.js';
+import { toJsonTerminalSafe, toTerminalSafe } from '../utils/terminal-text.js';
 
 // ---------------------------------------------------------------------------
 // Public API
@@ -56,6 +57,16 @@ export interface StorageCliDeps {
     err: (text: string) => void;
 }
 
+/**
+ * Collaborators as the handlers see them: `out` and `err` are the
+ * terminal-safe wrappers, and `writeJson` is the lossless JSON channel.
+ * Handlers never receive the raw injected writers.
+ */
+interface StorageIo extends StorageCliDeps {
+    /** Writes `value` as pretty-printed JSON plus a newline; DEL and C1 characters are escaped. */
+    writeJson: (value: unknown) => void;
+}
+
 /** Help text for the `storage` command group. */
 export const STORAGE_HELP = `Project stores — the built-in default store plus registered folder stores that hold
 shareable project definitions (synced through the folder's own version control).
@@ -69,7 +80,8 @@ Subcommands:
   create <path> --id <id> --name <name> [--description <text>]
                                      Create a new store in an empty folder and register it
   connect <path> [--trust]           Register an existing store folder
-  edit <store-id>                    Change --name, --description ("" clears it) and/or --path
+  edit <store-id> [--trust]          Change --name, --description ("" clears it) and/or --path
+                                     (--path to a different folder needs --trust)
   disconnect <store-id> [--yes]      Remove the registration only
   refresh <store-id>                 Re-read the store and refresh its project snapshot
   review <store-id> [--trust]        Mark changed store content as reviewed
@@ -83,7 +95,7 @@ Subcommands:
   help                               Show this help
 
 Options:
-  --trust            Confirm that you trust the store (connect, review)
+  --trust            Confirm that you trust the store (connect, review, edit --path)
   --yes              Confirm the disconnect
   --apply            Apply the materialize plan (materialize); without it only a preview is shown
   --alias <a>=<b>    Resolve store repository <a> as local repository <b> (materialize --apply, repeatable)
@@ -91,7 +103,8 @@ Options:
   --json             Machine-readable output (list, materialize)
 
 Connecting a store is a trust decision: ${STORE_TRUST_WARNING}
-Without --trust, 'connect' and 'review' print the warning and a preview and exit 1.
+Without --trust, 'connect' and 'review' print the warning and a preview and exit 1;
+so does 'edit --path' when it re-points the store to a different folder.
 Without --yes, 'disconnect' prints the projects that would disappear and exits 1.
 
 Exit codes: 0 success, 1 usage error or refused/rejected action, 2 follow-up regeneration failed.
@@ -110,7 +123,15 @@ Examples:
  * @param args - Arguments after `storage`.
  * @returns The process exit code; this function never throws for user errors.
  */
-export async function runStorageCommand(args: string[], deps: StorageCliDeps): Promise<number> {
+export async function runStorageCommand(args: string[], rawDeps: StorageCliDeps): Promise<number> {
+    // Every line leaves through these wrapped writers, so store-sourced text
+    // can never reach the terminal with a raw control character.
+    const deps: StorageIo = {
+        ...rawDeps,
+        out: (text) => { rawDeps.out(toTerminalSafe(text)); },
+        err: (text) => { rawDeps.err(toTerminalSafe(text)); },
+        writeJson: (value) => { rawDeps.out(`${toJsonTerminalSafe(JSON.stringify(value, null, 2))}\n`); },
+    };
     try {
         const [subcommand, ...rest] = args;
         switch (subcommand) {
@@ -176,12 +197,12 @@ const OPTIONS = {
     path: { type: 'string' },
 } as const;
 
-function handleList(args: string[], deps: StorageCliDeps): number {
+function handleList(args: string[], deps: StorageIo): number {
     const { values, positionals } = parseCommandArgs(args, OPTIONS);
     requirePositionals(positionals, 0, 'list [--json]', 'storage');
     const stores = deps.registry.listStores();
     if (values.json === true) {
-        deps.out(`${JSON.stringify(stores, null, 2)}\n`);
+        deps.writeJson(stores);
         return EXIT_OK;
     }
     for (const store of stores) {
@@ -190,7 +211,7 @@ function handleList(args: string[], deps: StorageCliDeps): number {
     return EXIT_OK;
 }
 
-function handleShow(args: string[], deps: StorageCliDeps): number {
+function handleShow(args: string[], deps: StorageIo): number {
     const { positionals } = parseCommandArgs(args, OPTIONS);
     requirePositionals(positionals, 1, 'show <store-id>', 'storage');
     const store = requireStore(deps, positionals[0]);
@@ -213,7 +234,7 @@ function handleShow(args: string[], deps: StorageCliDeps): number {
     return EXIT_OK;
 }
 
-function handleCreate(args: string[], deps: StorageCliDeps): number {
+function handleCreate(args: string[], deps: StorageIo): number {
     const { values, positionals } = parseCommandArgs(args, OPTIONS);
     requirePositionals(positionals, 1, 'create <path> --id <id> --name <name> [--description <text>]', 'storage');
     if (values.id === undefined || values.name === undefined) {
@@ -229,7 +250,7 @@ function handleCreate(args: string[], deps: StorageCliDeps): number {
     return EXIT_OK;
 }
 
-function handleConnect(args: string[], deps: StorageCliDeps): number {
+function handleConnect(args: string[], deps: StorageIo): number {
     const { values, positionals } = parseCommandArgs(args, OPTIONS);
     requirePositionals(positionals, 1, 'connect <path> [--trust]', 'storage');
     const storePath = positionals[0];
@@ -245,22 +266,32 @@ function handleConnect(args: string[], deps: StorageCliDeps): number {
     return EXIT_OK;
 }
 
-function handleEdit(args: string[], deps: StorageCliDeps): number {
+function handleEdit(args: string[], deps: StorageIo): number {
     const { values, positionals } = parseCommandArgs(args, OPTIONS);
     requirePositionals(positionals, 1, 'edit <store-id> [--name <name>] [--description <text>] [--path <path>]', 'storage');
     if (values.name === undefined && values.description === undefined && values.path === undefined) {
         throw new UsageError('edit requires at least one of --name, --description or --path.');
     }
-    const summary = deps.stores.editStore(positionals[0], {
-        ...(values.name !== undefined ? { name: values.name } : {}),
-        ...(values.description !== undefined ? { description: values.description } : {}),
-        ...(values.path !== undefined ? { path: values.path } : {}),
-    });
-    deps.out(`Updated store "${summary.storeId}".\n`);
-    return EXIT_OK;
+    // No pre-check: only the orchestrator knows whether the path is a real re-point.
+    try {
+        const summary = deps.stores.editStore(positionals[0], {
+            ...(values.name !== undefined ? { name: values.name } : {}),
+            ...(values.description !== undefined ? { description: values.description } : {}),
+            ...(values.path !== undefined ? { path: values.path } : {}),
+            trustAcknowledged: values.trust === true,
+        });
+        deps.out(`Updated store "${summary.storeId}".\n`);
+        return EXIT_OK;
+    } catch (error) {
+        if (!(error instanceof StoreTrustRequiredError)) throw error;
+        deps.err(`${error.message}\n`);
+        deps.out(formatPreview(error.preview));
+        deps.err('Nothing was changed. Review the preview, then re-run with --trust.\n');
+        return EXIT_ERROR;
+    }
 }
 
-function handleDisconnect(args: string[], deps: StorageCliDeps): number {
+function handleDisconnect(args: string[], deps: StorageIo): number {
     const { values, positionals } = parseCommandArgs(args, OPTIONS);
     requirePositionals(positionals, 1, 'disconnect <store-id> [--yes]', 'storage');
     const storeId = positionals[0];
@@ -280,7 +311,7 @@ function handleDisconnect(args: string[], deps: StorageCliDeps): number {
     return EXIT_OK;
 }
 
-function handleRefresh(args: string[], deps: StorageCliDeps): number {
+function handleRefresh(args: string[], deps: StorageIo): number {
     const { positionals } = parseCommandArgs(args, OPTIONS);
     requirePositionals(positionals, 1, 'refresh <store-id>', 'storage');
     const summary = deps.stores.refreshStore(positionals[0]);
@@ -288,7 +319,7 @@ function handleRefresh(args: string[], deps: StorageCliDeps): number {
     return EXIT_OK;
 }
 
-function handleReview(args: string[], deps: StorageCliDeps): number {
+function handleReview(args: string[], deps: StorageIo): number {
     const { values, positionals } = parseCommandArgs(args, OPTIONS);
     requirePositionals(positionals, 1, 'review <store-id> [--trust]', 'storage');
     const store = requireStore(deps, positionals[0]);
@@ -308,7 +339,7 @@ function handleReview(args: string[], deps: StorageCliDeps): number {
     return EXIT_OK;
 }
 
-function handleMove(args: string[], deps: StorageCliDeps): number {
+function handleMove(args: string[], deps: StorageIo): number {
     const { positionals } = parseCommandArgs(args, OPTIONS);
     requirePositionals(positionals, 2, 'move <project-id> <store-id>', 'storage');
     const [projectId, storeId] = positionals;
@@ -317,7 +348,7 @@ function handleMove(args: string[], deps: StorageCliDeps): number {
     return EXIT_OK;
 }
 
-function handleAlias(args: string[], deps: StorageCliDeps): number {
+function handleAlias(args: string[], deps: StorageIo): number {
     const [action, ...rest] = args;
     const { positionals } = parseCommandArgs(rest, OPTIONS);
     switch (action) {
@@ -349,7 +380,7 @@ function handleAlias(args: string[], deps: StorageCliDeps): number {
     }
 }
 
-function handleMaterialize(args: string[], deps: StorageCliDeps): number {
+function handleMaterialize(args: string[], deps: StorageIo): number {
     const { values, positionals } = parseCommandArgs(args, OPTIONS);
     requirePositionals(positionals, 1, 'materialize <store-id> [--apply] [--alias <a>=<b>] [--accept-suggested] [--json]', 'storage');
     const storeId = positionals[0];
@@ -360,7 +391,8 @@ function handleMaterialize(args: string[], deps: StorageCliDeps): number {
             throw new UsageError('--alias and --accept-suggested require --apply.');
         }
         const preview = deps.materialize.previewMaterialize(storeId);
-        deps.out(values.json === true ? `${JSON.stringify(preview, null, 2)}\n` : formatMaterializePreview(preview));
+        if (values.json === true) deps.writeJson(preview);
+        else deps.out(formatMaterializePreview(preview));
         return EXIT_OK;
     }
 
@@ -369,7 +401,8 @@ function handleMaterialize(args: string[], deps: StorageCliDeps): number {
         values['accept-suggested'] === true ? deps.materialize.previewMaterialize(storeId) : undefined,
     );
     const result = deps.materialize.applyMaterialize(storeId, resolutions);
-    deps.out(values.json === true ? `${JSON.stringify(result, null, 2)}\n` : formatApplyResult(result));
+    if (values.json === true) deps.writeJson(result);
+    else deps.out(formatApplyResult(result));
 
     if (result.rows.some((row) => row.outcome === 'blocked')) return EXIT_ERROR;
     const regenerateFailed = result.regenerateError !== undefined
@@ -385,7 +418,7 @@ function handleMaterialize(args: string[], deps: StorageCliDeps): number {
  * @returns The summary of the store.
  * @throws {Error} The store does not exist.
  */
-function requireStore(deps: StorageCliDeps, storeId: string): StoreSummary {
+function requireStore(deps: StorageIo, storeId: string): StoreSummary {
     const store = deps.registry.listStores().find((candidate) => candidate.storeId === storeId);
     if (store === undefined) {
         throw new Error(`Store "${storeId}" does not exist. Run 'paralizer storage list' to see the stores.`);
@@ -447,7 +480,7 @@ function formatPreview(preview: StorePreview): string {
     for (const project of preview.projects) {
         lines.push(`    ${project.id} (${project.name}): ${project.directives.project} project directives, ${project.directives.workspaces} workspace directives`);
         for (const file of project.customFiles) {
-            lines.push(`      file ${file.path}${file.executable ? ' [EXECUTABLE]' : ''}`);
+            lines.push(`      file ${file.path}${file.executable ? ' [EXECUTABLE]' : ''}${file.autoExecuting ? ' [AUTO-RUN CONFIG]' : ''}`);
         }
         for (const repository of project.repositories) {
             lines.push(`      repository ${repository.id} <- ${repository.url}`);

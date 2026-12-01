@@ -6,6 +6,7 @@ import { initializeStorage } from '../storage/json-storage.js';
 import { RepositoryManager } from '../models/repository/repository.manager.js';
 import { ProjectManager } from '../models/project/project.manager.js';
 import { NotFoundError } from '../errors.js';
+import { MAX_PROJECT_DESCRIPTION_LENGTH, MAX_PROJECT_NAME_LENGTH } from '../config/config.constants.js';
 import { createTempDirTracker, makeTestConfig } from './test-helpers.js';
 
 const makeTempDir = createTempDirTracker('paralizer-project-test-');
@@ -709,4 +710,48 @@ test('ProjectManager.addWorkspace rejects invalid IDs and still accepts valid on
     }
     assert.ok(projectManager.addWorkspace('alpha', 'STABLE', ws).Workspaces['STABLE']);
     assert.ok(projectManager.addWorkspace('alpha', 'DEV', ws).Workspaces['DEV']);
+});
+
+// ─── length caps and blank names ─────────────────────────────────────────────
+
+test('create rejects over-cap Name and Description, accepts the cap and stores values untrimmed', () => {
+    const { repoManager, projectManager } = makeManagers(makeTempDir());
+    repoManager.add({ url: 'https://github.com/user/repo.git' });
+    assert.throws(
+        () => projectManager.create('n'.repeat(MAX_PROJECT_NAME_LENGTH + 1), ['repo'], undefined, 'too-long'),
+        /Project name exceeds the maximum length of 200 characters/,
+    );
+    assert.throws(
+        () => projectManager.create('Ok', ['repo'], 'd'.repeat(MAX_PROJECT_DESCRIPTION_LENGTH + 1), 'too-long'),
+        /Project description exceeds the maximum length of 2000 characters/,
+    );
+    assert.strictEqual(projectManager.getById('too-long'), undefined);
+
+    const padded = `  ${'n'.repeat(MAX_PROJECT_NAME_LENGTH - 4)}  `;
+    const created = projectManager.create(padded, ['repo'], ` ${'d'.repeat(MAX_PROJECT_DESCRIPTION_LENGTH - 2)} `, 'at-cap');
+    assert.strictEqual(created.Name, padded);
+    assert.strictEqual(projectManager.getById('at-cap')?.Description.startsWith(' d'), true);
+});
+
+test('create and update reject a project Name that is blank after trimming', () => {
+    const { repoManager, projectManager } = makeManagers(makeTempDir());
+    repoManager.add({ url: 'https://github.com/user/repo.git' });
+    assert.throws(() => projectManager.create('   ', ['repo'], undefined, 'blank'), /Project name must not be empty/);
+    projectManager.create('Fine', ['repo'], undefined, 'fine');
+    assert.throws(() => projectManager.update('fine', { Name: '  ' }), /Project name must not be empty/);
+    assert.strictEqual(projectManager.getById('fine')?.Name, 'Fine');
+});
+
+test('update rejects over-cap Name and Description and leaves the project unchanged', () => {
+    const { repoManager, projectManager } = makeManagers(makeTempDir());
+    repoManager.add({ url: 'https://github.com/user/repo.git' });
+    projectManager.create('Fine', ['repo'], 'desc', 'fine');
+    assert.throws(() => projectManager.update('fine', { Name: 'n'.repeat(MAX_PROJECT_NAME_LENGTH + 1) }), /Project name exceeds/);
+    assert.throws(
+        () => projectManager.update('fine', { Description: 'd'.repeat(MAX_PROJECT_DESCRIPTION_LENGTH + 1) }),
+        /Project description exceeds/,
+    );
+    const atCap = 'd'.repeat(MAX_PROJECT_DESCRIPTION_LENGTH);
+    assert.strictEqual(projectManager.update('fine', { Description: atCap }).Description, atCap);
+    assert.strictEqual(projectManager.getById('fine')?.Name, 'Fine');
 });

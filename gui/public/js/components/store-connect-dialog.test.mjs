@@ -32,7 +32,7 @@ const PREVIEW = {
     idRegistered: false, hasLocalState: false,
     projects: [{
         id: 'p1', name: 'Project One', directives: { project: 2, workspaces: 3 },
-        customFiles: [{ path: 'run.sh', label: 'Runner', executable: true }, { path: 'a.md', label: 'Doc', executable: false }],
+        customFiles: [{ path: 'run.sh', label: 'Runner', executable: true, autoExecuting: false }, { path: 'a.md', label: 'Doc', executable: false, autoExecuting: false }, { path: '.husky/pre-commit', label: 'Hook', executable: true, autoExecuting: true }],
         repositories: [{ id: 'r1', name: 'Repo One', url: 'https://example.com/r1.git' }],
     }],
 };
@@ -122,6 +122,20 @@ test('changing the path after a preview resets the acknowledgement', async () =>
     input.value = '/other'; input.dispatchEvent(new window.Event('input'));
     assert.strictEqual(btn('Connect').disabled, true);
     assert.strictEqual(box.checked, false);
+    btn('Cancel').click();
+    await assert.rejects(p, /User cancelled/);
+});
+
+test('an autoExecuting custom file shows the auto-runs badge as a text node (T-27)', async () => {
+    const p = showStoreConnectDialog();
+    await toPreview();
+    const badge = document.querySelector('.store-preview .store-status-badge--auto-runs');
+    assert.ok(badge);
+    assert.strictEqual(badge.textContent, 'auto-runs');
+    assert.strictEqual(badge.children.length, 0, 'badge holds a text node only');
+    const list = document.querySelector('.store-preview-auto-runs');
+    assert.ok(list.textContent.includes('.husky/pre-commit'));
+    assert.ok(!list.textContent.includes('run.sh'));
     btn('Cancel').click();
     await assert.rejects(p, /User cancelled/);
 });
