@@ -569,7 +569,7 @@ class ProjectManager {
     updateWorkspace(projectId: string, workspaceId: string, changes: Partial<Pick<ProjectWorkspace, 'Description' | 'DateModified' | 'Notes'>>): ProjectData   // bumps project DateModified; for a folder-store project, Notes go only to the machine-local overlay after the shared write
     setWorkspaceNotes(projectId: string, workspaceId: string, notes: string): ProjectData   // Notes-only write; folder store: writeLocalState only, no DateModified bump, project.json untouched; default store: load-modify-save with workspace and project DateModified bumped. Unknown project or workspace throws NotFoundError
     removeWorkspace(projectId: string, workspaceId: string): ProjectData   // folder store: also clears the workspace's overlay note
-    renameWorkspace(projectId: string, oldId: string, newId: string, dateModified: string): ProjectData   // folder store: shared write first, then overlay re-key { [oldId]: null, [newId]: note }; a failing overlay write propagates and leaves the note under the old key
+    renameWorkspace(projectId: string, oldId: string, newId: string, dateModified: string): ProjectData   // folder store: shared write first, then overlay re-key { [oldId]: null, [newId]: note }; a failing overlay write propagates and leaves the note under the old key; throws a plain `Error` before loading anything when `newId` fails `isValidWorkspaceId()` (same rule `WorkspaceManager` enforces)
     moveToStore(projectId: string, targetStoreId: string): ProjectData   // copy (target.write + writeLocalState), verify shared and local data, then source.remove; see note below
     listCustomFiles(projectId: string): CustomFile[]
     addCustomFile(projectId: string, input: CustomFileInput): CustomFile              // validates via validateCustomFileInput()
@@ -1059,6 +1059,7 @@ const MAX_SYMLINK_RESOLUTION_DEPTH = 40  // upper bound on symlink chain length 
 function resolveRootRealPath(projectsFolder: string): string
 function escapesRootViaRealpath(targetPath: string, resolvedRoot: string): boolean
 function isDirectoryShaped(targetPath: string): boolean
+function pathsOverlap(a: string, b: string): boolean   // equal or nested in either direction, checked lexically and after realpath; EQUALITY COUNTS AS OVERLAP; throws when realpath resolution fails
 
 // Composite helpers, built on the guards above
 function guardedFileTarget(root: string, relativePath: string): string | null  // runs the full chain (lexical containment -> realpath symlink-escape -> directory-shape) for one '/'-separated relative path under root; returns the resolved absolute path when safe, or null to skip (target escapes root lexically or via symlink, equals root itself, or already exists as a directory)
@@ -1070,6 +1071,8 @@ function pruneEmptyParents(dir: string, stopAt: string): void   // prunes empty 
 > **`bestEffortRealpath()`:** resolves a target's real path without requiring the final path component to exist, so it also resolves a *broken* symlink. `lstat`s the exact target path first — before ever asking whether it "exists" — so a symlink at the target's own leaf position is always followed explicitly, whether or not it is broken (closes a gap where `fs.existsSync()`-based ancestor walks treat a broken symlink as simply absent and silently skip over it). Follows an arbitrary symlink chain up to `MAX_SYMLINK_RESOLUTION_DEPTH` levels, then throws — callers via `escapesRootViaRealpath()` treat that as an escape.
 
 > **`resolveRootRealPath()`:** resolves a root folder's own real path for use as the comparison root in `escapesRootViaRealpath()`. Falls back to a lexical `path.resolve()` if the root itself cannot be realpath'd (e.g. it does not exist yet) — keeps the helper crash-free even though this case should not arise in practice.
+
+> **`pathsOverlap()`:** the single overlap check shared by `FolderProjectStore` (`path-conflict` status) and `StoreOrchestrator` (create/connect/edit refusals) — replaces their two former private `overlaps()` copies. `pathsOverlap(a, a)` is `true`; a caller needing "strictly nested" must compare for equality itself. Also finds an overlap that only exists through a symlinked parent (second pass over `bestEffortRealpath()` results).
 
 > **`escapesRootViaRealpath()`:** resolves `targetPath` via `bestEffortRealpath()` and reports whether the result escapes `resolvedRoot`; an unresolvable target (symlink cycle, permission error) is treated conservatively as an escape (`true`). Catches the one class of escape a lexical check alone cannot see: a symlink planted under an otherwise lexically-valid path that points outside the intended root.
 
@@ -1168,11 +1171,14 @@ Milestone 2 foundation; no consumers yet. Model-layer code: imports only storage
 
 ```typescript
 // store.types.ts
+const STORE_PATH_REFUSED = 'path-refused'    // problem code for a path the store guard refused (moved here from folder-project-store.ts)
 const DEFAULT_STORE_ID = 'default'; const STORE_FOLDER_NAME = '.workspace'; const STORE_MARKER_FILE = 'store.json';
 const STORE_PROJECTS_DIR = 'projects'; const STORE_SCHEMA_VERSION = 1; const STORE_TRACKED_PATHSPEC = '.workspace';
 const STORE_LOCAL_STATE_DIR = 'stores-state'; const STORE_MARKER_KIND = 'paralizer-store';
 type StoreKind = 'default' | 'folder'
 type StoreStatusCode = 'ready' | 'unavailable' | 'invalid-marker' | 'unsupported-version' | 'path-conflict' | 'read-only'  // only 'ready' is writable
+const UNAVAILABLE_STORE_STATUSES: ReadonlySet<StoreStatusCode>  // { 'unavailable', 'invalid-marker' }: statuses where the store's projects cannot be read at all (as opposed to merely read-only); the one place this pair is listed
+function isUnavailableStoreStatus(status: StoreStatusCode): boolean  // membership test on the set; ProjectManager uses it instead of hand-listing the pair; later store-aware callers (materialize, M3 pull) must too
 interface StoreProblem { code: string; projectId?: string; message: string }
 interface BackendStatus { storeId; kind: StoreKind; rootPath: string; status: StoreStatusCode; writable: boolean; problems: StoreProblem[] }
 interface StoreSummary extends BackendStatus { name; description?; conflicts: number; danglingAliases: number; contentChangedSinceReview: boolean; localStateQuarantinePath? }
@@ -1182,19 +1188,37 @@ interface ProjectLocalState { LastActivity?: string; Notes: Record<string, strin
 interface ProjectLocalStatePatch { LastActivity?: string; Notes?: Record<string, string | null> }
 
 // store-marker.ts
+const MAX_MARKER_BYTES = 64 * 1024                                     // single declaration; marker size cap
 const MAX_STORE_NAME_LENGTH = 120
 const STORE_MIGRATIONS: Readonly<Record<number, StoreMarkerMigration>>   // empty for v1
 function migrateStoreMarker(...)                                          // migration dispatch seam
 function parseStoreMarker(text: string): { ok: true; marker: StoreMarker } | { ok: false; code; message }
 function serialiseStoreMarker(marker: StoreMarker): string               // re-parses its output; Description omitted when empty
+type StoreMarkerReadResult =
+  | { ok: true; marker: StoreMarker }
+  | { ok: false; code: 'invalid-marker' | 'unsupported-version' | typeof STORE_PATH_REFUSED; message: string; stage: 'read' | 'parse' }
+function readStoreMarkerAt(root: string): StoreMarkerReadResult          // reads {root}/.workspace/store.json via guardedStorePath(); never throws; NOT pure (touches fs)
+
+// store-path.ts
+class StorePathError extends Error
+function guardedStorePath(root: string, relativePath: string): string    // throws StorePathError; see Path guard note below
 
 // store-trust.ts
 const STORE_TRUST_WARNING: string; const STORE_DISCONNECT_NOTICE: string
+type AutoExecutingMatchKind = 'exact' | 'prefix' | 'suffix'
+interface AutoExecutingConfigPath { pattern: string; kind: AutoExecutingMatchKind; why: string }   // pattern is lower-case: full path (exact), folder with trailing '/' (prefix) or file-name ending (suffix); why = how it can run code
+const AUTO_EXECUTING_CONFIG_PATHS: readonly AutoExecutingConfigPath[]   // .vscode/{tasks,settings,launch}.json, *.code-workspace, .claude/settings(.local).json, .claude/hooks/**, .mcp.json, .envrc, .devcontainer/**, .githooks/**, .husky/**, .idea/runConfigurations/**
+function isAutoExecutingConfigPath(relativePath: string): boolean   // case-insensitive; normalises '\\' and leading './'; heuristic only
+```
 ```
 
 > **Patch merge semantics:** an absent field/key leaves the stored value unchanged; `Notes[wid] = string` sets (empty string included); `Notes[wid] = null` deletes; other workspace keys are untouched; `LastActivity` equal to the stored value writes nothing; a workspace re-key is one patch `{ Notes: { [oldId]: null, [newId]: text } }`.
 
-> **Marker validation:** `Kind` must be `paralizer-store`; `Id` kebab-case and not `default`; `Name` 1-120 characters (not unique; length is checked untrimmed, so a whitespace-only name currently passes); `Description` goes through `normalizeDescription()`. A `SchemaVersion` newer than supported yields `unsupported-version`. Marker `Name`/`Description` are untrusted store content — rendering consumers must sanitise them. `STORE_FOLDER_NAME` is duplicated from `REPOSITORY_INFO_FOLDER_NAME` (orchestration) on purpose; `store-folder-name.test.ts` guards drift.
+> **`readStoreMarkerAt()`:** the one strict marker reader, used by `FolderProjectStore` status computation and `StoreOrchestrator.previewStore` (the orchestrator's former weaker `readMarkerAt` is gone; a thin private wrapper of the same name remains and only maps results to the existing thrown message texts). It reads through `guardedStorePath()`, so a symlinked `.workspace` folder or marker is refused (`path-refused`), and requires an `lstat` regular file of at most `MAX_MARKER_BYTES`. `stage` distinguishes a read failure (`'read'`: missing, unreadable, refused, oversized) from a parse failure of readable text (`'parse'`) so callers can keep distinct messages. `store-marker.ts` is therefore no longer purely fs-free; `parseStoreMarker()`/`serialiseStoreMarker()` remain pure.
+>
+> **`store-path.ts`:** store-specific guard (store-relative `/` paths, refuses `.`/`..`/empty/backslash/NUL segments, lexical and realpath escape, and any existing symlink component below the root; the root itself may be reached through symlinks; not-yet-existing paths are accepted). Kept out of generic `path-guard.ts` because it encodes the store contract. Model layer: imports `src/utils` only.
+
+> **Marker validation:** `Kind` must be `paralizer-store`; `Id` kebab-case and not `default`; `Name` 1-120 characters (not unique; length is checked untrimmed, but a `Name` whose trimmed length is 0 is rejected); `Description` goes through `normalizeDescription()`. A `SchemaVersion` newer than supported yields `unsupported-version`. Marker `Name`/`Description` are untrusted store content — rendering consumers must sanitise them. `STORE_FOLDER_NAME` is duplicated from `REPOSITORY_INFO_FOLDER_NAME` (orchestration) on purpose; `store-folder-name.test.ts` guards drift.
 
 ### Repository References (`repository-reference.ts`) — pure (no fs)
 
@@ -1213,7 +1237,7 @@ function planRepositoryResolution(references, localRepositories: ResolutionLocal
 
 > **`buildReferences()`:** returns records in input order, credentials stripped from the URL; never includes `CredentialId`, `InfoSync` or `LastRefreshedAt`; unregistered IDs are skipped.
 >
-> **`isSafeStoreRepositoryUrl()`:** built on `isAllowedCloneUrl()`, then stricter: https, `ssh://` or scp-style only (scp-style limited to `git@` hosts); rejects `file://`, absolute paths, `ext::`, plain `http`/`git`, `-`-prefixed hosts, whitespace/control characters and embedded credentials. The allowlist is case-sensitive, so an uppercase scheme (`HTTPS://`) is rejected (conservative; such a reference becomes `unresolvable`).
+> **`isSafeStoreRepositoryUrl()`:** built on `isAllowedCloneUrl()`, then stricter: https, `ssh://` or scp-style only (scp-style limited to `git@` hosts); rejects `file://`, absolute paths, `ext::`, plain `http`/`git`, `-`-prefixed hosts, `ssh://` usernames starting with `-` (raw or percent-decoded; a malformed escape is refused; blocks git option injection such as `ssh://-oProxyCommand@host/x`, mirroring the scp-form user check), whitespace/control characters and embedded credentials. The allowlist is case-sensitive, so an uppercase scheme (`HTTPS://`) is rejected (conservative; such a reference becomes `unresolvable`).
 >
 > **`planRepositoryResolution()` order of rules (one row per reference, input order):** (1) alias exists and its target is registered -> `aliased` (`urlDiffers` set when the target URL differs); a dangling alias falls through; (2) no URL -> `unresolvable` (`alias` only); (3) same ID locally: URL matches -> `match`, else `blocked-id-conflict` (suggests `create-as` a free `{id}-N` — N from 2 to 1000, none suggested on exhaustion — and `alias` to a repository already holding the URL); (4) same URL under another ID -> `blocked-url-conflict` (suggests `alias` to it); (5) unsafe URL -> `unresolvable` (`alias` only), otherwise `create` (`create-as` or `alias`). URL comparison uses `remoteUrlsMatch()`, so SCP and https forms of one remote count as different (documented limit).
 
@@ -1239,7 +1263,7 @@ function customFileContentPath(file: Pick<CustomFile, 'Id' | 'FileName'>): strin
 
 > Problem codes: `invalid-project`, `unsupported-project-version`. Never serialised/read: `LastActivity`, workspace `Notes`, credentials, sync state. Directives/roles/custom files are re-validated through the M1/custom-file validators; free text is checked for generated-marker text. The fingerprint covers instruction-bearing content only (no timestamps, IDs, Notes, Activity).
 >
-> **Caps (exported constants):** `STORE_PROJECT_FILE_MAX_BYTES` (1 MiB for `project.json`), `STORE_MAX_CUSTOM_FILES` (500), `STORE_MAX_TOTAL_CONTENT_BYTES` (16 MiB across custom file content), `STORE_MAX_REPOSITORIES` and `STORE_MAX_WORKSPACES` (200 each); exceeding any makes the project invalid. Problem output is bounded (first 50 problems). `readText` receives the cap as `maxBytes` so oversize files are never read in full; `list()` is used to require an exact-case content file name (guards case-folding filesystems).
+> **Caps (exported constants):** `STORE_PROJECT_FILE_MAX_BYTES` (1 MiB for `project.json`), `STORE_MAX_CUSTOM_FILES` (500), `STORE_MAX_TOTAL_CONTENT_BYTES` (16 MiB across custom file content), `STORE_MAX_REPOSITORIES` and `STORE_MAX_WORKSPACES` (200 each); exceeding any makes the project invalid. Field caps: project `Name` <= `MAX_PROJECT_NAME_LENGTH` (200), project `Description` <= `MAX_PROJECT_DESCRIPTION_LENGTH` (2000), workspace `Description` <= `MAX_WORKSPACE_DESCRIPTION_LENGTH` (2000) (all in `config.constants.ts`, measured untrimmed, inclusive); an over-cap value is a parser problem on read and makes `serialiseProject()` throw an `Error` naming the field, so a move into a store fails cleanly. `STORE_MAX_PROJECTS` (1000, exported from `store-project-file.ts`) bounds the store as a whole: `FolderProjectStore.list()` stops after that many valid entries and reports one `too-many-projects` problem (no `projectId`; any directory following the 1000th valid entry triggers it), and `computeContentFingerprint()` stops at the same limit. Default-store reads are not re-validated against these caps. Problem output is bounded (first 50 problems). `readText` receives the cap as `maxBytes` so oversize files are never read in full; `list()` is used to require an exact-case content file name (guards case-folding filesystems).
 >
 > **`serialiseProject()` contract:** throws when a `Repositories` ID has no matching reference in `repoRefs`; a folder backend must pass references covering every ID (aliased records preserved). An absent/empty reference `Url` is accepted on parse (alias-only); a non-empty one must pass `isSafeStoreRepositoryUrl()`.
 
@@ -1338,7 +1362,7 @@ class DefaultProjectStore implements ProjectStoreBackend {
 
 ```typescript
 // folder-project-store.ts
-const STORE_PATH_REFUSED = 'path-refused'
+export { STORE_PATH_REFUSED }   // re-export; declared in store.types.ts (avoids an import cycle with store-marker.ts)
 const ALIAS_COLLISION = 'alias-collision'
 const DANGLING_ALIAS = 'dangling-alias'
 type FolderStoreLocations = Pick<AppConfig, 'storageFolder' | 'projectsFolder'> & { duplicateOf?: string }  // duplicateOf: ID of an earlier registration resolving to the same real folder
@@ -1348,7 +1372,7 @@ class FolderProjectStore implements ProjectStoreBackend {
         registration: StoreRegistrationConfig,
         localState: StoreLocalState,
         repositories: LocalRepositoryLookup,
-        locations?: FolderStoreLocations,       // optional: see overlap note below
+        locations: FolderStoreLocations,        // required: see overlap note below
     )                                           // kind 'folder', storeId = registration.id
     writeMarker(marker: StoreMarker): void      // the only store.json writer; atomic; StoreReadOnlyError on overlap
     getMarker(): StoreMarker | undefined        // parsed store.json; undefined when missing/unreadable/unsupported
@@ -1361,9 +1385,9 @@ class FolderProjectStore implements ProjectStoreBackend {
 >
 > **`duplicateOf`:** set by the registry when an earlier registration resolves to the same real folder; the later store reports `path-conflict` and is write-refused (`StoreReadOnlyError`).
 >
-> **`locations` fails open:** the `path-conflict` status (store root overlapping `storageFolder`/`projectsFolder`, lexically or via realpath) is only detected when `locations` is passed. The store registry must always supply it; omitting it silently skips the check.
+> **`locations` is required:** the `path-conflict` status (store root overlapping `storageFolder`/`projectsFolder`, lexically or via realpath) is always evaluated, because a caller that omits `locations` no longer compiles. The overlap check can therefore not fail open.
 >
-> **Path guard:** every path goes through a local `guardedStorePath()` (lexical + realpath containment via `path-guard.ts` helpers, no `.`/`..`/backslash/NUL segments, and refusal of any symlink component below the root). Refusals surface as problem code `path-refused`; orphan removal unlinks symlinks rather than following them.
+> **Path guard:** every path goes through the shared `guardedStorePath()` from `store-path.ts` (no longer a private function of this file; lexical + realpath containment via `path-guard.ts` helpers, no `.`/`..`/backslash/NUL segments, and refusal of any symlink component below the root). Refusals surface as problem code `path-refused` (`StorePathError`); orphan removal unlinks symlinks rather than following them.
 >
 > **Alias translation:** repository aliases (`RepositoryAliasMap`) are translated at this boundary only: store IDs become local IDs in `Repositories`, `RepositoryRoles` keys and references on read, and back on write, so store files keep the owner's IDs. A duplicate after translation or a custom-file directory clash yields an `alias-collision` problem (project excluded); an alias whose target is no longer registered yields `dangling-alias` in `describe().problems` while the project stays readable, and becomes active again once a repository with that ID is re-registered. Writing a project that adds a local repository whose ID equals an alias source throws `StoreConflictError` naming the alias. Reference records come from the injected `LocalRepositoryLookup` via `buildReferences()` (credential-stripped); an aliased repository's existing record is preserved unchanged.
 
@@ -1434,13 +1458,16 @@ interface StoreOrchestratorDeps {                 // every field required
     locations: Pick<AppConfig, 'storageFolder' | 'projectsFolder'>  // overlap checks; the registry keeps its config private
 }
 
-interface StorePreviewCustomFile { path: string; label: string; executable: boolean }
+interface StorePreviewCustomFile { path: string; label: string; executable: boolean; autoExecuting: boolean }   // autoExecuting = isAutoExecutingConfigPath(path); advisory flag for the preview
 interface StorePreviewRepository { id: string; name: string; url: string }
 interface StorePreviewProject { id: string; name: string; directives: { project: number; workspaces: number }; customFiles: StorePreviewCustomFile[]; repositories: StorePreviewRepository[] }
 interface StoreConflictEntry { projectId: string; ownerStoreId: string }
 interface StorePreview { path: string; marker: { id: string; name: string; description?: string }; status: StoreStatusCode; problems: StoreProblem[]; projects: StorePreviewProject[]; conflicts: StoreConflictEntry[]; idRegistered: boolean; hasLocalState: boolean }
 interface CreateStoreInput { path: string; id: string; name: string; description?: string }
-interface EditStoreInput { name?: string; description?: string; path?: string }   // empty description clears it
+interface EditStoreInput { name?: string; description?: string; path?: string; trustAcknowledged?: boolean }   // empty description clears it; trustAcknowledged must be strictly `true` to re-point
+class StoreTrustRequiredError extends Error {   // exported from store-orchestrator.ts; deliberately not a ConflictError (missing consent, not a state clash)
+    constructor(storeId: string, readonly warning: string /* STORE_TRUST_WARNING */, readonly preview: StorePreview /* of the new folder; the folder field is `path` */)
+}   // message: Re-pointing store "{id}" requires an explicit trust acknowledgement. {STORE_TRUST_WARNING}
 interface StoreDisconnectResult { storeId: string; vanishedProjectIds: string[]; notice: string }  // notice = STORE_DISCONNECT_NOTICE
 interface StoreAliasEntry extends RepositoryAlias { dangling: boolean }
 
@@ -1449,7 +1476,7 @@ class StoreOrchestrator {
     previewStore(storePath: string): StorePreview            // registers and writes nothing
     createStore(input: CreateStoreInput): StoreSummary
     connectStore(storePath: string, trustAcknowledged: boolean): StoreSummary
-    editStore(storeId: string, changes: EditStoreInput): StoreSummary
+    editStore(storeId: string, changes: EditStoreInput): StoreSummary   // @throws StoreTrustRequiredError on a re-point without trustAcknowledged === true
     previewDisconnect(storeId: string): StoreDisconnectResult   // read-only: vanished project IDs + left-untouched notice; writes nothing
     disconnectStore(storeId: string): StoreDisconnectResult     // delegates to previewDisconnect(), then removes the registration
     listAliases(storeId: string): StoreAliasEntry[]
@@ -1457,11 +1484,17 @@ class StoreOrchestrator {
     removeAlias(storeId: string, storeRepositoryId: string): StoreAliasEntry[]
     refreshStore(storeId: string): StoreSummary              // refreshes snapshot and description mirror
     acknowledgeStore(storeId: string): StoreSummary          // clears contentChangedSinceReview
-    moveProject(projectId: string, targetStoreId: string): ProjectData   // delegates to ProjectManager.moveToStore
+    moveProject(projectId: string, targetStoreId: string): ProjectData   // delegates to ProjectManager.moveToStore; writes one `move-project` audit entry
 }
 ```
 
-> **Trust gate:** `connectStore` requires `trustAcknowledged === true` (strict) before any I/O; otherwise it throws a plain `Error` (HTTP 400). ID or path conflicts throw `StoreConflictError` (409) listing every collision, with no partial connect. The default store throws `StoreReadOnlyError` on edit/disconnect. Connect sets `ReviewedFingerprint`; re-pointing via `editStore({ path })` re-validates marker ID equality and conflicts and retains the fingerprint.
+> **Trust gate:** `connectStore` requires `trustAcknowledged === true` (strict) before any I/O; otherwise it throws a plain `Error` (HTTP 400). ID or path conflicts throw `StoreConflictError` (409) listing every collision, with no partial connect. The default store throws `StoreReadOnlyError` on edit/disconnect. Connect sets `ReviewedFingerprint`; re-pointing via `editStore({ path })` re-validates marker ID equality, connectable status and conflicts and retains the fingerprint.
+>
+> **Re-point trust gate:** pointing an existing registration at another folder brings in new content just as connecting does, so `editStore` throws `StoreTrustRequiredError` (carrying `STORE_TRUST_WARNING` and the new folder's preview) unless `trustAcknowledged === true`. The check runs after the preview, marker-ID, connectable-status and conflict checks and before any write; a `path` resolving to the current folder (any spelling `path.resolve()` normalises, e.g. a trailing `/.`) and name/description-only edits need no acknowledgement. A symlinked spelling of the same folder is treated as a re-point (safe direction). After a re-point the store is acknowledged (`registry.acknowledge()`) before the snapshot refresh, so `contentChangedSinceReview` is false, and the `edit-store` audit entry carries `TrustAcknowledged: true`. REST (`PUT /api/stores/:id`) and the CLI (`--trust`) forward `trustAcknowledged` and translate the error.
+>
+> **`autoExecuting` preview flag:** `previewStore` sets it on every custom file matching `AUTO_EXECUTING_CONFIG_PATHS`. It is a heuristic aid for the reader of the preview, never a gate: matching files are flagged, not rejected, because teams legitimately share them; the trust warning and acknowledgement remain the gate.
+>
+> **`moveProject` audit:** writes exactly one `move-project` entry (`Source: 'store-audit'`) keyed to the target store, with `ProjectId`, the source `StoreId` (read before the move) and `TargetStoreId` in the details.
 >
 > **`createStore`:** requires a strictly empty (or new) folder (even `.git` is refused), refuses a path overlapping `storageFolder`/`projectsFolder`, and refuses an ID for which `stores-state/{id}.json` exists (writes nothing).
 >
@@ -1500,23 +1533,39 @@ interface MaterializeRowResult { storeRepositoryId: string; status: ResolutionSt
 interface NotSetUpWorkspace { projectId: string; workspaceId: string; missingRepositoryIds: string[] }
 interface StoreRegenerateProjectResult { projectId: string; refreshed: string[]; failed: { workspaceId: string; error: string }[] }
 interface StoreRegenerateResult { projects: StoreRegenerateProjectResult[] }
+type ParseMaterializeResolutionsResult = { ok: true; resolutions: MaterializeResolution[] } | { ok: false; message: string }
 interface MaterializeApplyResult { storeId: string; rows: MaterializeRowResult[]; regenerate?: StoreRegenerateResult; regenerateError?: string; notSetUp: NotSetUpWorkspace[] }
 
 class StoreMaterializeOrchestrator {
     constructor(deps: StoreMaterializeOrchestratorDeps)
     previewMaterialize(storeId: string): MaterializePreview                                   // read-only; NotFoundError / StoreUnavailableError
     applyMaterialize(storeId: string, resolutions?: ReadonlyArray<MaterializeResolution>): MaterializeApplyResult
-    regenerateStore(storeId: string): StoreRegenerateResult                                   // throws only for an unknown/unlistable store
+    regenerateStore(storeId: string): StoreRegenerateResult                                   // NotFoundError (unknown) / StoreUnavailableError (unavailable or invalid marker)
 }
+
+function parseMaterializeResolutions(value: unknown): ParseMaterializeResolutionsResult          // shape validator for untrusted resolutions (HTTP body, CLI input)
 ```
 
+> **Availability guard:** `previewMaterialize`, `applyMaterialize` (via its preview) and `regenerateStore` first call a private `requireReadableFolderBackend(storeId)`: an unknown store throws `NotFoundError`; a status in `UNAVAILABLE_STORE_STATUSES` (folder removed, invalid marker, ...) throws `StoreUnavailableError` naming the store, path and status (a `ConflictError`, so 409 over HTTP). It returns the generic backend, so the default store still yields empty rows and regenerates. `applyMaterialize`'s best-effort regenerate keeps reporting `regenerateError` instead of throwing.
+>
+> **`parseMaterializeResolutions`:** validates only the shape of an untrusted list: an array whose elements are plain objects with a string `storeRepositoryId`, an `action` of `alias` or `create-as`, and a string `localId`; returns `{ ok: true, resolutions }` (whitelisted fields copied) or `{ ok: false, message }`. The values are judged later by `applyMaterialize`, which keeps a row `blocked` with a reason.
+>
 > **Classification:** `previewMaterialize` runs `planRepositoryResolution` per project over the store-side references (statuses `match`, `aliased`, `create`, `blocked-id-conflict`, `blocked-url-conflict`, `unresolvable`). The default store carries no references and yields no rows. Warnings: `alias-url-differs` (an alias targets a repository whose URL differs; once per store repository ID) and `conflicting-references` (two projects list one ID with different URLs; the first URL wins).
 >
 > **`applyMaterialize`:** rows are de-duplicated per store repository ID. `create` rows register the repository via `RepositoryManager.add` with the store's Id/Name/Description/Url after `isSafeStoreRepositoryUrl`; no credential is created. A resolution is rejected (row stays `blocked` with `reason`) for an unknown or duplicate store ID, a non-kebab-case `localId`, an action outside the row's `allowedActions`, a resolution on an already resolved row, an alias failing `validateSet` (missing target, non-injective), or `create-as` with an already used local ID or an already registered URL. `create-as` under another ID registers the repository, then sets the alias; if the alias write fails, only its own registration is removed. Existing local repositories are never modified. Alias writes append `set-alias` audit entries, and the whole apply appends `materialize-store` (`Source: 'store-audit'`); audit write failures go to stderr.
 >
 > **After apply:** the store is regenerated best-effort via `regenerateStore` (`regenerateError` is set when it could not start) and `notSetUp` lists workspaces whose project repositories lack a `.git` clone under `{projectsFolder}/{project}/{workspace}/{repo}`. Cloning stays the per-workspace setup action.
 >
-> **`regenerateStore`:** calls `WorkspaceArtifactsOrchestrator.regenerateWorkspace` per workspace, each in its own try/catch (full regeneration including custom files and `.code-workspace`, unlike `refreshProjectIndexes`; no stop at the first failure unlike `regenerateProject`). A project whose data cannot be read yields empty `refreshed` and one `failed` entry with `workspaceId: '*'`. Projects shadowed by an earlier store are skipped. Each failure appends a `warning` entry (`Source: 'store-regenerate'`, operation `regenerate-store`).
+> **`regenerateStore`:** calls `WorkspaceArtifactsOrchestrator.regenerateWorkspace` per workspace, each in its own try/catch (full regeneration including custom files and `.code-workspace`, unlike `refreshProjectIndexes`; no stop at the first failure unlike `regenerateProject`). A project whose data cannot be read yields empty `refreshed` and one `failed` entry with `workspaceId: '*'`. Projects shadowed by an earlier store are skipped. Each failure appends a `warning` entry (`Source: 'store-regenerate'`, operation `regenerate-store`). Each completed run also appends one `audit` entry (`Source: 'store-audit'`, operation `regenerate-store`) with `StoreId`, `Projects`, `Refreshed` and `Failed` counts.
+
+### Terminal Text (`terminal-text.ts`)
+
+Sink-level sanitisers (`src/utils/`) for CLI output that carries store-sourced text. Used once, at the writer, by `runStorageCommand`.
+
+```typescript
+function toTerminalSafe(text: string): string      // U+0000-0009, U+000B-001F, U+007F, U+0080-009F -> `\xNN` (lowercase hex); LF and printable Unicode kept
+function toJsonTerminalSafe(json: string): string  // raw U+007F and U+0080-009F in serialised JSON -> `\u00NN`; JSON.parse of the result deep-equals the original
+```
 
 ### Own-Property Helpers (`own-property.ts`)
 
@@ -1680,9 +1729,12 @@ function initializeStorage(config: AppConfig): void
 
 ```typescript
 function normalizeDescription(value: unknown, maxLength: number, label: string): string | undefined
+function assertMaxLength(value: string, maxLength: number, label: string): void
 ```
 
 > Shared description rule for repositories and stores: `undefined`/`null` -> `undefined`; non-string throws `<label> description must be a string.`; trimmed length over `maxLength` throws `<label> description exceeds the maximum length of <maxLength> characters.` (boundary inclusive); empty after trim -> `undefined` (callers delete/omit the field). Used by `RepositoryManager.add()`/`update()` (`MAX_REPOSITORY_DESCRIPTION_LENGTH`, label `Repository`) and `parseStores()` (`MAX_STORE_DESCRIPTION_LENGTH`, label `Store`). Both limits are 500 (`config.constants.ts`).
+>
+> `assertMaxLength()` is the length-only part of that rule, shared so writes can enforce a cap without changing persisted bytes: it measures `value.length` as given (**no trimming**), passes at `maxLength` and throws `<label> exceeds the maximum length of <maxLength> characters.` at `maxLength + 1`. `normalizeDescription()` calls it with `<label> description` so its messages are unchanged. Used by `ProjectManager.create()`/`update()` (`MAX_PROJECT_NAME_LENGTH`, `MAX_PROJECT_DESCRIPTION_LENGTH`) and `WorkspaceManager.create()`/`update()` (`MAX_WORKSPACE_DESCRIPTION_LENGTH`); accepted values are stored untrimmed. `ProjectManager` also rejects a project `Name` that is blank after trimming.
 
 ### Paths (`paths.ts`)
 
@@ -1832,23 +1884,25 @@ interface StorageCliDeps {
     stores: Pick<StoreOrchestrator, 'previewStore' | 'createStore' | 'connectStore' | 'editStore' | 'previewDisconnect'
         | 'disconnectStore' | 'refreshStore' | 'acknowledgeStore' | 'listAliases' | 'setAlias' | 'removeAlias' | 'moveProject'>;
     materialize: Pick<StoreMaterializeOrchestrator, 'previewMaterialize' | 'applyMaterialize'>;
-    out: (text: string) => void; err: (text: string) => void;
+    out: (text: string) => void; err: (text: string) => void;   // raw writers: runStorageCommand wraps them once with toTerminalSafe; handlers use an internal StorageIo (wrapped out/err + writeJson)
 }
 const STORAGE_HELP: string                                                  // shown by `paralizer help` / `storage help`
 runStorageCommand(args: string[], deps: StorageCliDeps): Promise<number>    // args after "storage"; returns exit code, never throws for user errors
 createDefaultStorageDeps(): StorageCliDeps                                  // built from createStoreServices(); throws if config.json is missing
 
 // store-services.ts
-interface StoreServices { registry: StoreRegistry; projectManager: ProjectManager; artifacts: WorkspaceArtifactsOrchestrator;
-    storeOrchestrator: StoreOrchestrator; materializeOrchestrator: StoreMaterializeOrchestrator }
-createStoreServices(): StoreServices   // loads config, builds StoreRegistry with configPath = getConfigPath(), plus both store orchestrators
+interface CoreServices { config: AppConfig; repositoryManager: RepositoryManager; repositoryFileManager: RepositoryFileManager; registry: StoreRegistry;
+    projectManager: ProjectManager; errorLogManager: ErrorLogManager; repositoryInfoSync: RepositoryInfoSyncOrchestrator; artifacts: WorkspaceArtifactsOrchestrator }
+interface StoreServices extends CoreServices { storeOrchestrator: StoreOrchestrator; materializeOrchestrator: StoreMaterializeOrchestrator }
+createCoreServices(): CoreServices     // loads config once, builds StoreRegistry with configPath = getConfigPath(); used by every CLI group; throws if config cannot be loaded; no orchestrators for stores
+createStoreServices(): StoreServices   // createCoreServices() plus both store orchestrators (storage and regenerate only)
 ```
 
 > **Gates:** `connect` and `review` require `--trust` (otherwise the warning and preview are printed, exit `1`; the orchestrator enforces the trust gate itself); `disconnect` requires `--yes` (otherwise it prints the vanished projects and the left-untouched notice, exit `1`; with `--yes` only the registration is removed). `materialize` previews by default; `--apply` applies, with repeatable `--alias <store-repo-id>=<local-id>` and `--accept-suggested`; an invalid alias exits `1`. `edit --description ""` clears the description. `list`/`show` print Id, Name (not unique) and Description and never write; `list` and `materialize` accept `--json`.
 >
 > **Exit codes:** `0` ok, `1` usage error or refused/unknown input, `2` a sync/regeneration step failed.
 >
-> **Shared wiring:** `createDefaultStorageDeps()` and `createDefaultRegenerateDeps()` both use `createStoreServices()`, so store registrations from the CLI are read from and written to `getConfigPath()` (honours `PARALIZER_CONFIG_PATH`).
+> **Shared wiring:** `createDefaultStorageDeps()` and `createDefaultRegenerateDeps()` both use `createStoreServices()`; `createDefaultCustomFilesDeps()`, `createDefaultDirectivesDeps()`, `createDefaultRepoFilesDeps()` and `createDefaultRepoRolesDeps()` take their collaborators from `createCoreServices()` (same return shapes, no store orchestrators built). Store registrations from every CLI group are therefore read from and written to `getConfigPath()` (honours `PARALIZER_CONFIG_PATH`).
 
 ## Regenerate CLI (`src/cli/regenerate.ts`)
 
@@ -2054,8 +2108,7 @@ function registerStoreRoutes(
     storeOrchestrator: StoreOrchestrator,
     materializeOrchestrator: StoreMaterializeOrchestrator,
     registry: StoreRegistry,
-    _errorLogManager: ErrorLogManager,   // currently unused (reserved)
-): void  // /api/stores/* — see rest-api.md
+): void  // /api/stores/*; PUT /:id accepts trustAcknowledged and answers StoreTrustRequiredError as 400 { error, trustWarning, preview } — see rest-api.md
 function stopServer(): Promise<void>
 ```
 
@@ -2160,10 +2213,13 @@ function sendError(res: ServerResponse, status: number, message: string): void
 function extractParams(pattern: string, url: string): Record<string, string> | null
 function isPlainObject(value: unknown): value is Record<string, unknown>
 function errorStatus(err: unknown, fallback: number): number   // NotFoundError -> 404, any ConflictError -> 409, else fallback
+function readObjectBody(req: IncomingMessage, res: ServerResponse): Promise<Record<string, unknown> | undefined>  // sends 400 and returns undefined on failure
 function readStringField(req: IncomingMessage, res: ServerResponse, field: string): Promise<string | undefined>  // sends 400 and returns undefined on failure
 ```
 
-> **`readStringField()`:** reads a JSON object body with one required string field. Invalid JSON -> 400 with the parser message; non-object body -> 400 `Request body must be a JSON object.`; missing/non-string field -> 400 `Missing required field: <field> (string).`. Shared by the project and workspace directive/role routes (the former route-local copies and `readDirectiveText` no longer exist).
+> **`readObjectBody()`:** the single entry point for parsing a JSON object request body. Invalid JSON (or an over-limit body) -> 400 with the parser message; array/scalar/`null` body -> 400 `Request body must be a JSON object.`. The caller returns immediately on `undefined` and validates its own fields afterwards, so each route keeps its own 400 messages. Adopted by every route that reads an object body (the former private copies in `routes/stores.ts` and `routes/repository-info-sync.ts`, and the inline `parseJsonBody()` + `isPlainObject()` blocks, are gone).
+
+> **`readStringField()`:** built on `readObjectBody()`; reads a JSON object body with one required string field. Invalid JSON -> 400 with the parser message; non-object body -> 400 `Request body must be a JSON object.`; missing/non-string field -> 400 `Missing required field: <field> (string).`. Shared by the project and workspace directive/role routes (the former route-local copies and `readDirectiveText` no longer exist).
 
 ### Route Registration Functions (`routes/`)
 
@@ -2185,6 +2241,7 @@ function registerProjectRoutes(
     workspaceArtifacts: WorkspaceArtifactsOrchestrator,
     repositoryOrchestrator: RepositoryOrchestrator,  // consulted by DELETE /:id/repositories/:repoId (removeRepositoryFromProject()), which also deletes clone folders from every workspace and emits the unlink-repository audit entry
     errorLogManager: ErrorLogManager,
+    storeOrchestrator: StoreOrchestrator,  // PUT /:id/store calls moveProject() (writes the move-project audit entry)
 ): void
 
 // workspaces.ts

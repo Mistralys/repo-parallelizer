@@ -55,9 +55,15 @@ The in-memory `GitCredentialEntry[]` returned by `parseGitCredentials()` therefo
 
 Repository and store descriptions share one rule, `normalizeDescription()` in `src/utils/description.ts`: trimmed, capped at 500 characters (`MAX_REPOSITORY_DESCRIPTION_LENGTH` / `MAX_STORE_DESCRIPTION_LENGTH`), empty means absent, non-string rejected. Do not re-implement it per entity. Duplicate descriptions/store names are allowed.
 
+### Project and Workspace Length Caps
+
+Project and workspace free text is capped in `src/config/config.constants.ts`: `MAX_PROJECT_NAME_LENGTH` (200), `MAX_PROJECT_DESCRIPTION_LENGTH` (2000), `MAX_WORKSPACE_DESCRIPTION_LENGTH` (2000); a store holds at most `STORE_MAX_PROJECTS` (1000, `store-project-file.ts`) projects. Caps are enforced at every write entry (`ProjectManager.create/update`, `WorkspaceManager.create/update`), in `serialiseProject()` and in the store parser, so a project cannot be created locally and then vanish after a move into a store. Writes use `assertMaxLength()` (length only, **no trimming**) rather than `normalizeDescription()`, because trimming would change persisted bytes; accepted values are stored untrimmed. A project `Name` blank after trimming is rejected. Default-store data is not re-validated on read. A store marker `Name` whose trimmed length is 0 is invalid.
+
 ### Folder Store Write Funnel
 
-All mutations of a folder store tree go through `FolderProjectStore`'s `write()`, `remove()`, `rename()` and `writeMarker()` — never write under `.workspace/` directly (M3 seam). The store registry must always pass the `locations` (`storageFolder`/`projectsFolder`) constructor argument: when omitted, the store-root overlap (`path-conflict`) check is silently skipped. Hostile-content tests build store directories by hand, not through the serialiser.
+All mutations of a folder store tree go through `FolderProjectStore`'s `write()`, `remove()`, `rename()` and `writeMarker()` — never write under `.workspace/` directly (M3 seam). The `locations` (`storageFolder`/`projectsFolder`) constructor argument is required, so the store-root overlap (`path-conflict`) check cannot be skipped; every construction (registry, orchestrator, tests) passes it. Hostile-content tests build store directories by hand, not through the serialiser.
+
+**Accepted risk (L-6) — check-to-use race.** Symlink and path checks on a store tree (for example the `.workspace` folder and marker file checks) run before the read or write that uses the path, so a local attacker could swap a path component in between. This is accepted: an attacker with write access to the store folder already controls its content, and Node has no portable `openat`/`O_NOFOLLOW` per path component to close the window. Revisit this when M3 builds on the write funnel above, since it is the single place a hardened open could be added.
 
 ### Store Registrations (`config.json` `stores`)
 
@@ -67,9 +73,15 @@ All mutations of a folder store tree go through `FolderProjectStore`'s `write()`
 
 `StoreOrchestrator.connectStore()` is the server-side trust gate: without `trustAcknowledged === true` it throws a plain `Error` (map to HTTP 400); ID/path conflicts throw `StoreConflictError` (409); default-store edit/disconnect throws `StoreReadOnlyError`. The orchestrator does not check that store paths are absolute — the route layer (WP-019) must reject relative paths and non-boolean `trustAcknowledged` values before calling it. Audit entries use `Source: 'store-audit'`.
 
+**Re-point requires trust.** `editStore({ path })` that resolves to a different folder throws `StoreTrustRequiredError` unless `trustAcknowledged === true` (strict), enforced in the orchestrator before any write, because a re-point imports content like a connect. Callers that do not forward the flag fail closed. **Refusals are signalled only by `StoreTrustRequiredError` and never pre-checked:** REST (`PUT /api/stores/:id`) and the CLI (`storage edit --path`, which needs `--trust`) pass `trustAcknowledged` through unchanged and translate the typed error into their own output; neither compares paths itself, because only the orchestrator knows whether a path is a real re-point (an unchanged `path` succeeds without trust). **Auto-executing paths are flagged, not rejected:** `isAutoExecutingConfigPath()` / `AUTO_EXECUTING_CONFIG_PATHS` (`store-trust.ts`) mark preview custom files such as `.vscode/tasks.json` or `.mcp.json` with `autoExecuting`; the list is a heuristic aid, not a security boundary, and the trust warning plus acknowledgement remain the gate. `moveProject` is audited as `move-project`, keyed to the target store with the source store in the details.
+
 ### CLI Store Registries and `PARALIZER_CONFIG_PATH`
 
-CLI code that needs store-aware behaviour must obtain its registry through `createStoreServices()` (`src/cli/store-services.ts`), which passes `getConfigPath()` to `StoreRegistry`; `storage` and `regenerate` do this. Known gap: `custom-files`, `directives`, `repo-files` and `repo-roles` still construct `ProjectManager` without a shared `configPath` registry, so they ignore `PARALIZER_CONFIG_PATH` for store registrations. `storage connect`/`review` (`--trust`) and `disconnect` (`--yes`) print the preview/notice and exit `1` without the flag; the preview echoes untrusted store content to the terminal without stripping control characters.
+Every CLI group obtains its collaborators from the shared graph in `src/cli/store-services.ts`: `createCoreServices()` (config loaded once; `StoreRegistry` built with `configPath: getConfigPath()`, so `PARALIZER_CONFIG_PATH` is honoured; managers, error log, artefact orchestrator) for all groups, and `createStoreServices()` (the core graph plus the two store orchestrators) for `storage` and `regenerate`. Do not construct a `ProjectManager` or `StoreRegistry` separately in a CLI group; take it from `createCoreServices()`. Constructors in this graph must stay side-effect free (the only I/O is `loadConfig()`). `storage connect`/`review` (`--trust`) and `disconnect` (`--yes`) print the preview/notice and exit `1` without the flag; the preview echoes untrusted store content, which reaches the terminal only through the escaping sink described in "Storage CLI Output Sink (terminal-safe)" below. `storage materialize` and `regenerate --store` exit non-zero with the same message when the store is unavailable.
+
+### Storage CLI Output Sink (terminal-safe)
+
+`runStorageCommand` wraps the injected writers once before dispatch: `out` and `err` go through `toTerminalSafe()` (`src/utils/terminal-text.ts`), and an internal `writeJson` goes through `toJsonTerminalSafe()`. Handlers receive that wrapped `StorageIo`, never the raw `StorageCliDeps`, and the top-level `catch` writes through the wrapped `err`. New output lines in `src/cli/storage.ts` must write through `deps.out`/`deps.err`, and JSON output through `deps.writeJson` (lossless: it parses to the identical value). Formatters stay pure. LF is kept on purpose, as an accepted limit: the sink receives joined multi-line text, and an unescaped LF can only split a line because CR and ESC are escaped. `custom-files show` and `repo-files show` print file content raw and are out of scope.
 
 ### Host/Credential Coherence (`PUT /api/repositories/:id/credential`)
 
@@ -225,6 +237,10 @@ The `gui/public/css/vendor/` directory contains CSS files copied from `node_modu
 ## Request Body Limit
 
 `parseJsonBody()` enforces a **1 MB** request body size limit.
+
+### Object Body Parsing Convention
+
+A route that reads a JSON object body must call `readObjectBody(req, res)` from `src/server/requestUtils.ts` and return immediately when it yields `undefined` (the helper has already sent the 400). Do not write an inline `parseJsonBody()` + `isPlainObject()` pair. Validate individual fields after the helper returns, keeping the route's own 400 messages; use `readStringField()` for the one-required-string-field case. `isPlainObject()` remains for validating nested values, not the body itself.
 
 ## Timeout Constants
 

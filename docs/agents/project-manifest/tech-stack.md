@@ -57,7 +57,7 @@ The web GUI uses `color-mix()` (CSS Color Level 5) in `gui/public/css/styles.css
 The backend follows a strict layered architecture, bottom to top:
 
 1. **Storage** (`src/storage/`) — JSON file I/O primitives.
-2. **Models** (`src/models/`) — Stateless CRUD managers (Repository, Project, Workspace). Each re-reads from disk on every call.
+2. **Models** (`src/models/`) — Stateless CRUD managers (Repository, Project, Workspace). Each re-reads from disk on every call. Project store backends live in `src/models/store/` (store registry, default and folder backends, marker/project-file parser, local state).
 3. **Error Log** (`src/error-log/`) — Stateless, bounded error log manager (`ErrorLogManager`). Persists runtime faults and warnings to `error-log.json` with FIFO eviction at 500 entries.
 4. **Git** (`src/git/`) — Stateless functions wrapping Git CLI subprocess calls.
 5. **Orchestration** (`src/orchestration/`) — Composes models + git for high-level multi-step operations (clone, branch switch, workspace creation).
