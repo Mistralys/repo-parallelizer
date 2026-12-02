@@ -8,7 +8,9 @@ _SOURCE: Git types and CLI wrapper functions_
         └── git-branch.ts
         └── git-cli.ts
         └── git-clone.ts
+        └── git-commit.ts
         └── git-credentials.ts
+        └── git-remote.ts
         └── git-status.ts
         └── git.types.ts
 
@@ -220,6 +222,7 @@ export function fetchRemote(repoPath: string, remote?: string, timeoutMs?: numbe
 ```ts
 import { spawn } from 'node:child_process';
 import type { GitResult, RunGitOptions } from './git.types.js';
+import { stripEmbeddedCredentials } from './git-credentials.js';
 
 /**
  * Spawns a git sub-process and collects its output.
@@ -362,7 +365,11 @@ export function runGit(args: string[], cwd?: string, options?: RunGitOptions): P
  *
  * Throws an `Error` when the process exits with a non-zero code. The error
  * message includes the exit code and the trimmed stderr output to aid
- * diagnosis.
+ * diagnosis. `stderr` is passed through {@link stripEmbeddedCredentials}
+ * before being embedded in the error message so that an authenticated URL
+ * echoed back by git (e.g. in a "repository not found" message) never leaks
+ * a credential token into a thrown error, a log, or a UI surface that
+ * displays caught errors.
  *
  * @param args - Git arguments.
  * @param cwd  - Working directory for the spawned process.
@@ -371,7 +378,7 @@ export async function runGitOrThrow(args: string[], cwd?: string): Promise<strin
     const result = await runGit(args, cwd);
     if (result.exitCode !== 0) {
         throw new Error(
-            `git ${args[0] ?? '(unknown)'} failed (exit ${result.exitCode}):\n${result.stderr.trim()}`,
+            `git ${args[0] ?? '(unknown)'} failed (exit ${result.exitCode}):\n${stripEmbeddedCredentials(result.stderr.trim())}`,
         );
     }
     return result.stdout.trim();
@@ -383,6 +390,15 @@ export async function runGitOrThrow(args: string[], cwd?: string): Promise<strin
 ```ts
 import { runGit } from './git-cli.js';
 import type { CloneOptions, GitResult } from './git.types.js';
+
+/**
+ * Substring that appears in a server's error response when it does not
+ * support partial-clone filtering (`uploadpack.allowFilter` is unset or the
+ * server is too old). Callers that request `CloneOptions.filter` should check
+ * for this substring in a failed clone's `stderr` and retry without the
+ * filter rather than surfacing a confusing low-level git error.
+ */
+export const FILTER_UNSUPPORTED_WARNING = 'filtering not recognized by server';
 
 /**
  * Allowlist of URL prefixes/schemes that are safe to pass to `git clone`.
@@ -405,7 +421,7 @@ const ALLOWED_URL_PREFIXES: readonly string[] = [
 /**
  * Returns true when the given URL/path is safe to pass to `git clone`.
  */
-function isAllowedUrl(url: string): boolean {
+export function isAllowedCloneUrl(url: string): boolean {
     if (!url || url.trim().length === 0) return false;
     return ALLOWED_URL_PREFIXES.some((prefix) => url.startsWith(prefix));
 }
@@ -432,7 +448,7 @@ export function cloneRepository(
     destination: string,
     options: CloneOptions = {},
 ): Promise<GitResult> {
-    if (!isAllowedUrl(url)) {
+    if (!isAllowedCloneUrl(url)) {
         return Promise.resolve({
             exitCode: 128,
             stdout: '',
@@ -461,9 +477,317 @@ export function cloneRepository(
         args.push('--bare');
     }
 
+    if (options.filter !== undefined) {
+        args.push(`--filter=${options.filter}`);
+    }
+
+    if (options.noCheckout === true) {
+        args.push('--no-checkout');
+    }
+
     args.push(url, destination);
 
     return runGit(args, undefined, options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : undefined);
+}
+
+/**
+ * Configures cone-mode sparse-checkout for a repository, restricting the
+ * working tree to the given top-level paths.
+ *
+ * Typically used after a `cloneRepository()` call made with
+ * `noCheckout: true`, so that only the desired paths are ever written to
+ * disk. Each path is validated against a `-`-prefix guard before being
+ * passed to git, since a `-`-prefixed value would otherwise be
+ * misinterpreted as a flag by `git sparse-checkout set`.
+ *
+ * @param repoPath - Absolute path to the local repository.
+ * @param paths    - Top-level paths (relative to the repository root) to
+ *                   include in the sparse working tree.
+ * @returns A `GitResult`; the promise resolves rather than throws for a
+ *   rejected (`-`-prefixed) path, mirroring the validation-failure pattern
+ *   used by `createBranch()`/`switchBranch()` in `git-branch.ts`.
+ */
+export function setSparseCheckout(repoPath: string, paths: string[]): Promise<GitResult> {
+    const invalidPath = paths.find((p) => p.startsWith('-'));
+    if (invalidPath !== undefined) {
+        return Promise.resolve({
+            exitCode: 128,
+            stdout: '',
+            stderr: `fatal: sparse-checkout path must not start with '-': '${invalidPath}'`,
+        });
+    }
+
+    return runGit(['sparse-checkout', 'set', '--cone', '--', ...paths], repoPath);
+}
+
+```
+###  Path: `/src/git/git-commit.ts`
+
+```ts
+import { runGit } from './git-cli.js';
+import type { GitResult, PathStatusEntry } from './git.types.js';
+
+/**
+ * Commit author identity passed to `commitPaths()`.
+ *
+ * Both fields are written as `-c user.name=<name>`/`-c user.email=<email>`
+ * config overrides for the single `commit` invocation only — the
+ * repository's persisted `user.name`/`user.email` config is never modified.
+ */
+export interface CommitIdentity {
+    /** Author/committer display name. */
+    name: string;
+    /** Author/committer email address. */
+    email: string;
+}
+
+/**
+ * Returns a `GitResult` describing a rejected argument, in the same shape
+ * used by `createBranch()`/`switchBranch()` in `git-branch.ts`.
+ */
+function invalidArgResult(message: string): GitResult {
+    return { exitCode: 128, stdout: '', stderr: `fatal: ${message}` };
+}
+
+/**
+ * Validates a commit-identity field (`name` or `email`): must be non-empty,
+ * must not contain a newline (which would otherwise terminate the `-c`
+ * config assignment early and let the remainder be interpreted as a
+ * separate git argument), and must not start with `-` (flag-injection
+ * guard).
+ */
+function isValidIdentityValue(value: string): boolean {
+    if (!value) return false;
+    if (value.includes('\n')) return false;
+    if (value.startsWith('-')) return false;
+    return true;
+}
+
+/**
+ * Queries the working-tree status scoped to a single pathspec via
+ * `git status --porcelain -- <pathspec>`.
+ *
+ * Unlike `getGitStatus()` in `git-status.ts` (which reports the whole
+ * working tree), this only ever inspects files matched by `pathspec` —
+ * intended for callers that manage a narrow, well-known set of files (e.g.
+ * the `.workspace/info.json` sync artifact) and must not be influenced by
+ * unrelated changes elsewhere in the repository.
+ *
+ * @param repoPath - Absolute path to the local repository.
+ * @param pathspec - A git pathspec (e.g. a single file or directory path),
+ *                   passed to git after a literal `--` separator so it is
+ *                   never interpreted as a flag.
+ * @returns The parsed status entries, or an empty array when the underlying
+ *   git command fails (e.g. `repoPath` is not a git repository).
+ */
+export async function getPathStatus(repoPath: string, pathspec: string): Promise<PathStatusEntry[]> {
+    const result = await runGit(['status', '--porcelain', '--', pathspec], repoPath);
+    if (result.exitCode !== 0) {
+        return [];
+    }
+
+    return result.stdout
+        .split('\n')
+        .filter((line) => line.length > 0)
+        .map((line) => ({
+            code: line.slice(0, 2),
+            path: line.slice(3),
+        }));
+}
+
+/**
+ * Stages all changes (additions, modifications, deletions) scoped to a
+ * single pathspec via `git add -A -- <pathspec>`.
+ *
+ * @param repoPath - Absolute path to the local repository.
+ * @param pathspec - A git pathspec, passed after a literal `--` separator.
+ */
+export function stagePaths(repoPath: string, pathspec: string): Promise<GitResult> {
+    return runGit(['add', '-A', '--', pathspec], repoPath);
+}
+
+/**
+ * Commits already-staged changes scoped to a single pathspec, using a
+ * one-off author/committer identity.
+ *
+ * Runs `git -c user.name=<name> -c user.email=<email> commit -m <message> --
+ * <pathspec>`. The identity is supplied purely as config overrides for this
+ * single invocation and never written to the repository's persisted
+ * `user.name`/`user.email` config.
+ *
+ * @param repoPath - Absolute path to the local repository.
+ * @param pathspec - A git pathspec restricting the commit to matching paths,
+ *                   passed after a literal `--` separator.
+ * @param message  - The commit message. Rejected (without invoking git) when
+ *                   empty or whitespace-only.
+ * @param identity - The one-off author/committer identity. Rejected
+ *                   (without invoking git) when either field is empty,
+ *                   contains a newline, or starts with `-`.
+ */
+export function commitPaths(
+    repoPath: string,
+    pathspec: string,
+    message: string,
+    identity: CommitIdentity,
+): Promise<GitResult> {
+    if (!message || message.trim().length === 0) {
+        return Promise.resolve(invalidArgResult('commit message must not be empty'));
+    }
+
+    if (!isValidIdentityValue(identity.name)) {
+        return Promise.resolve(invalidArgResult(`invalid commit identity name: '${identity.name}'`));
+    }
+
+    if (!isValidIdentityValue(identity.email)) {
+        return Promise.resolve(invalidArgResult(`invalid commit identity email: '${identity.email}'`));
+    }
+
+    return runGit(
+        [
+            '-c', `user.name=${identity.name}`,
+            '-c', `user.email=${identity.email}`,
+            'commit', '-m', message, '--', pathspec,
+        ],
+        repoPath,
+    );
+}
+
+/**
+ * Reads the staged (index) file mode for every path matching `pathspec`, via
+ * `git ls-files -s -z -- <pathspec>` (Milestone 2 — the executable bit
+ * fix-up `commitAndPush()` runs before committing).
+ *
+ * Each `ls-files -s` record is `<mode> <sha1> <stage>\t<path>`, NUL-separated
+ * by `-z` so a path containing any character (including a newline) is parsed
+ * unambiguously. `mode` is the raw octal string git reports (e.g. `100644`
+ * or `100755`).
+ *
+ * @param repoPath - Absolute path to the local repository.
+ * @param pathspec - A git pathspec, passed after a literal `--` separator.
+ *                   A `pathspec` starting with `-` is rejected without
+ *                   spawning git, resolving to an empty map (mirroring
+ *                   `getPathStatus()`'s "empty on failure" contract, since
+ *                   this function has no `GitResult` to report through).
+ */
+export async function getIndexModes(repoPath: string, pathspec: string): Promise<Map<string, string>> {
+    const modes = new Map<string, string>();
+    if (pathspec.startsWith('-')) {
+        return modes;
+    }
+
+    const result = await runGit(['ls-files', '-s', '-z', '--', pathspec], repoPath);
+    if (result.exitCode !== 0) {
+        return modes;
+    }
+
+    for (const record of result.stdout.split('\0')) {
+        if (record.length === 0) continue;
+        const tabIndex = record.indexOf('\t');
+        if (tabIndex === -1) continue;
+        const mode = record.slice(0, tabIndex).split(' ')[0];
+        const recordPath = record.slice(tabIndex + 1);
+        if (mode) {
+            modes.set(recordPath, mode);
+        }
+    }
+
+    return modes;
+}
+
+/**
+ * Sets or clears the POSIX executable bit on already-staged paths via
+ * `git update-index --chmod=(+|-)x -- <paths...>`, an index-only change that
+ * survives into the next commit of that index regardless of the working
+ * tree's actual file mode or `core.filemode` — the only cross-platform way
+ * to commit the executable bit (Milestone 2, decision 8).
+ *
+ * @param repoPath   - Absolute path to the local repository.
+ * @param paths      - Paths to update, passed after a literal `--` separator.
+ *                     Resolves with no-op success (`exitCode: 0`) when empty,
+ *                     without spawning git.
+ * @param executable - `true` to set the executable bit, `false` to clear it.
+ * @returns A rejected (`exitCode: 128`, `fatal: ...`) result without
+ *   spawning git when any path starts with `-` (flag-injection guard,
+ *   mirroring `setSparseCheckout()` in `git-clone.ts`).
+ */
+export function setIndexExecutable(repoPath: string, paths: readonly string[], executable: boolean): Promise<GitResult> {
+    if (paths.length === 0) {
+        return Promise.resolve({ exitCode: 0, stdout: '', stderr: '' });
+    }
+
+    const invalidPath = paths.find((p) => p.startsWith('-'));
+    if (invalidPath !== undefined) {
+        return Promise.resolve(invalidArgResult(`path must not start with '-': '${invalidPath}'`));
+    }
+
+    const chmodFlag = executable ? '--chmod=+x' : '--chmod=-x';
+    return runGit(['update-index', chmodFlag, '--', ...paths], repoPath);
+}
+
+/**
+ * Lists every path currently staged in the index, via
+ * `git diff --cached --name-only -z`. Used by `commitAndPush()` (Milestone 2)
+ * to confirm nothing outside `.workspace/` is staged before committing the
+ * index directly (see {@link commitStaged}).
+ *
+ * @param repoPath - Absolute path to the local repository.
+ * @returns The staged paths, or an empty array when the underlying git
+ *   command fails.
+ */
+export async function getStagedPaths(repoPath: string): Promise<string[]> {
+    const result = await runGit(['diff', '--cached', '--name-only', '-z'], repoPath);
+    if (result.exitCode !== 0) {
+        return [];
+    }
+
+    return result.stdout.split('\0').filter((p) => p.length > 0);
+}
+
+/**
+ * Commits whatever is currently staged, using a one-off author/committer
+ * identity, with no pathspec — unlike {@link commitPaths}, which scopes the
+ * commit to a pathspec but, by rebuilding the listed entries from the
+ * working tree, discards an index-only `--chmod` change under
+ * `core.filemode=false` (Milestone 2, decision 8). Committing the staged
+ * index directly preserves it.
+ *
+ * Runs `git -c user.name=<name> -c user.email=<email> commit -m <message>`.
+ * The identity is supplied purely as config overrides for this single
+ * invocation and never written to the repository's persisted
+ * `user.name`/`user.email` config.
+ *
+ * @param repoPath - Absolute path to the local repository.
+ * @param message  - The commit message. Rejected (without invoking git) when
+ *                   empty or whitespace-only.
+ * @param identity - The one-off author/committer identity. Rejected
+ *                   (without invoking git) when either field is empty,
+ *                   contains a newline, or starts with `-`.
+ */
+export function commitStaged(
+    repoPath: string,
+    message: string,
+    identity: CommitIdentity,
+): Promise<GitResult> {
+    if (!message || message.trim().length === 0) {
+        return Promise.resolve(invalidArgResult('commit message must not be empty'));
+    }
+
+    if (!isValidIdentityValue(identity.name)) {
+        return Promise.resolve(invalidArgResult(`invalid commit identity name: '${identity.name}'`));
+    }
+
+    if (!isValidIdentityValue(identity.email)) {
+        return Promise.resolve(invalidArgResult(`invalid commit identity email: '${identity.email}'`));
+    }
+
+    return runGit(
+        [
+            '-c', `user.name=${identity.name}`,
+            '-c', `user.email=${identity.email}`,
+            'commit', '-m', message,
+        ],
+        repoPath,
+    );
 }
 
 ```
@@ -657,6 +981,273 @@ export function stripEmbeddedCredentials(input: string): string {
 }
 
 ```
+###  Path: `/src/git/git-remote.ts`
+
+```ts
+import { runGit } from './git-cli.js';
+import { stripEmbeddedCredentials } from './git-credentials.js';
+import type { GitResult } from './git.types.js';
+
+/**
+ * Pattern a branch or ref name must match before being interpolated into a
+ * git refspec or passed as a positional ref argument.
+ *
+ * Deliberately conservative: letters, digits, `.`, `_`, `/`, and `-` only.
+ * A leading `-` and any `..` segment are rejected separately (see
+ * {@link isValidRefName}) since both are meaningful to git (flag injection
+ * and parent-traversal in a ref path, respectively) and are technically
+ * matched by the character class above.
+ */
+const SAFE_REFNAME_PATTERN = /^[A-Za-z0-9._/-]+$/;
+
+/**
+ * Validates a branch or ref name against {@link SAFE_REFNAME_PATTERN}, and
+ * additionally rejects a leading `-` (flag-injection guard, consistent with
+ * `createBranch()`/`switchBranch()` in `git-branch.ts`) and any `..` segment
+ * (ref path traversal guard).
+ *
+ * @param name - The branch or ref name to validate.
+ */
+function isValidRefName(name: string): boolean {
+    if (!name) return false;
+    if (name.startsWith('-')) return false;
+    if (name.includes('..')) return false;
+    return SAFE_REFNAME_PATTERN.test(name);
+}
+
+/**
+ * Returns a `GitResult` describing a rejected branch/ref argument, in the
+ * same shape used by `createBranch()`/`switchBranch()` in `git-branch.ts`.
+ *
+ * @param label - The argument name being rejected (for the error message).
+ * @param value - The rejected value.
+ */
+function invalidRefResult(label: string, value: string): GitResult {
+    return {
+        exitCode: 128,
+        stdout: '',
+        stderr: `fatal: '${value}' is not a valid ${label}`,
+    };
+}
+
+/**
+ * Reads the configured URL for a remote.
+ *
+ * @param repoPath - Absolute path to the local repository.
+ * @param remote   - Remote name. Defaults to `"origin"`.
+ * @returns The trimmed remote URL, or `null` when the remote does not exist
+ *   or the command otherwise fails.
+ */
+export async function getRemoteUrl(repoPath: string, remote: string = 'origin'): Promise<string | null> {
+    const result = await runGit(['remote', 'get-url', remote], repoPath);
+    if (result.exitCode !== 0) return null;
+    return result.stdout.trim();
+}
+
+/**
+ * Sets (or replaces) the URL configured for a remote.
+ *
+ * **SECURITY:** When `url` embeds a credential token (see
+ * `injectCredentialToken()` in `git-credentials.ts`), the token is written to
+ * the repository's local git config (`.git/config`) on disk for as long as
+ * the URL remains set. Callers that use this to temporarily inject a
+ * credential for a single fetch/push must restore the plain URL afterwards
+ * (e.g. via a second `setRemoteUrl()` call) rather than leaving the
+ * authenticated URL configured indefinitely.
+ *
+ * @param repoPath - Absolute path to the local repository.
+ * @param url      - The URL to configure for the remote.
+ * @param remote   - Remote name. Defaults to `"origin"`.
+ */
+export function setRemoteUrl(repoPath: string, url: string, remote: string = 'origin'): Promise<GitResult> {
+    return runGit(['remote', 'set-url', remote, url], repoPath);
+}
+
+/**
+ * Fetches a single branch from `origin` via an explicit refspec, rather than
+ * the default "fetch everything configured" behavior of `fetchRemote()` in
+ * `git-branch.ts`.
+ *
+ * Used together with `setRemoteUrl()`: the caller temporarily points `origin`
+ * at an authenticated URL, calls `fetchBranch()`, then restores the plain URL.
+ *
+ * @param repoPath - Absolute path to the local repository.
+ * @param branch   - Branch name to fetch (validated against the safe refname
+ *                   pattern; an invalid name resolves with `exitCode: 128`
+ *                   rather than being passed to git).
+ * @param options  - Optional partial-clone `filter` and `timeoutMs`.
+ */
+export function fetchBranch(
+    repoPath: string,
+    branch: string,
+    options: { filter?: 'blob:none'; timeoutMs?: number } = {},
+): Promise<GitResult> {
+    if (!isValidRefName(branch)) {
+        return Promise.resolve(invalidRefResult('branch name', branch));
+    }
+
+    const args = ['fetch'];
+    if (options.filter !== undefined) {
+        args.push(`--filter=${options.filter}`);
+    }
+    args.push('origin', `+refs/heads/${branch}:refs/remotes/origin/${branch}`);
+
+    return runGit(args, repoPath, options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : undefined);
+}
+
+/**
+ * Pushes the currently checked-out `HEAD` to the given branch on `origin`.
+ *
+ * @param repoPath  - Absolute path to the local repository.
+ * @param branch    - Destination branch name on `origin` (validated against
+ *                    the safe refname pattern).
+ * @param timeoutMs - Optional timeout in milliseconds for the push.
+ */
+export function pushHead(repoPath: string, branch: string, timeoutMs?: number): Promise<GitResult> {
+    if (!isValidRefName(branch)) {
+        return Promise.resolve(invalidRefResult('branch name', branch));
+    }
+
+    return runGit(
+        ['push', 'origin', `HEAD:refs/heads/${branch}`],
+        repoPath,
+        timeoutMs !== undefined ? { timeoutMs } : undefined,
+    );
+}
+
+/**
+ * Fast-forwards the current branch to the remote-tracking ref for `branch`.
+ *
+ * Uses `--ff-only` so the merge fails loudly (non-zero exit code) rather than
+ * creating a merge commit or silently diverging when the histories have
+ * diverged — the caller is expected to treat a non-zero exit code as "a
+ * fast-forward merge is not possible" rather than attempting error recovery
+ * here.
+ *
+ * @param repoPath - Absolute path to the local repository.
+ * @param branch   - Branch name whose remote-tracking ref
+ *                   (`refs/remotes/origin/<branch>`) should be merged in
+ *                   (validated against the safe refname pattern).
+ */
+export function mergeFastForward(repoPath: string, branch: string): Promise<GitResult> {
+    if (!isValidRefName(branch)) {
+        return Promise.resolve(invalidRefResult('branch name', branch));
+    }
+
+    return runGit(['merge', '--ff-only', `refs/remotes/origin/${branch}`], repoPath);
+}
+
+/**
+ * Counts commits by which `HEAD` is ahead of and behind the remote-tracking
+ * ref for `branch`.
+ *
+ * @param repoPath - Absolute path to the local repository.
+ * @param branch   - Branch name whose remote-tracking ref
+ *                   (`refs/remotes/origin/<branch>`) `HEAD` is compared
+ *                   against (validated against the safe refname pattern).
+ * @returns `{ ahead: 0, behind: 0 }` when `branch` fails validation or the
+ *   underlying git command fails (e.g. the remote-tracking ref does not
+ *   exist yet because nothing has been fetched).
+ */
+export async function countAheadBehind(
+    repoPath: string,
+    branch: string,
+): Promise<{ ahead: number; behind: number }> {
+    if (!isValidRefName(branch)) {
+        return { ahead: 0, behind: 0 };
+    }
+
+    const result = await runGit(
+        ['rev-list', '--left-right', '--count', `HEAD...refs/remotes/origin/${branch}`],
+        repoPath,
+    );
+    if (result.exitCode !== 0) {
+        return { ahead: 0, behind: 0 };
+    }
+
+    const [aheadStr, behindStr] = result.stdout.trim().split(/\s+/);
+    return {
+        ahead: parseInt(aheadStr ?? '', 10) || 0,
+        behind: parseInt(behindStr ?? '', 10) || 0,
+    };
+}
+
+/**
+ * Lists paths that differ between two refs (commits, branches, or tags).
+ *
+ * @param repoPath - Absolute path to the local repository.
+ * @param fromRef  - The starting ref (validated against the safe refname
+ *                   pattern — this also accepts a full commit SHA, which
+ *                   matches the same character class).
+ * @param toRef    - The ending ref (same validation as `fromRef`).
+ * @returns The list of changed paths, or an empty array when either ref
+ *   fails validation or the underlying git command fails.
+ */
+export async function changedPathsBetween(
+    repoPath: string,
+    fromRef: string,
+    toRef: string,
+): Promise<string[]> {
+    if (!isValidRefName(fromRef) || !isValidRefName(toRef)) {
+        return [];
+    }
+
+    const result = await runGit(['diff', '--name-only', fromRef, toRef], repoPath);
+    if (result.exitCode !== 0) {
+        return [];
+    }
+
+    return result.stdout.split('\n').filter((line) => line.length > 0);
+}
+
+/**
+ * Normalises a remote URL for comparison: strips embedded credentials,
+ * lowercases the hostname, and drops a trailing `/` and/or `.git` suffix.
+ *
+ * @param url - The URL to normalise.
+ */
+function normalizeRemoteUrl(url: string): string {
+    const stripped = stripEmbeddedCredentials(url).trim();
+
+    try {
+        const parsed = new URL(stripped);
+        const host = parsed.hostname.toLowerCase();
+        const port = parsed.port ? `:${parsed.port}` : '';
+        let pathname = parsed.pathname;
+        if (pathname.endsWith('.git')) pathname = pathname.slice(0, -4);
+        if (pathname.endsWith('/')) pathname = pathname.slice(0, -1);
+        return `${parsed.protocol}//${host}${port}${pathname}`;
+    } catch {
+        // Not parseable as a WHATWG URL — likely an SCP-style SSH URL
+        // (e.g. "git@github.com:org/repo.git"). Lowercase only the host
+        // portion (hostnames are case-insensitive); the path portion after
+        // the colon is left as-is since repository paths can be
+        // case-sensitive on some hosts.
+        let path = stripped;
+        if (path.endsWith('.git')) path = path.slice(0, -4);
+        if (path.endsWith('/')) path = path.slice(0, -1);
+
+        const scpMatch = /^([^@/:]+@)?([^:/]+):(.*)$/.exec(path);
+        if (scpMatch) {
+            const [, userinfo = '', host, rest] = scpMatch;
+            return `${userinfo}${host.toLowerCase()}:${rest}`;
+        }
+        return path.toLowerCase();
+    }
+}
+
+/**
+ * Compares two remote URLs for equivalence, ignoring embedded credentials,
+ * hostname case, and a trailing `/` or `.git` suffix.
+ *
+ * @param a - First URL to compare.
+ * @param b - Second URL to compare.
+ */
+export function remoteUrlsMatch(a: string, b: string): boolean {
+    return normalizeRemoteUrl(a) === normalizeRemoteUrl(b);
+}
+
+```
 ###  Path: `/src/git/git-status.ts`
 
 ```ts
@@ -804,6 +1395,36 @@ export interface CloneOptions {
     bare?: boolean;
     /** Abort the clone if it has not completed within this many milliseconds. */
     timeoutMs?: number;
+    /**
+     * Partial-clone filter, passed through as `--filter=<filter>`.
+     * `'blob:none'` omits all file contents (blobs) from the initial clone,
+     * fetching them lazily on demand. Servers that do not support partial
+     * clone (`uploadpack.allowFilter` unset) reject the request with a
+     * message containing {@link FILTER_UNSUPPORTED_WARNING} from `git-clone.ts`.
+     */
+    filter?: 'blob:none';
+    /**
+     * Skip populating the working tree after clone, passed through as
+     * `--no-checkout`. Used together with sparse-checkout (see
+     * `setSparseCheckout()` in `git-clone.ts`) so only the desired paths are
+     * ever written to disk.
+     */
+    noCheckout?: boolean;
+}
+
+/**
+ * A single entry from `git status --porcelain` output, scoped to a pathspec
+ * via {@link getPathStatus} in `git-commit.ts`.
+ */
+export interface PathStatusEntry {
+    /**
+     * Two-character XY status code (e.g. `"M "`, `"??"`, `"A "`) as emitted
+     * by `git status --porcelain`. See `git-status.ts`'s `CONFLICT_CODES` for
+     * the subset of codes that indicate an unresolved merge conflict.
+     */
+    code: string;
+    /** Path reported for this entry, relative to the repository root. */
+    path: string;
 }
 
 /**
@@ -822,6 +1443,6 @@ export interface RunGitOptions {
 ```
 ---
 **File Statistics**
-- **Size**: 30.6 KB
-- **Lines**: 828
+- **Size**: 54.4 KB
+- **Lines**: 1449
 File: `modules/git/architecture-core.md`

@@ -134,6 +134,53 @@ export const MAX_CREDENTIAL_TOKEN_LENGTH = 500;
  */
 export const MAX_REPOSITORY_DESCRIPTION_LENGTH = 500;
 
+// ---------------------------------------------------------------------------
+// Project stores — per-field maximum lengths
+// ---------------------------------------------------------------------------
+
+/**
+ * Maximum character length for a registered store's `description` field.
+ * Matches {@link MAX_REPOSITORY_DESCRIPTION_LENGTH} so both descriptions are
+ * validated by the same shared rule.
+ */
+export const MAX_STORE_DESCRIPTION_LENGTH = 500;
+
+/**
+ * Maximum character length for a project `Name`. Enforced at every write entry
+ * (manager, `serialiseProject`) and when a store project file is parsed.
+ */
+export const MAX_PROJECT_NAME_LENGTH = 200;
+
+/** Maximum character length for a project `Description`. */
+export const MAX_PROJECT_DESCRIPTION_LENGTH = 2000;
+
+/** Maximum character length for a workspace `Description`. */
+export const MAX_WORKSPACE_DESCRIPTION_LENGTH = 2000;
+
+// ---------------------------------------------------------------------------
+// Repository-info sync — commit identity and message limits
+// ---------------------------------------------------------------------------
+
+/**
+ * Commit author/committer display name used for all automated
+ * `.workspace/info.json` sync commits, passed to `commitPaths()` in
+ * `git-commit.ts` as part of the one-off commit identity.
+ */
+export const INFO_COMMIT_AUTHOR_NAME = 'Paralizer';
+
+/**
+ * Commit author/committer email address used for all automated
+ * `.workspace/info.json` sync commits, passed to `commitPaths()` in
+ * `git-commit.ts` as part of the one-off commit identity.
+ */
+export const INFO_COMMIT_AUTHOR_EMAIL = 'paralizer@mistralys.eu';
+
+/**
+ * Maximum character length for an automated `.workspace/info.json` sync
+ * commit message, guarding against unbounded input reaching `commitPaths()`.
+ */
+export const MAX_INFO_COMMIT_MESSAGE_LENGTH = 500;
+
 ```
 ###  Path: `/src/config/config.ts`
 
@@ -141,8 +188,10 @@ export const MAX_REPOSITORY_DESCRIPTION_LENGTH = 500;
 import { chmodSync } from 'node:fs';
 import { getConfigPath } from '../utils/paths.js';
 import { readJsonFile, writeJsonFile, FileNotFoundError } from '../storage/json-storage.js';
-import type { AppConfig, GitCredentialEntry } from './config.types.js';
-import { toKebabCase } from '../utils/slug.js';
+import * as path from 'node:path';
+import type { AppConfig, GitCredentialEntry, StoreRegistrationConfig } from './config.types.js';
+import { toKebabCase, isValidKebabCase } from '../utils/slug.js';
+import { normalizeDescription } from '../utils/description.js';
 import {
     DEFAULT_NOTES_CARD_HEIGHT,
     DEFAULT_NOTES_COLUMNS,
@@ -160,6 +209,7 @@ import {
     MAX_CREDENTIAL_LABEL_LENGTH,
     MAX_CREDENTIAL_HOST_LENGTH,
     MAX_CREDENTIAL_TOKEN_LENGTH,
+    MAX_STORE_DESCRIPTION_LENGTH,
 } from './config.constants.js';
 
 const REQUIRED_FIELDS: ReadonlyArray<keyof AppConfig> = ['projectsFolder', 'storageFolder'];
@@ -236,6 +286,7 @@ export function loadConfig(configPath?: string): AppConfig {
             MAX_POLLING_INTERVAL_SECONDS,
         ),
         gitCredentials: parseGitCredentials(raw['gitCredentials']),
+        stores: parseStores(raw['stores']),
         webserverUrl: typeof raw['webserverUrl'] === 'string' && raw['webserverUrl'].trim() !== ''
             ? raw['webserverUrl'].trim().replace(/\/+$/, '')
             : undefined,
@@ -447,6 +498,85 @@ function parseGitCredentials(value: unknown): GitCredentialEntry[] | undefined {
     );
 }
 
+/** Reserved store id of the built-in default store. */
+const RESERVED_STORE_ID = 'default';
+
+/**
+ * Validates and normalises the `stores` value from the raw config.
+ *
+ * - `undefined` / `null` → `undefined`.
+ * - Otherwise an array of `{ id, path, description?, git? }` objects.
+ *
+ * Rules: `id` must be kebab-case, not `default`, and unique; `path` must be a
+ * non-empty string and unique after `path.resolve()` normalisation;
+ * `description` is trimmed, capped at `MAX_STORE_DESCRIPTION_LENGTH`, and
+ * dropped when empty (duplicate descriptions/names are allowed); `git`, when
+ * present, must be a plain object and is passed through untouched.
+ *
+ * @throws {Error} `Configuration error: ...` on any structural or validation failure.
+ */
+export function parseStores(value: unknown): StoreRegistrationConfig[] | undefined {
+    if (value === undefined || value === null) {
+        return undefined;
+    }
+    if (!Array.isArray(value)) {
+        throw new Error('Configuration error: "stores" must be an array of store registrations or omitted.');
+    }
+
+    const seenIds = new Set<string>();
+    const seenPaths = new Set<string>();
+    const result: StoreRegistrationConfig[] = [];
+
+    for (let i = 0; i < value.length; i++) {
+        const entry = value[i] as unknown;
+        if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) {
+            throw new Error(`Configuration error: stores[${i}] must be a store object, got ${Array.isArray(entry) ? 'array' : entry === null ? 'null' : typeof entry}.`);
+        }
+        const rec = entry as Record<string, unknown>;
+
+        if (typeof rec['id'] !== 'string' || rec['id'].trim() === '') {
+            throw new Error(`Configuration error: stores[${i}].id must be a non-empty string.`);
+        }
+        const id = rec['id'].trim();
+        if (id === RESERVED_STORE_ID) {
+            throw new Error(`Configuration error: stores[${i}].id "${RESERVED_STORE_ID}" is reserved for the built-in store.`);
+        }
+        if (!isValidKebabCase(id)) {
+            throw new Error(`Configuration error: stores[${i}].id "${id}" must be kebab-case.`);
+        }
+        if (seenIds.has(id)) {
+            throw new Error(`Configuration error: stores contains duplicate id "${id}".`);
+        }
+        seenIds.add(id);
+
+        if (typeof rec['path'] !== 'string' || rec['path'].trim() === '') {
+            throw new Error(`Configuration error: stores[${i}].path must be a non-empty string.`);
+        }
+        const storePath = rec['path'].trim();
+        const normalizedPath = path.resolve(storePath);
+        if (seenPaths.has(normalizedPath)) {
+            throw new Error(`Configuration error: stores[${i}].path duplicates another store's path "${normalizedPath}".`);
+        }
+        seenPaths.add(normalizedPath);
+
+        const parsed: StoreRegistrationConfig = { id, path: storePath };
+
+        let description: string | undefined;
+        try {
+            description = normalizeDescription(rec['description'], MAX_STORE_DESCRIPTION_LENGTH, 'Store');
+        } catch (err) {
+            throw new Error(`Configuration error: stores[${i}].description: ${(err as Error).message}`);
+        }
+        if (description !== undefined) {
+            parsed.description = description;
+        }
+
+        result.push(parsed);
+    }
+
+    return result;
+}
+
 /**
  * Reads `config.json`, sets or removes a single top-level field, and writes the
  * file back via `writeJsonFile()`. All other fields — including `_instructions`
@@ -507,6 +637,21 @@ export interface GitCredentialEntry {
 
     /** Personal Access Token, password, or other credential string. */
     token: string;
+}
+
+/**
+ * A machine-local registration of a folder-based project store, held in the
+ * `stores` list of `config.json`.
+ */
+export interface StoreRegistrationConfig {
+    /** Unique kebab-case store identifier. `default` is reserved for the built-in store. */
+    id: string;
+
+    /** Filesystem path of the store folder. */
+    path: string;
+
+    /** Optional human-readable description (trimmed, at most `MAX_STORE_DESCRIPTION_LENGTH` characters). */
+    description?: string;
 }
 
 /**
@@ -597,11 +742,17 @@ export interface AppConfig {
      * `console.warn` warning — no clamping is performed.
      */
     notesColumns: number;
+
+    /**
+     * Registered folder stores (machine-local). Absent when none are configured.
+     * Validated by `parseStores()`.
+     */
+    stores?: StoreRegistrationConfig[];
 }
 
 ```
 ---
 **File Statistics**
-- **Size**: 21.22 KB
-- **Lines**: 608
+- **Size**: 27.14 KB
+- **Lines**: 759
 File: `modules/config/architecture-core.md`

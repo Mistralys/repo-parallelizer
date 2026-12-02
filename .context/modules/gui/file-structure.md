@@ -12,30 +12,54 @@
             └── __tests__/
                 ├── dashboard.test.mjs
                 ├── normalise.test.mjs
+                ├── styles.info-sync.test.mjs
                 ├── test-setup.mjs
             └── api.config.test.mjs
+            └── api.directives.test.mjs
             └── api.errorLog.test.mjs
+            └── api.infoSync.test.mjs
             └── api.js
+            └── api.repositoryFiles.test.mjs
+            └── api.stores.test.mjs
             └── api.workspaces.launch.test.mjs
             └── app.js
             └── components/
                 ├── branch-quick-switch.js
                 ├── confirm-dialog.js
                 ├── confirm-dialog.test.mjs
+                ├── directive-list-editor.js
+                ├── directive-list-editor.test.mjs
+                ├── file-definition-editor.js
+                ├── file-definition-editor.test.mjs
                 ├── form-helpers.js
+                ├── health-alert.js
+                ├── health-alert.test.mjs
+                ├── info-commit-dialog.js
+                ├── info-commit-dialog.test.mjs
                 ├── modal-shell.js
                 ├── modal-shell.test.mjs
                 ├── nav-badge.js
                 ├── repo-status-cells.js
                 ├── repo-status-cells.test.mjs
+                ├── repository-info-import-modal.js
+                ├── repository-info-import-modal.test.mjs
                 ├── repository-modal.js
                 ├── repository-modal.test.mjs
                 ├── status-badge.js
+                ├── store-connect-dialog.js
+                ├── store-connect-dialog.test.mjs
+                ├── store-form-dialog.js
+                ├── store-form-dialog.test.mjs
+                ├── store-materialize-dialog.js
+                ├── store-materialize-dialog.test.mjs
+                ├── store-trust-warning.js
+                ├── store-trust-warning.test.mjs
                 ├── theme-toggle.js
                 ├── toast.js
             └── router.js
             └── utils/
                 ├── constants.js
+                ├── constants.test.mjs
                 ├── dom.js
                 ├── nav-highlight.js
                 ├── normalise.js
@@ -49,26 +73,44 @@
                 └── error-log.test.mjs
                 └── notes-collected.js
                 └── notes-collected.test.mjs
+                └── project-custom-files.js
+                └── project-custom-files.test.mjs
+                └── project-detail.delete-store.test.mjs
                 └── project-detail.js
                 └── project-detail.remove-repository.test.mjs
+                └── project-directives.js
+                └── project-directives.test.mjs
+                └── project-repository-roles.js
+                └── project-repository-roles.test.mjs
+                └── project-storage-section.js
+                └── project-storage-section.test.mjs
                 └── repositories.js
                 └── repositories.test.mjs
                 └── repository-detail.js
                 └── repository-detail.test.mjs
+                └── repository-files-section.js
+                └── repository-files-section.test.mjs
+                └── repository-info-sync-section.js
+                └── repository-info-sync-section.test.mjs
+                └── settings-storage.js
+                └── settings-storage.test.mjs
+                └── settings-tab.routes.test.mjs
                 └── settings.js
                 └── settings.test.mjs
                 └── workspace-detail.credential-error.test.mjs
                 └── workspace-detail.description.test.mjs
+                └── workspace-detail.directives.test.mjs
                 └── workspace-detail.index-health.test.mjs
                 └── workspace-detail.js
                 └── workspace-detail.notes.test.mjs
                 └── workspace-detail.open-button.test.mjs
                 └── workspace-detail.terminal-button.test.mjs
                 └── workspace-detail.vscode-button.test.mjs
+                └── workspace-directives.js
 
 ```
 ---
 **File Statistics**
-- **Size**: 2.76 KB
-- **Lines**: 74
+- **Size**: 5.01 KB
+- **Lines**: 117
 File: `modules/gui/file-structure.md`

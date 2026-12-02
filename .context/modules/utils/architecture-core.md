@@ -5,10 +5,84 @@ _SOURCE: Path resolution and slug utility functions_
 // Structure of documents
 └── src/
     └── utils/
+        └── description.ts
+        └── own-property.ts
         └── path-guard.ts
         └── paths.ts
+        └── single-paragraph-text.ts
         └── slug.ts
+        └── terminal-text.ts
         └── version.ts
+
+```
+###  Path: `/src/utils/description.ts`
+
+```ts
+/**
+ * Shared description rule used for repository and store descriptions.
+ *
+ * Trims the value and validates it against `maxLength`.
+ *
+ * @param value     Candidate description. `undefined`/`null` mean "absent".
+ * @param maxLength Maximum allowed length of the trimmed value (inclusive).
+ * @param label     Subject name used in the error message (e.g. `Repository`).
+ *
+ * @returns The trimmed description, or `undefined` when absent or empty after
+ *          trimming — callers use this to decide whether to persist or delete
+ *          the field.
+ *
+ * @throws {Error} If `value` is not a string, or the trimmed value exceeds `maxLength`.
+ */
+export function normalizeDescription(value: unknown, maxLength: number, label: string): string | undefined {
+    if (value === undefined || value === null) {
+        return undefined;
+    }
+    if (typeof value !== 'string') {
+        throw new Error(`${label} description must be a string.`);
+    }
+    const trimmed = value.trim();
+    assertMaxLength(trimmed, maxLength, `${label} description`);
+    return trimmed === '' ? undefined : trimmed;
+}
+
+/**
+ * Length-only rule shared by every description/name cap. Does not trim: the
+ * value is measured as given, so callers that persist untrimmed values keep
+ * their stored bytes unchanged.
+ *
+ * @param value     String to measure.
+ * @param maxLength Maximum allowed length (inclusive).
+ * @param label     Subject name used in the error message (e.g. `Project name`).
+ *
+ * @throws {Error} If `value.length` exceeds `maxLength`.
+ */
+export function assertMaxLength(value: string, maxLength: number, label: string): void {
+    if (value.length > maxLength) {
+        throw new Error(`${label} exceeds the maximum length of ${maxLength} characters.`);
+    }
+}
+
+```
+###  Path: `/src/utils/own-property.ts`
+
+```ts
+/**
+ * Own-property helpers for records keyed by untrusted strings (e.g. workspace
+ * IDs). Plain `record[key]` and the `in` operator resolve inherited keys such
+ * as `__proto__`, `constructor` and `toString`; these helpers only ever see
+ * the record's own keys, and work on prototype-free objects and on records
+ * that shadow `hasOwnProperty` with an own key.
+ */
+
+/** Whether `key` is an own property of `record`. */
+export function hasOwnKey(record: object, key: string): boolean {
+    return Object.prototype.hasOwnProperty.call(record, key);
+}
+
+/** Returns the own value stored under `key`, or `undefined` when `key` is not an own property. */
+export function getOwn<T>(record: Record<string, T>, key: string): T | undefined {
+    return hasOwnKey(record, key) ? record[key] : undefined;
+}
 
 ```
 ###  Path: `/src/utils/path-guard.ts`
@@ -30,6 +104,9 @@ import * as path from 'node:path';
  *   guard chain, protecting generated index-file writes.
  * - `src/orchestration/repository-orchestrator.ts` — `removeRepositoryFromProject()`'s
  *   clone-folder deletion guard.
+ * - `src/orchestration/custom-files.ts` — `writeCustomFiles()` and
+ *   `removeCustomFileCopy()`, via the composite {@link guardedFileTarget} and
+ *   {@link pruneEmptyParents} helpers below.
  */
 
 // ---------------------------------------------------------------------------
@@ -157,6 +234,24 @@ export function escapesRootViaRealpath(targetPath: string, resolvedRoot: string)
 }
 
 /**
+ * True when two paths overlap: they are equal, or one contains the other.
+ * Checked lexically and again after realpath resolution, so an overlap that
+ * only exists through a symlinked parent is found too.
+ *
+ * **Equality counts as overlap.** `pathsOverlap(a, a)` is `true`; callers that
+ * need "strictly nested" must compare for equality themselves.
+ *
+ * @throws {Error} When realpath resolution fails (e.g. a symlink cycle).
+ */
+export function pathsOverlap(a: string, b: string): boolean {
+    const pairs: Array<[string, string]> = [
+        [path.resolve(a), path.resolve(b)],
+        [bestEffortRealpath(path.resolve(a)), bestEffortRealpath(path.resolve(b))],
+    ];
+    return pairs.some(([x, y]) => x === y || isLexicallyContained(x, y) || isLexicallyContained(y, x));
+}
+
+/**
  * Shape check: rejects a target path that already exists on disk as a
  * directory, so a degenerate collision (e.g. something named `README.md`
  * that is actually a folder) is reported as rejected rather than crashing
@@ -167,6 +262,56 @@ export function isDirectoryShaped(targetPath: string): boolean {
         return fs.statSync(targetPath).isDirectory();
     } catch {
         return false;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Composite helpers (built on the guards above)
+// ---------------------------------------------------------------------------
+
+/**
+ * Runs the full guard chain (lexical containment → realpath symlink-escape →
+ * directory-shape) for one file target, resolved from `root` and a
+ * `/`-separated workspace-relative path.
+ *
+ * Returns the resolved absolute path when the target is safe to write to or
+ * delete, or `null` when it must be skipped — the target sits outside
+ * `root` (lexically or via a symlink escape), equals `root` itself, or
+ * already exists on disk as a directory.
+ *
+ * Callers that create intermediate directories before writing (e.g. via
+ * `fs.mkdirSync(..., { recursive: true })`) should call this a second time
+ * after that `mkdir` — a directory component may have been replaced by a
+ * symlink in between the two calls.
+ */
+export function guardedFileTarget(root: string, relativePath: string): string | null {
+    const target = path.resolve(root, ...relativePath.split('/'));
+    const resolvedRoot = path.resolve(root);
+
+    if (target === resolvedRoot || !isLexicallyContained(target, resolvedRoot)) return null;
+    if (escapesRootViaRealpath(target, resolveRootRealPath(root))) return null;
+    if (isDirectoryShaped(target)) return null;
+    return target;
+}
+
+/**
+ * Prunes empty directories upward from `dir`, stopping at (not including)
+ * `stopAt`, which is never removed. Stops as soon as a directory is found to
+ * be non-empty, outside `stopAt`, or fails to read/remove (e.g. a permission
+ * error) — all treated as "nothing more to prune" rather than thrown.
+ */
+export function pruneEmptyParents(dir: string, stopAt: string): void {
+    const resolvedStop = path.resolve(stopAt);
+    let current = path.resolve(dir);
+
+    while (current !== resolvedStop && isLexicallyContained(current, resolvedStop)) {
+        try {
+            if (fs.readdirSync(current).length > 0) break;
+            fs.rmdirSync(current);
+        } catch {
+            break;
+        }
+        current = path.dirname(current);
     }
 }
 
@@ -264,6 +409,85 @@ export function getProjectsFolder(config: FolderConfig): string {
 }
 
 ```
+###  Path: `/src/utils/single-paragraph-text.ts`
+
+```ts
+/**
+ * Shared helpers for embedding user-supplied text into generated Markdown
+ * files without letting it interfere with the generated-region markers or the
+ * surrounding line structure.
+ *
+ * The marker rule is a safety property: a value containing a literal
+ * generated begin/end marker would corrupt the region merge in
+ * `workspace-index.ts` (`mergeGeneratedContent` truncates at the first end
+ * marker). It lives here, in `src/utils/`, so models, orchestration and the
+ * renderer all share one implementation.
+ *
+ * Every helper here is the identity function for input that contains no
+ * generated-marker text (collapseToSingleLine additionally rewrites line
+ * breaks); output changes only for marker-containing input.
+ */
+
+/**
+ * Substring common to both generated-region markers
+ * (`<!-- paralizer:generated:begin -->` and `<!-- paralizer:generated:end -->`).
+ * Any text containing it is treated as marker text.
+ */
+export const GENERATED_MARKER_TOKEN = 'paralizer:generated:';
+
+/** Replacement for {@link GENERATED_MARKER_TOKEN}; no longer matches a marker. */
+const NEUTRALISED_MARKER_TOKEN = 'paralizer-generated:';
+
+/**
+ * Whether the text contains generated-marker text (a begin/end marker or the
+ * bare {@link GENERATED_MARKER_TOKEN}).
+ */
+export function containsGeneratedMarker(value: string): boolean {
+    return value.includes(GENERATED_MARKER_TOKEN);
+}
+
+/**
+ * Rewrites every occurrence of {@link GENERATED_MARKER_TOKEN} so the text can
+ * no longer be recognised as a generated marker. Identity for marker-free text.
+ */
+export function neutraliseGeneratedMarkers(value: string): string {
+    return value.split(GENERATED_MARKER_TOKEN).join(NEUTRALISED_MARKER_TOKEN);
+}
+
+/**
+ * Collapses CR, LF, CRLF and the Unicode line separators U+2028, U+2029 and
+ * U+0085 to a single space each and trims leading/trailing whitespace,
+ * yielding a single line.
+ */
+export function collapseToSingleLine(value: string): string {
+    return value.replace(/\r\n|[\r\n\u2028\u2029\u0085]/g, ' ').trim();
+}
+
+/**
+ * Validates and normalises user-supplied text that must render as a single
+ * paragraph (one Markdown list item): line breaks collapse to single spaces,
+ * the result is trimmed, and it must be non-empty, at most `maxLength`
+ * characters, and free of generated-marker text.
+ *
+ * @param raw       Raw user input.
+ * @param maxLength Maximum length of the normalised text, in characters.
+ * @param what      Field name used in error messages (e.g. `Directive`).
+ * @returns The normalised text.
+ * @throws {Error} With a user-presentable message naming `what`.
+ */
+export function normaliseSingleParagraph(raw: string, maxLength: number, what: string): string {
+    const text = collapseToSingleLine(raw);
+    if (text === '') throw new Error(`${what} is required.`);
+    if (text.length > maxLength) {
+        throw new Error(`${what} must be at most ${maxLength} characters.`);
+    }
+    if (containsGeneratedMarker(text)) {
+        throw new Error(`${what} must not contain generated-region marker text ("${GENERATED_MARKER_TOKEN}").`);
+    }
+    return text;
+}
+
+```
 ###  Path: `/src/utils/slug.ts`
 
 ```ts
@@ -357,6 +581,85 @@ export function isValidWorkspaceId(id: string): boolean {
 }
 
 ```
+###  Path: `/src/utils/terminal-text.ts`
+
+```ts
+/**
+ * Terminal-safe text for CLI output that carries store-sourced strings.
+ *
+ * Store content (project names, paths, repository IDs, problem messages) comes
+ * from a folder that may belong to someone else, so it can carry escape
+ * sequences that rewrite the terminal. These are sink-level sanitisers: apply
+ * them once where text leaves the process, not per field.
+ */
+
+/**
+ * C0 controls except LF (U+000A), DEL and the C1 range, plus the Unicode
+ * line/paragraph separators (U+2028, U+2029), the bidi embedding/override
+ * controls (U+202A-U+202E) and the bidi isolates (U+2066-U+2069).
+ */
+// eslint-disable-next-line no-control-regex
+const TERMINAL_UNSAFE = /[\u0000-\u0009\u000B-\u001F\u007F-\u009F\u2028\u2029\u202A-\u202E\u2066-\u2069]/g;
+
+/**
+ * DEL, the C1 range and the Unicode set: the characters `JSON.stringify`
+ * leaves raw (it only escapes C0 controls, quotes and backslashes).
+ */
+// eslint-disable-next-line no-control-regex
+const JSON_UNSAFE = /[\u007F-\u009F\u2028\u2029\u202A-\u202E\u2066-\u2069]/g;
+
+function hex(char: string, digits: number): string {
+    return char.charCodeAt(0).toString(16).padStart(digits, '0');
+}
+
+function escapeChar(char: string): string {
+    if (char.charCodeAt(0) <= 0xff) {
+        return `\\x${hex(char, 2)}`;
+    }
+    return `\\u${hex(char, 4).toUpperCase()}`;
+}
+
+/**
+ * Replaces every character that can alter terminal state or visually reorder
+ * a line with a visible escape:
+ *
+ * - `\xNN` for U+0000-U+0009, U+000B-U+001F, U+007F and U+0080-U+009F (this
+ *   covers ESC, CR, TAB, NUL, DEL and the C1 CSI U+009B).
+ * - `\uNNNN` (upper-case hex) for the Unicode line and paragraph separators
+ *   U+2028 and U+2029, the bidi embedding/override controls U+202A-U+202E and
+ *   the bidi isolates U+2066-U+2069 (Trojan Source style reordering).
+ *
+ * The weak directional marks U+200E (LRM), U+200F (RLM) and U+061C (ALM) are
+ * intentionally left untouched: they occur in legitimate right-to-left text
+ * and cannot reorder a line on their own.
+ *
+ * This is a sink-level sanitiser: the text it receives is usually a joined,
+ * multi-line block, so LF (U+000A) is kept on purpose. An unescaped LF can
+ * only start a new line, because CR and ESC, which could overwrite or restyle
+ * one, are escaped. Other printable Unicode is left unchanged.
+ */
+export function toTerminalSafe(text: string): string {
+    return text.replace(TERMINAL_UNSAFE, escapeChar);
+}
+
+/**
+ * Makes serialised JSON safe to print without changing its meaning: raw DEL
+ * and C1 characters, the Unicode line/paragraph separators (U+2028, U+2029),
+ * the bidi embedding/override controls (U+202A-U+202E) and the bidi isolates
+ * (U+2066-U+2069), which `JSON.stringify` emits as-is, become `\uNNNN`
+ * escapes. These characters can only occur inside JSON string literals, where
+ * the escape parses back to the identical character, so `JSON.parse` of the
+ * result deep-equals the original value. C0 controls are already escaped by
+ * `JSON.stringify`.
+ *
+ * The weak directional marks U+200E (LRM), U+200F (RLM) and U+061C (ALM) are
+ * intentionally left untouched, as they appear in normal right-to-left text.
+ */
+export function toJsonTerminalSafe(json: string): string {
+    return json.replace(JSON_UNSAFE, (char) => `\\u${hex(char, 4).toUpperCase()}`);
+}
+
+```
 ###  Path: `/src/utils/version.ts`
 
 ```ts
@@ -392,6 +695,6 @@ export function getToolVersion(): string {
 ```
 ---
 **File Statistics**
-- **Size**: 13.82 KB
-- **Lines**: 398
+- **Size**: 25.96 KB
+- **Lines**: 701
 File: `modules/utils/architecture-core.md`

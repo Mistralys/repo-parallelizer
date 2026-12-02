@@ -30,9 +30,12 @@ Built-in HTTP server providing a REST API and static file serving for the GUI. U
 | `router.ts` | HTTP request router with parameter extraction |
 | `staticServer.ts` | Static file serving for GUI assets |
 | `pollingManager.ts` | Periodic git status polling and caching |
+| `request-guard.ts` | `checkLocalRequest()` — Host/Origin/Content-Type cross-site protection applied before routing |
 | `requestUtils.ts` | JSON body parsing, response helpers |
 | `routes/` | REST API endpoint handlers (one file per resource domain) |
 | `routes/error-log.ts` | `GET /api/error-log`, `GET /api/error-log/:id`, `DELETE /api/error-log` |
+| `routes/repository-info-sync.ts` | `registerRepositoryInfoSyncRoutes()` — status/settings/refresh/recreate-main-folder/import/commit-push under `/api/repositories/:id/info-sync*`; kept separate from `routes/repositories.ts` so that file stays focused. See `api-surface.md`/`rest-api.md`. |
+| `routes/repository-files.ts` | `registerRepositoryFilesRoutes()` (Milestone 2) — CRUD for repository-scoped custom files under `/api/repositories/:id/files*`, the repository-scoped counterpart of `routes/projects.ts`'s custom-files routes. Every mutation is gated on info sync being enabled for the repository and runs behind the same per-repository lock as `routes/repository-info-sync.ts`. See `api-surface.md`/`rest-api.md`. |
 | `__tests__/` | Server-specific unit tests |
 
 ## Internal Modules
@@ -56,6 +59,6 @@ This is intentional. `launchApplication` is a low-level process-spawning primiti
 ```
 ---
 **File Statistics**
-- **Size**: 2.93 KB
-- **Lines**: 62
+- **Size**: 3.76 KB
+- **Lines**: 65
 File: `modules/server/overview.md`

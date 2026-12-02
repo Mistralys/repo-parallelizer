@@ -74,6 +74,44 @@ export function writeJsonFile<T>(filePath: string, data: T): void {
 }
 
 /**
+ * Writes text to a file atomically: the content goes to a uniquely named temp
+ * file in the same directory (same filesystem, so `rename` is atomic), which
+ * then replaces the target. The temp file is removed when anything fails, so
+ * no partial or leftover file remains. Parent directories are created
+ * automatically.
+ *
+ * Used for folder stores, which sync tools may observe concurrently.
+ * {@link writeJsonFile} deliberately stays non-atomic.
+ */
+export function writeFileAtomic(filePath: string, content: string): void {
+    const dir = path.dirname(filePath);
+    ensureDirectory(dir);
+    const tempPath = path.join(
+        dir,
+        `.${path.basename(filePath)}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}.tmp`,
+    );
+    try {
+        fs.writeFileSync(tempPath, content, 'utf8');
+        fs.renameSync(tempPath, filePath);
+    } catch (err) {
+        try {
+            fs.rmSync(tempPath, { force: true });
+        } catch {
+            // Best effort: the original error is the one worth reporting.
+        }
+        throw err;
+    }
+}
+
+/**
+ * Atomic counterpart of {@link writeJsonFile}: same formatting (4-space
+ * indentation, trailing newline), written through {@link writeFileAtomic}.
+ */
+export function writeJsonFileAtomic<T>(filePath: string, data: T): void {
+    writeFileAtomic(filePath, JSON.stringify(data, null, 4) + '\n');
+}
+
+/**
  * Creates the specified directory tree recursively.
  * Silent (no-op) if the directory already exists.
  * Throws a descriptive error if a path component already exists as a file.
@@ -101,6 +139,9 @@ export function ensureDirectory(dirPath: string): void {
  * - `{projectsFolder}/`
  * - `{storageFolder}/repositories.json` (empty store with SchemaVersion: 1)
  * - `{storageFolder}/projects-index.json` (empty index with SchemaVersion: 1)
+ *   — the persistence of the built-in default project store, which
+ *   `ProjectManager` reaches through the store registry's `DefaultProjectStore`
+ *   backend. Registered folder stores keep their data in their own folders.
  * - `{storageFolder}/error-log.json` (empty error log with SchemaVersion: 1)
  */
 export function initializeStorage(config: AppConfig): void {
@@ -170,6 +211,6 @@ export interface BaseStore {
 ```
 ---
 **File Statistics**
-- **Size**: 5.9 KB
-- **Lines**: 176
+- **Size**: 7.48 KB
+- **Lines**: 217
 File: `modules/storage/architecture-core.md`

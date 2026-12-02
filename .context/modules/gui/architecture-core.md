@@ -26,6 +26,14 @@ _SOURCE: Application bootstrap, router, and API client_
  *
  *   const repos = await api.repositories.list();
  *   const project = await api.projects.get('my-project');
+ *
+ * Naming rule for removal methods:
+ *   - Top-level entities (a project, a workspace, a repository) are removed
+ *     with `delete(id)`.
+ *   - Items of a nested collection (custom files, directives, aliases,
+ *     credentials, files) are removed with `remove(...)`.
+ *   - Exception by meaning: `api.stores.disconnect(id)` only unregisters a
+ *     store; its folder is left untouched, so it is not a delete.
  */
 
 // ---------------------------------------------------------------------------
@@ -122,6 +130,32 @@ async function request(method, url, body) {
  * @typedef {Object} NotesDisplayConfig
  * @property {number} notesCardHeight - Height of each note card in pixels. Range: [120, 800]. Default: 220.
  * @property {number} notesColumns    - Number of columns in the notes view grid. Range: [1, 6]. Default: 2.
+ */
+
+/**
+ * Status/health shape returned by every `api.repositories.infoSync` method
+ * except `importPreview()`. Mirrors `RepositoryInfoSyncStatus` in
+ * `src/orchestration/repository-info-sync.ts`.
+ *
+ * @typedef {Object} InfoSyncStatus
+ * @property {boolean} enabled - Whether info sync is enabled for this repository.
+ * @property {Object|null} mainFolder - Managed main-folder inspection result, `null` only when sync is disabled.
+ * @property {string} state - One of `'disabled' | 'main-folder-unavailable' | 'in-sync' | 'write-required' | 'incoming' | 'conflict' | 'invalid-file' | 'id-mismatch' | 'unsupported-schema'`.
+ * @property {string[]} pendingChanges - Paths with uncommitted changes in the managed main folder.
+ * @property {string} [lastSyncedAt] - ISO 8601 timestamp of the most recent sync write, absent until the first one.
+ * @property {string} defaultCommitMessage - Server-suggested commit message for `commitPush()`.
+ * @property {Object} health - Health report (see `HealthReport` in `src/orchestration/health.types.ts`).
+ */
+
+/**
+ * `InfoSyncStatus` plus an optional partial-clone filter fallback flag.
+ * Returned by `saveSettings()` (on enable), `refresh()` and
+ * `recreateMainFolder()` — each of these performs its own clone/fetch of the
+ * managed main folder and so can detect and surface the fallback, unlike
+ * `status()`/`importPreview()`, which never clone or fetch. Mirrors
+ * `RepositoryInfoSyncRemoteStatus` in `src/orchestration/repository-info-sync.ts`.
+ *
+ * @typedef {InfoSyncStatus & { filterFallback?: boolean }} InfoSyncRemoteStatus
  */
 
 // ---------------------------------------------------------------------------
@@ -261,6 +295,165 @@ const repositories = {
             credentialId: credentialId === '' ? null : credentialId,
         });
     },
+
+    /**
+     * Per-repository `.workspace/info.json` sync endpoints.
+     *
+     * @namespace api.repositories.infoSync
+     */
+    infoSync: {
+        /**
+         * Fetch the current info-sync status/health report for a repository.
+         *
+         * @param {string} id - Repository ID.
+         * @returns {Promise<InfoSyncStatus>}
+         */
+        status(id) {
+            return request('GET', `/api/repositories/${encodeURIComponent(id)}/info-sync`);
+        },
+
+        /**
+         * Enable or disable info sync for a repository, optionally discarding
+         * pending changes on disable.
+         *
+         * @param {string} id - Repository ID.
+         * @param {{ enabled: boolean, discardPendingChanges?: boolean }} data
+         * @returns {Promise<InfoSyncRemoteStatus>}
+         */
+        saveSettings(id, data) {
+            return request('PUT', `/api/repositories/${encodeURIComponent(id)}/info-sync`, data);
+        },
+
+        /**
+         * Re-evaluate the sync state against the managed main folder on disk.
+         *
+         * @param {string} id - Repository ID.
+         * @returns {Promise<InfoSyncRemoteStatus>}
+         */
+        refresh(id) {
+            return request('POST', `/api/repositories/${encodeURIComponent(id)}/info-sync/refresh`);
+        },
+
+        /**
+         * Recreate the managed main-folder clone from scratch.
+         *
+         * @param {string} id - Repository ID.
+         * @param {boolean} [discardPendingChanges] - Opt in to discarding pending changes.
+         * @returns {Promise<InfoSyncRemoteStatus>}
+         */
+        recreateMainFolder(id, discardPendingChanges) {
+            return request(
+                'POST',
+                `/api/repositories/${encodeURIComponent(id)}/info-sync/recreate-main-folder`,
+                discardPendingChanges === undefined ? {} : { discardPendingChanges },
+            );
+        },
+
+        /**
+         * Fetch the per-field diff preview for an incoming (or conflicting) import.
+         *
+         * @param {string} id - Repository ID.
+         * @returns {Promise<{ state: string, fields: Array<{ field: string, current: string, incoming: string }> }>}
+         */
+        importPreview(id) {
+            return request('GET', `/api/repositories/${encodeURIComponent(id)}/info-sync/import`);
+        },
+
+        /**
+         * Apply the selected fields and/or per-file actions from the incoming
+         * file onto the repository's data.
+         *
+         * Accepts either a bare `fields` array (the pre-Milestone-2 call shape,
+         * kept for existing callers) or a `{ fields, files }` selections object.
+         * Only the keys actually supplied end up in the request body — passing
+         * neither sends `{}`, which the server treats as "keep everything".
+         *
+         * @param {string} id - Repository ID.
+         * @param {Array<'Name'|'Description'>|{ fields?: Array<'Name'|'Description'>, files?: Array<{ path: string, action: string }> }} selections
+         *   Either a bare `fields` array, or a selections object: `fields` is an array of
+         *   `'Name'` and/or `'Description'`; `files` is an array of `{ path, action }`
+         *   selections for the incoming `files/` diff (Milestone 2). Each `action` must be
+         *   one of `'add'`, `'discard'`, `'keep'`, `'delete'`, `'overwrite'`. Both are
+         *   optional — omitting either key keeps everything for that half of the import.
+         * @returns {Promise<InfoSyncStatus>}
+         */
+        applyImport(id, selections) {
+            const { fields, files } = Array.isArray(selections) ? { fields: selections } : (selections || {});
+            const body = {};
+            if (fields !== undefined) body.fields = fields;
+            if (files !== undefined) body.files = files;
+            return request('POST', `/api/repositories/${encodeURIComponent(id)}/info-sync/import`, body);
+        },
+
+        /**
+         * Commit and push the managed main folder's pending changes.
+         *
+         * @param {string} id - Repository ID.
+         * @param {string} [message] - Optional commit message; server supplies a default when omitted.
+         * @returns {Promise<{ committed: boolean, pushed: boolean, commitSha?: string, filterFallback?: boolean }>}
+         */
+        commitPush(id, message) {
+            return request(
+                'POST',
+                `/api/repositories/${encodeURIComponent(id)}/info-sync/commit-push`,
+                message === undefined ? {} : { message },
+            );
+        },
+    },
+
+    /**
+     * Repository-level custom-file endpoints (Milestone 2) — the
+     * repository-scoped counterpart of `api.projects.customFiles`. Every
+     * mutation requires info sync to be enabled for the repository (the
+     * server responds `409` otherwise); request bodies are camelCase,
+     * responses use the stored PascalCase `RepositoryFile` shape.
+     *
+     * @namespace api.repositories.files
+     */
+    files: {
+        /**
+         * @param {string} id - Repository ID.
+         * @returns {Promise<Object[]>}
+         */
+        list(id) {
+            return request('GET', `/api/repositories/${encodeURIComponent(id)}/files`);
+        },
+
+        /**
+         * @param {string} id - Repository ID.
+         * @param {{ directory?: string, fileName: string, label: string, description?: string, content: string, listInAgents?: boolean, executable?: boolean }} data
+         * @returns {Promise<Object>} The created repository file (HTTP 201).
+         */
+        create(id, data) {
+            return request('POST', `/api/repositories/${encodeURIComponent(id)}/files`, data);
+        },
+
+        /**
+         * @param {string} id - Repository ID.
+         * @param {string} fileId
+         * @param {{ directory?: string, fileName: string, label: string, description?: string, content: string, listInAgents?: boolean, executable?: boolean }} data
+         * @returns {Promise<Object>} The updated repository file.
+         */
+        update(id, fileId, data) {
+            return request(
+                'PUT',
+                `/api/repositories/${encodeURIComponent(id)}/files/${encodeURIComponent(fileId)}`,
+                data,
+            );
+        },
+
+        /**
+         * @param {string} id - Repository ID.
+         * @param {string} fileId
+         * @returns {Promise<void>}
+         */
+        remove(id, fileId) {
+            return request(
+                'DELETE',
+                `/api/repositories/${encodeURIComponent(id)}/files/${encodeURIComponent(fileId)}`,
+            );
+        },
+    },
 };
 
 /**
@@ -325,6 +518,16 @@ const projects = {
     },
 
     /**
+     * Move a project to another store (no artefact regeneration).
+     * @param {string} id
+     * @param {string} storeId
+     * @returns {Promise<ProjectResponse>} The project data plus `StoreId`.
+     */
+    moveToStore(id, storeId) {
+        return request('PUT', `/api/projects/${encodeURIComponent(id)}/store`, { storeId });
+    },
+
+    /**
      * Add a repository to a project.
      * @param {string} projectId
      * @param {string} repoId
@@ -349,6 +552,125 @@ const projects = {
             'DELETE',
             `/api/projects/${encodeURIComponent(projectId)}/repositories/${encodeURIComponent(repoId)}`,
         );
+    },
+
+    /**
+     * Set or clear the "Role / relations" text of a repository in a project.
+     * Empty text clears the role.
+     * @param {string} projectId
+     * @param {string} repoId
+     * @param {string} role
+     * @returns {Promise<{ role: string }>} The stored (normalised) role.
+     */
+    setRepositoryRole(projectId, repoId, role) {
+        return request(
+            'PUT',
+            `/api/projects/${encodeURIComponent(projectId)}/repositories/${encodeURIComponent(repoId)}/role`,
+            { role },
+        );
+    },
+
+    /**
+     * Custom-file endpoints — files copied into every workspace of a project.
+     * Request bodies are camelCase; responses use the stored PascalCase shape.
+     * @namespace api.projects.customFiles
+     */
+    customFiles: {
+        /**
+         * @param {string} projectId
+         * @returns {Promise<Object[]>}
+         */
+        list(projectId) {
+            return request('GET', `/api/projects/${encodeURIComponent(projectId)}/custom-files`);
+        },
+
+        /**
+         * @param {string} projectId
+         * @param {{ directory?: string, fileName: string, label: string, description?: string, content: string, listInAgents?: boolean }} data
+         * @returns {Promise<Object>} The created custom file.
+         */
+        create(projectId, data) {
+            return request('POST', `/api/projects/${encodeURIComponent(projectId)}/custom-files`, data);
+        },
+
+        /**
+         * @param {string} projectId
+         * @param {string} fileId
+         * @param {{ directory?: string, fileName: string, label: string, description?: string, content: string, listInAgents?: boolean }} data
+         * @returns {Promise<Object>} The updated custom file.
+         */
+        update(projectId, fileId, data) {
+            return request(
+                'PUT',
+                `/api/projects/${encodeURIComponent(projectId)}/custom-files/${encodeURIComponent(fileId)}`,
+                data,
+            );
+        },
+
+        /**
+         * @param {string} projectId
+         * @param {string} fileId
+         * @returns {Promise<void>}
+         */
+        remove(projectId, fileId) {
+            return request(
+                'DELETE',
+                `/api/projects/${encodeURIComponent(projectId)}/custom-files/${encodeURIComponent(fileId)}`,
+            );
+        },
+    },
+
+    /**
+     * Project-wide agent directives — owner-defined rules rendered into the
+     * generated AGENTS.md of every workspace of the project. Request bodies
+     * are `{ text }`; responses use the stored PascalCase shape
+     * (`{ Id, Text }`). The server re-renders the generated files after
+     * every mutation.
+     * @namespace api.projects.directives
+     */
+    directives: {
+        /**
+         * @param {string} projectId
+         * @returns {Promise<Array<{ Id: string, Text: string }>>}
+         */
+        list(projectId) {
+            return request('GET', `/api/projects/${encodeURIComponent(projectId)}/directives`);
+        },
+
+        /**
+         * @param {string} projectId
+         * @param {string} text - Directive text (single paragraph).
+         * @returns {Promise<{ Id: string, Text: string }>} The created directive (HTTP 201).
+         */
+        create(projectId, text) {
+            return request('POST', `/api/projects/${encodeURIComponent(projectId)}/directives`, { text });
+        },
+
+        /**
+         * @param {string} projectId
+         * @param {string} directiveId
+         * @param {string} text - The replacement text.
+         * @returns {Promise<{ Id: string, Text: string }>} The updated directive.
+         */
+        update(projectId, directiveId, text) {
+            return request(
+                'PUT',
+                `/api/projects/${encodeURIComponent(projectId)}/directives/${encodeURIComponent(directiveId)}`,
+                { text },
+            );
+        },
+
+        /**
+         * @param {string} projectId
+         * @param {string} directiveId
+         * @returns {Promise<void>}
+         */
+        remove(projectId, directiveId) {
+            return request(
+                'DELETE',
+                `/api/projects/${encodeURIComponent(projectId)}/directives/${encodeURIComponent(directiveId)}`,
+            );
+        },
     },
 };
 
@@ -549,7 +871,72 @@ const workspaces = {
             );
         },
     },
+
+    /**
+     * Workspace-scoped agent directives — rendered into the generated
+     * AGENTS.md of that one workspace only. Same request/response shapes as
+     * {@link api.projects.directives}.
+     * @namespace api.workspaces.directives
+     */
+    directives: {
+        /**
+         * @param {string} projectId
+         * @param {string} wid - Workspace ID.
+         * @returns {Promise<Array<{ Id: string, Text: string }>>}
+         */
+        list(projectId, wid) {
+            return request('GET', workspaceDirectivesUrl(projectId, wid));
+        },
+
+        /**
+         * @param {string} projectId
+         * @param {string} wid
+         * @param {string} text
+         * @returns {Promise<{ Id: string, Text: string }>} The created directive (HTTP 201).
+         */
+        create(projectId, wid, text) {
+            return request('POST', workspaceDirectivesUrl(projectId, wid), { text });
+        },
+
+        /**
+         * @param {string} projectId
+         * @param {string} wid
+         * @param {string} directiveId
+         * @param {string} text
+         * @returns {Promise<{ Id: string, Text: string }>} The updated directive.
+         */
+        update(projectId, wid, directiveId, text) {
+            return request(
+                'PUT',
+                `${workspaceDirectivesUrl(projectId, wid)}/${encodeURIComponent(directiveId)}`,
+                { text },
+            );
+        },
+
+        /**
+         * @param {string} projectId
+         * @param {string} wid
+         * @param {string} directiveId
+         * @returns {Promise<void>}
+         */
+        remove(projectId, wid, directiveId) {
+            return request(
+                'DELETE',
+                `${workspaceDirectivesUrl(projectId, wid)}/${encodeURIComponent(directiveId)}`,
+            );
+        },
+    },
 };
+
+/**
+ * Base URL of a workspace's directive collection.
+ * @param {string} projectId
+ * @param {string} wid
+ * @returns {string}
+ */
+function workspaceDirectivesUrl(projectId, wid) {
+    return `/api/projects/${encodeURIComponent(projectId)}/workspaces/${encodeURIComponent(wid)}/directives`;
+}
 
 /**
  * Branch endpoints.
@@ -902,11 +1289,162 @@ const notes = {
 // ---------------------------------------------------------------------------
 
 /**
+ * Project store endpoints (`/api/stores`): lifecycle, review, repository
+ * aliases, materialize and regeneration. Responses are passed through as
+ * returned by the server.
+ * @namespace api.stores
+ */
+const stores = {
+    /** @returns {Promise<Object[]>} All stores, built-in default first. */
+    list() {
+        return request('GET', '/api/stores');
+    },
+
+    /**
+     * Preview a folder as a store without registering it.
+     * @param {string} path
+     * @returns {Promise<Object>}
+     */
+    preview(path) {
+        return request('POST', '/api/stores/preview', { path });
+    },
+
+    /**
+     * Create and register a new folder store.
+     * @param {{ path: string, id: string, name: string, description?: string }} data
+     * @returns {Promise<Object>}
+     */
+    create(data) {
+        return request('POST', '/api/stores/create', data);
+    },
+
+    /**
+     * Connect an existing folder store (trust-gated by the server).
+     * @param {string} path
+     * @param {boolean} trustAcknowledged
+     * @returns {Promise<Object>}
+     */
+    connect(path, trustAcknowledged) {
+        return request('POST', '/api/stores/connect', { path, trustAcknowledged });
+    },
+
+    /**
+     * Edit a store. The body is forwarded unchanged, so an optional
+     * `trustAcknowledged` (needed by the server when re-pointing with `path`)
+     * reaches it as given.
+     * @param {string} id
+     * @param {{ name?: string, description?: string, path?: string, trustAcknowledged?: boolean }} data
+     * @returns {Promise<Object>}
+     */
+    update(id, data) {
+        return request('PUT', `/api/stores/${encodeURIComponent(id)}`, data);
+    },
+
+    /**
+     * Disconnect a store (registration only; the folder is left untouched).
+     * @param {string} id
+     * @returns {Promise<Object>}
+     */
+    disconnect(id) {
+        return request('DELETE', `/api/stores/${encodeURIComponent(id)}`);
+    },
+
+    /**
+     * Re-read a store from disk and report changes.
+     * @param {string} id
+     * @returns {Promise<Object>}
+     */
+    refresh(id) {
+        return request('POST', `/api/stores/${encodeURIComponent(id)}/refresh`);
+    },
+
+    /**
+     * Acknowledge the store's current content as reviewed.
+     * @param {string} id
+     * @returns {Promise<Object>}
+     */
+    acknowledge(id) {
+        return request('POST', `/api/stores/${encodeURIComponent(id)}/acknowledge`);
+    },
+
+    /**
+     * Repository aliases of a store.
+     * @namespace api.stores.aliases
+     */
+    aliases: {
+        /**
+         * @param {string} storeId
+         * @returns {Promise<Object[]>}
+         */
+        list(storeId) {
+            return request('GET', `/api/stores/${encodeURIComponent(storeId)}/aliases`);
+        },
+
+        /**
+         * Map a store repository ID to a local repository.
+         * @param {string} storeId
+         * @param {string} storeRepositoryId
+         * @param {string} localId
+         * @returns {Promise<Object>}
+         */
+        set(storeId, storeRepositoryId, localId) {
+            return request(
+                'PUT',
+                `/api/stores/${encodeURIComponent(storeId)}/aliases/${encodeURIComponent(storeRepositoryId)}`,
+                { localId },
+            );
+        },
+
+        /**
+         * @param {string} storeId
+         * @param {string} storeRepositoryId
+         * @returns {Promise<Object>}
+         */
+        remove(storeId, storeRepositoryId) {
+            return request(
+                'DELETE',
+                `/api/stores/${encodeURIComponent(storeId)}/aliases/${encodeURIComponent(storeRepositoryId)}`,
+            );
+        },
+    },
+
+    /**
+     * Materialize preview: classify each store project's repository
+     * references against local repositories.
+     * @param {string} id
+     * @returns {Promise<Object>}
+     */
+    materializePreview(id) {
+        return request('GET', `/api/stores/${encodeURIComponent(id)}/materialize`);
+    },
+
+    /**
+     * Apply materialize.
+     * @param {string} id
+     * @param {Object[]} [resolutions]
+     * @returns {Promise<Object>}
+     */
+    materializeApply(id, resolutions = []) {
+        return request('POST', `/api/stores/${encodeURIComponent(id)}/materialize`, { resolutions });
+    },
+
+    /**
+     * Regenerate workspace artefacts of every project in the store.
+     * @param {string} id
+     * @returns {Promise<Object>}
+     */
+    regenerate(id) {
+        return request('POST', `/api/stores/${encodeURIComponent(id)}/regenerate`);
+    },
+};
+
+/**
  * Namespaced API client.
  *
  * @type {{
  *   repositories: typeof repositories,
  *   projects:     typeof projects,
+ *   stores:       typeof stores,
  *   workspaces:   typeof workspaces,
  *   branches:     typeof branches,
  *   status:       typeof status,
@@ -919,6 +1457,7 @@ const notes = {
 export const api = {
     repositories,
     projects,
+    stores,
     workspaces,
     branches,
     status,
@@ -954,7 +1493,8 @@ export const api = {
  *   #/projects/:id                               → Project Detail      (WP-014)
  *   #/projects/:id/workspaces/:wid               → Workspace Detail    (WP-016)
  *   #/projects/:id/workspaces/:wid/branch-switch → Branch Switch       (WP-017)
- *   #/settings                                   → Settings            (WP-009)
+ *   #/settings                                   → Settings, General tab (WP-009)
+ *   #/settings/:tab                              → Settings tab deep link (`general`, `storage`)
  *   #/error-log                                  → Error Log           (WP-011)
  *   #/notes                                      → Notes Collected     (WP-008)
  *   #/docs/git-tokens                              → Git Token Setup Docs
@@ -1009,6 +1549,7 @@ router.register('#/projects/:id/workspaces/:wid/branch-switch', renderBranchSwit
 
 // Settings (WP-009)
 router.register('#/settings', renderSettings);
+router.register('#/settings/:tab', renderSettings);
 
 // Error Log (WP-011)
 router.register('#/error-log', renderErrorLog);
@@ -1268,6 +1809,6 @@ export class Router {
 ```
 ---
 **File Statistics**
-- **Size**: 42.39 KB
-- **Lines**: 1274
+- **Size**: 61.92 KB
+- **Lines**: 1815
 File: `modules/gui/architecture-core.md`

@@ -8,6 +8,7 @@ _SOURCE: Server infrastructure: router, static serving, polling, request utiliti
         └── app-launcher.ts
         └── index.ts
         └── pollingManager.ts
+        └── request-guard.ts
         └── requestUtils.ts
         └── router.ts
         └── staticServer.ts
@@ -168,18 +169,23 @@ import * as http from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { AppConfig } from '../config/config.types.js';
 import { RepositoryManager } from '../models/repository/repository.manager.js';
+import { RepositoryFileManager } from '../models/repository/repository-file.manager.js';
 import { ProjectManager } from '../models/project/project.manager.js';
 import { WorkspaceManager } from '../models/workspace/workspace.manager.js';
 import { WorkspaceOrchestrator } from '../orchestration/workspace-orchestrator.js';
 import { WorkspaceArtifactsOrchestrator } from '../orchestration/workspace-artifacts.js';
 import { RepositoryOrchestrator } from '../orchestration/repository-orchestrator.js';
+import { RepositoryInfoSyncOrchestrator } from '../orchestration/repository-info-sync.js';
 import { BranchOrchestrator } from '../orchestration/branch-orchestrator.js';
 import { ErrorLogManager } from '../error-log/error-log.manager.js';
 import { PollingManager } from './pollingManager.js';
 import { Router } from './router.js';
 import { serveStatic } from './staticServer.js';
 import { sendError } from './requestUtils.js';
+import { checkLocalRequest } from './request-guard.js';
 import { registerRepositoryRoutes } from './routes/repositories.js';
+import { registerRepositoryInfoSyncRoutes } from './routes/repository-info-sync.js';
+import { registerRepositoryFileRoutes } from './routes/repository-files.js';
 import { registerProjectRoutes } from './routes/projects.js';
 import { registerWorkspaceRoutes } from './routes/workspaces.js';
 import { registerBranchRoutes } from './routes/branches.js';
@@ -188,7 +194,12 @@ import { registerConfigRoutes } from './routes/config.js';
 import { registerErrorLogRoutes } from './routes/error-log.js';
 import { registerNotesRoutes } from './routes/notes.js';
 import { registerVersionRoute } from './routes/version.js';
+import { registerStoreRoutes } from './routes/stores.js';
 import { migrateWorkspaceFiles } from '../orchestration/vscode-workspace.js';
+import { StoreRegistry } from '../models/store/store-registry.js';
+import { StoreOrchestrator } from '../orchestration/store-orchestrator.js';
+import { StoreMaterializeOrchestrator } from '../orchestration/store-materialize-orchestrator.js';
+import { getConfigPath } from '../utils/paths.js';
 
 // ---------------------------------------------------------------------------
 // Public configuration type
@@ -210,6 +221,14 @@ export interface ServerConfig {
     pollIntervalSeconds?: number;
     /** Full application config forwarded to managers / orchestrators. */
     appConfig: AppConfig;
+    /**
+     * Absolute path of `config.json`. Defaults to `getConfigPath()` (which
+     * honours `PARALIZER_CONFIG_PATH`). Resolved once in `startServer()` and
+     * shared by the store registry, the store routes and the config routes, so
+     * every configuration write of one server instance lands in the same file.
+     * Tests pass a temporary file to stay off the real `config.json`.
+     */
+    configPath?: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -258,14 +277,26 @@ export function startServer(config: ServerConfig): Promise<void> {
     // ------------------------------------------------------------------
     // Instantiate managers & orchestrators
     // ------------------------------------------------------------------
+    const configPath = config.configPath ?? getConfigPath();
     const repoManager = new RepositoryManager(config.appConfig);
-    const projectManager = new ProjectManager(config.appConfig, repoManager);
+    const repositoryFileManager = new RepositoryFileManager(config.appConfig, repoManager);
+    const storeRegistry = new StoreRegistry(config.appConfig, { configPath, repositories: repoManager });
+    const projectManager = new ProjectManager(config.appConfig, repoManager, storeRegistry);
     const workspaceManager = new WorkspaceManager(projectManager);
     const errorLogManager = new ErrorLogManager(config.appConfig);
+    const repositoryInfoSyncOrchestrator = new RepositoryInfoSyncOrchestrator(
+        config.appConfig,
+        repoManager,
+        repositoryFileManager,
+        errorLogManager,
+    );
     const workspaceArtifactsOrchestrator = new WorkspaceArtifactsOrchestrator(
         config.appConfig,
         projectManager,
         repoManager,
+        repositoryInfoSyncOrchestrator,
+        errorLogManager,
+        repositoryFileManager,
     );
     const workspaceOrchestrator = new WorkspaceOrchestrator(
         config.appConfig,
@@ -281,7 +312,24 @@ export function startServer(config: ServerConfig): Promise<void> {
         repoManager,
         workspaceArtifactsOrchestrator,
         errorLogManager,
+        repositoryInfoSyncOrchestrator,
+        repositoryFileManager,
     );
+    const storeOrchestrator = new StoreOrchestrator({
+        registry: storeRegistry,
+        projectManager,
+        repositories: repoManager,
+        errorLogManager,
+        locations: config.appConfig,
+    });
+    const storeMaterializeOrchestrator = new StoreMaterializeOrchestrator({
+        registry: storeRegistry,
+        projectManager,
+        repositoryManager: repoManager,
+        workspaceArtifacts: workspaceArtifactsOrchestrator,
+        errorLogManager,
+        locations: config.appConfig,
+    });
     const branchOrchestrator = new BranchOrchestrator(
         config.appConfig,
         projectManager,
@@ -300,6 +348,8 @@ export function startServer(config: ServerConfig): Promise<void> {
     // One-time migration: move .code-workspace files from flat layout to
     // per-project subdirectory layout (idempotent, safe to run every startup).
     // ------------------------------------------------------------------
+    // `list()` is the merged, de-duplicated view across all stores (unavailable
+    // stores are absent), so every visible project's workspace files migrate.
     const projectSlugs = projectManager.list().map((p) => p.Id);
     const migratedCount = migrateWorkspaceFiles(config.appConfig.projectsFolder, projectSlugs);
     if (migratedCount > 0) {
@@ -309,16 +359,31 @@ export function startServer(config: ServerConfig): Promise<void> {
     }
 
     // ------------------------------------------------------------------
+    // Startup log: store statuses (reads only; never regenerates anything).
+    // ------------------------------------------------------------------
+    try {
+        const statuses = storeRegistry.listStores().map((store) => `${store.storeId} (${store.status})`);
+        process.stdout.write(`[repo-parallelizer] Project stores: ${statuses.join(', ')}.\n`);
+    } catch (err) {
+        process.stderr.write(
+            `[repo-parallelizer] WARNING: could not list the project stores: ${err instanceof Error ? err.message : String(err)}\n`,
+        );
+    }
+
+    // ------------------------------------------------------------------
     // Build the router and register all route groups
     // ------------------------------------------------------------------
     const router = new Router();
     router.setErrorLogManager(errorLogManager);
     registerRepositoryRoutes(router, repoManager, config.appConfig, workspaceArtifactsOrchestrator, repositoryOrchestrator, errorLogManager);
-    registerProjectRoutes(router, projectManager, workspaceArtifactsOrchestrator, repositoryOrchestrator, errorLogManager);
+    registerRepositoryInfoSyncRoutes(router, repoManager, repositoryInfoSyncOrchestrator, workspaceArtifactsOrchestrator, errorLogManager);
+    registerRepositoryFileRoutes(router, repoManager, repositoryFileManager, repositoryInfoSyncOrchestrator, workspaceArtifactsOrchestrator, errorLogManager);
+    registerProjectRoutes(router, projectManager, workspaceArtifactsOrchestrator, repositoryOrchestrator, errorLogManager, storeOrchestrator);
     registerWorkspaceRoutes(router, workspaceManager, workspaceOrchestrator, config.appConfig, projectManager, errorLogManager, workspaceArtifactsOrchestrator);
     registerBranchRoutes(router, branchOrchestrator, workspaceManager);
     registerStatusRoutes(router, pollingManager, projectManager, workspaceManager, config.appConfig);
-    registerConfigRoutes({ router, appConfig: config.appConfig, pollingManager, errorLogManager });
+    registerStoreRoutes(router, storeOrchestrator, storeMaterializeOrchestrator, storeRegistry);
+    registerConfigRoutes({ router, appConfig: config.appConfig, configPath, pollingManager, errorLogManager });
     registerErrorLogRoutes(router, errorLogManager);
     registerNotesRoutes(router, projectManager, workspaceManager);
     registerVersionRoute(router);
@@ -327,6 +392,15 @@ export function startServer(config: ServerConfig): Promise<void> {
     // Create HTTP server with the static-first request pipeline
     // ------------------------------------------------------------------
     const server = http.createServer((req: IncomingMessage, res: ServerResponse) => {
+        // Cross-site protection runs before anything else (static files included).
+        const address = server.address();
+        const listeningPort = typeof address === 'object' && address !== null ? address.port : port;
+        const rejection = checkLocalRequest(req, listeningPort);
+        if (rejection !== null) {
+            sendError(res, rejection.status, rejection.message);
+            return;
+        }
+
         // Static files are checked first; if the file exists it is served and
         // we return immediately without consulting the router.
         serveStatic(req, res, config.staticDir)
@@ -415,6 +489,7 @@ import type { GitStatusInfo } from '../git/git.types.js';
 import { fetchAndGetStatus } from '../git/git-status.js';
 import type { ErrorLogManager } from '../error-log/error-log.manager.js';
 import type { ErrorLogContext } from '../error-log/error-log.types.js';
+import { StoreUnavailableError } from '../errors.js';
 
 /**
  * Signature of the function used to fetch live status for a single repo path.
@@ -616,12 +691,25 @@ export class PollingManager {
 
     /**
      * Collects the absolute paths of every repository in every workspace of
-     * every project that currently exists in the data store.
+     * every visible project of every store. Projects of unavailable stores
+     * are skipped (one `info` entry per cycle) and never fail the cycle.
      */
     private getAllRepoPaths(): string[] {
         const repoPaths: string[] = [];
+        const skippedProjectIds: string[] = [];
         for (const entry of this.projectManager.list()) {
-            const project = this.projectManager.getById(entry.Id);
+            let project;
+            try {
+                project = this.projectManager.getById(entry.Id);
+            } catch (err) {
+                // A store that became unavailable between list() and getById()
+                // must not fail the cycle: skip its project.
+                if (err instanceof StoreUnavailableError) {
+                    skippedProjectIds.push(entry.Id);
+                    continue;
+                }
+                throw err;
+            }
             if (!project) continue;
             for (const workspaceId of Object.keys(project.Workspaces)) {
                 for (const repoId of project.Repositories) {
@@ -635,6 +723,16 @@ export class PollingManager {
                     );
                 }
             }
+        }
+        // One info entry per cycle, however many projects were skipped.
+        if (skippedProjectIds.length > 0) {
+            this.errorLogManager?.append({
+                Severity: 'info',
+                Source: 'polling',
+                Operation: 'status-poll',
+                Context: {},
+                Message: `Skipped project(s) in unavailable stores: ${skippedProjectIds.join(', ')}.`,
+            });
         }
         return repoPaths;
     }
@@ -774,10 +872,76 @@ function extractContext(
 }
 
 ```
+###  Path: `/src/server/request-guard.ts`
+
+```ts
+import type { IncomingMessage } from 'node:http';
+
+/** Result of {@link checkLocalRequest}: `null` when the request may proceed. */
+export interface RequestRejection {
+    status: 403 | 415;
+    message: string;
+}
+
+const STATE_CHANGING_METHODS = new Set(['POST', 'PUT', 'DELETE', 'PATCH']);
+
+/** Host names under which the loopback-bound server may legitimately be addressed. */
+const LOOPBACK_HOSTS = ['127.0.0.1', 'localhost'];
+
+function firstHeader(value: string | string[] | undefined): string | undefined {
+    return Array.isArray(value) ? value[0] : value;
+}
+
+/**
+ * Cross-site protection for the unauthenticated local API.
+ *
+ * The server binds to 127.0.0.1 only, but any web page the user visits can
+ * still send requests to it. Three checks close that gap:
+ *  - `Host` must be a loopback name with the server's own port (defeats DNS rebinding).
+ *  - A state-changing request (POST/PUT/DELETE/PATCH) carrying an `Origin`
+ *    header must come from the app's own origin (defeats cross-site writes).
+ *  - A state-changing request must declare `Content-Type: application/json`,
+ *    which a cross-site "simple" request cannot do without a CORS preflight
+ *    (which this server never grants).
+ *
+ * @param req  Incoming request.
+ * @param port TCP port the server is listening on.
+ * @returns `null` when the request is acceptable, otherwise the rejection to send.
+ */
+export function checkLocalRequest(req: IncomingMessage, port: number): RequestRejection | null {
+    const headers = req.headers ?? {};
+    const allowedHosts = LOOPBACK_HOSTS.map((h) => `${h}:${port}`);
+
+    const host = firstHeader(headers.host)?.toLowerCase();
+    if (host === undefined || !allowedHosts.includes(host)) {
+        return { status: 403, message: 'Forbidden: unexpected Host header.' };
+    }
+
+    const method = (req.method ?? 'GET').toUpperCase();
+    if (!STATE_CHANGING_METHODS.has(method)) {
+        return null;
+    }
+
+    const origin = firstHeader(headers.origin);
+    if (origin !== undefined && !allowedHosts.some((h) => origin.toLowerCase() === `http://${h}`)) {
+        return { status: 403, message: 'Forbidden: cross-origin request.' };
+    }
+
+    const contentType = firstHeader(headers['content-type']);
+    const mediaType = contentType?.split(';')[0].trim().toLowerCase();
+    if (mediaType !== 'application/json') {
+        return { status: 415, message: 'Unsupported Media Type: Content-Type must be application/json.' };
+    }
+
+    return null;
+}
+
+```
 ###  Path: `/src/server/requestUtils.ts`
 
 ```ts
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { ConflictError, NotFoundError } from '../errors.js';
 
 const BODY_LIMIT = 1 * 1024 * 1024; // 1 MB
 
@@ -905,12 +1069,62 @@ export function isPlainObject(value: unknown): value is Record<string, unknown> 
     return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+/**
+ * Maps an error to an HTTP status: `NotFoundError` -> 404, any
+ * `ConflictError` -> 409, everything else -> `fallback`.
+ */
+export function errorStatus(err: unknown, fallback: number): number {
+    if (err instanceof NotFoundError) return 404;
+    if (err instanceof ConflictError) return 409;
+    return fallback;
+}
+
+/**
+ * Parses the JSON request body as an object. Sends a 400 and returns
+ * `undefined` when the body is missing, malformed or not a JSON object
+ * (array, scalar, `null`); callers return immediately on `undefined` and
+ * validate their own fields afterwards.
+ */
+export async function readObjectBody(
+    req: IncomingMessage,
+    res: ServerResponse,
+): Promise<Record<string, unknown> | undefined> {
+    let body: unknown;
+    try {
+        body = await parseJsonBody(req);
+    } catch (err) {
+        sendError(res, 400, err instanceof Error ? err.message : 'Invalid request body.');
+        return undefined;
+    }
+    if (!isPlainObject(body)) {
+        sendError(res, 400, 'Request body must be a JSON object.');
+        return undefined;
+    }
+    return body;
+}
+
+/** Reads a JSON object body with one required string field; sends a 400 and returns `undefined` otherwise. */
+export async function readStringField(
+    req: IncomingMessage,
+    res: ServerResponse,
+    field: string,
+): Promise<string | undefined> {
+    const body = await readObjectBody(req, res);
+    if (body === undefined) return undefined;
+    const value = body[field];
+    if (typeof value !== 'string') {
+        sendError(res, 400, `Missing required field: ${field} (string).`);
+        return undefined;
+    }
+    return value;
+}
+
 ```
 ###  Path: `/src/server/router.ts`
 
 ```ts
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { extractParams, sendError } from './requestUtils.js';
+import { errorStatus, extractParams, sendError } from './requestUtils.js';
 import type { ErrorLogManager } from '../error-log/error-log.manager.js';
 
 /** Handler function signature used for all registered routes. */
@@ -939,7 +1153,13 @@ interface RouteEntry {
  *  - No path match at all          → 404 JSON.
  *
  * Optionally supply an {@link ErrorLogManager} via {@link Router.setErrorLogManager}
- * to capture unhandled handler rejections in the error log.
+ * to capture unhandled handler failures in the error log.
+ *
+ * Safety net: a handler that throws (synchronously or by rejecting) without
+ * having written a response is answered by the router with
+ * `errorStatus(err, 500)`. The message is exposed as the body only for
+ * 404/409; any other status gets the fixed `Internal server error.`.
+ * A response that was already started or ended is never written again.
  *
  * **Public methods:**
  * - {@link Router.get}, {@link Router.post}, {@link Router.put}, {@link Router.delete} — register route handlers.
@@ -955,8 +1175,7 @@ export class Router {
      *
      * When set, any unhandled rejection from a route handler is appended to the
      * error log with `source: 'route-handler'` and `operation` set to the
-     * request URL. The existing behavior of not sending an additional error
-     * response to the client is preserved.
+     * request URL.
      */
     setErrorLogManager(manager: ErrorLogManager): void {
         this.errorLogManager = manager;
@@ -1021,22 +1240,16 @@ export class Router {
             }
 
             if (entry.method === method) {
-                // Full match: invoke the handler.
-                void Promise.resolve(entry.handler(req, res, params)).catch((err: unknown) => {
-                    // Handlers are responsible for writing their own error
-                    // responses — the router does not send an additional one.
-                    // If an ErrorLogManager is attached, record the rejection.
-                    if (this.errorLogManager !== undefined) {
-                        const error = err instanceof Error ? err : undefined;
-                        this.errorLogManager.append({
-                            Severity: 'error',
-                            Source: 'route-handler',
-                            Operation: url,
-                            Context: {},
-                            Message: error?.message ?? String(err),
-                            Details: error?.stack,
-                        });
-                    }
+                // Full match: invoke the handler. A synchronous throw is
+                // joined to the rejection path so both reach the same net.
+                let outcome: void | Promise<void>;
+                try {
+                    outcome = entry.handler(req, res, params);
+                } catch (err) {
+                    outcome = Promise.reject(err);
+                }
+                void Promise.resolve(outcome).catch((err: unknown) => {
+                    this.handleUncaught(err, url, res);
                 });
                 return;
             }
@@ -1054,6 +1267,43 @@ export class Router {
 
         // No path match at all → 404.
         sendError(res, 404, `Cannot ${method} ${url}`);
+    }
+
+    /**
+     * Logs a handler failure and, if the handler has not responded yet,
+     * answers the request. Never throws.
+     */
+    private handleUncaught(err: unknown, url: string, res: ServerResponse): void {
+        if (this.errorLogManager !== undefined) {
+            try {
+                const error = err instanceof Error ? err : undefined;
+                this.errorLogManager.append({
+                    Severity: 'error',
+                    Source: 'route-handler',
+                    Operation: url,
+                    Context: {},
+                    Message: error?.message ?? String(err),
+                    Details: error?.stack,
+                });
+            } catch {
+                // Logging must never prevent the response below.
+            }
+        }
+
+        if (res.headersSent || res.writableEnded) {
+            return;
+        }
+
+        const status = errorStatus(err, 500);
+        const message =
+            (status === 404 || status === 409) && err instanceof Error
+                ? err.message
+                : 'Internal server error.';
+        try {
+            sendError(res, status, message);
+        } catch {
+            // The connection may be gone; nothing more can be done.
+        }
     }
 }
 
@@ -1178,6 +1428,6 @@ export async function serveStatic(
 ```
 ---
 **File Statistics**
-- **Size**: 44.74 KB
-- **Lines**: 1184
+- **Size**: 54.88 KB
+- **Lines**: 1434
 File: `modules/server/architecture-core.md`

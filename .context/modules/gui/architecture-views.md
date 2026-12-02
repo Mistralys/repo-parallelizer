@@ -12,11 +12,19 @@ _SOURCE: Page-level view functions_
                 └── docs-git-tokens.js
                 └── error-log.js
                 └── notes-collected.js
+                └── project-custom-files.js
                 └── project-detail.js
+                └── project-directives.js
+                └── project-repository-roles.js
+                └── project-storage-section.js
                 └── repositories.js
                 └── repository-detail.js
+                └── repository-files-section.js
+                └── repository-info-sync-section.js
+                └── settings-storage.js
                 └── settings.js
                 └── workspace-detail.js
+                └── workspace-directives.js
 
 ```
 ###  Path: `/gui/public/js/views/branch-switch.js`
@@ -967,7 +975,7 @@ import { api } from '../api.js';
 import { showToast } from '../components/toast.js';
 import { createFormField, validateRequired } from '../components/form-helpers.js';
 import { clearElement } from '../utils/dom.js';
-import { APP_NAME_SHORT } from '../utils/constants.js';
+import { APP_NAME_SHORT, DEFAULT_STORE_ID } from '../utils/constants.js';
 
 // ---------------------------------------------------------------------------
 // Debounce helper
@@ -1018,9 +1026,11 @@ export function setRouter(router) {
  *           Description?: string, description?: string,
  *           Repositories?: Array }} project
  * @param {number} workspaceCount
+ * @param {Object[]} [stores] - Store list; a store badge is shown only when
+ *   more than one store exists.
  * @returns {HTMLElement}
  */
-function buildProjectCard(project, workspaceCount) {
+function buildProjectCard(project, workspaceCount, stores = []) {
     // The backend may use either capitalised or lowercase keys — normalise.
     const id          = project.Id          || project.id          || '';
     const name        = project.Name        || project.name        || id;
@@ -1053,6 +1063,15 @@ function buildProjectCard(project, workspaceCount) {
 
     header.appendChild(titleLink);
     header.appendChild(projectId);
+    if (stores.length > 1) {
+        const storeId = project.StoreId || project.storeId || DEFAULT_STORE_ID;
+        const store = stores.find((s) => s.storeId === storeId);
+        const badge = document.createElement('span');
+        badge.className = 'project-store-badge';
+        badge.dataset.storeId = storeId;
+        badge.textContent = store?.name || storeId;
+        header.appendChild(badge);
+    }
     card.appendChild(header);
 
     // Optional description
@@ -1277,9 +1296,11 @@ async function buildFilterToolbar(initialState, onFilterChange) {
  * re-render the project list.
  *
  * @param {function(): void} onSuccess
+ * @param {Object[]} [stores] - Store list; the store select appears only when
+ *   at least one writable folder store is connected.
  * @returns {HTMLElement}
  */
-function buildCreateProjectSection(onSuccess) {
+function buildCreateProjectSection(onSuccess, stores = []) {
     const section = document.createElement('section');
     section.className = 'create-project-section';
 
@@ -1317,6 +1338,18 @@ function buildCreateProjectSection(onSuccess) {
         rows: 2,
     });
     form.appendChild(descField);
+
+    // Store select — only when a writable folder store is connected.
+    const folderStores = stores.filter((s) => s.kind !== 'default' && s.storeId !== DEFAULT_STORE_ID && s.status === 'ready');
+    if (folderStores.length > 0) {
+        form.appendChild(createFormField('Store', 'select', 'storeId', {
+            choices: [
+                { value: DEFAULT_STORE_ID, label: 'Default' },
+                ...folderStores.map((s) => ({ value: s.storeId, label: `${s.name || s.storeId} (${s.storeId})` })),
+            ],
+            value: DEFAULT_STORE_ID,
+        }));
+    }
 
     // Action row
     const actions = document.createElement('div');
@@ -1364,11 +1397,14 @@ function buildCreateProjectSection(onSuccess) {
         const name        = form.querySelector('[name="name"]').value.trim();
         const description = form.querySelector('[name="description"]').value.trim();
 
+        const storeInput = form.querySelector('[name="storeId"]');
+        const storeId = storeInput && storeInput.value !== DEFAULT_STORE_ID ? storeInput.value : undefined;
+
         submitBtn.disabled = true;
         submitBtn.textContent = 'Creating…';
 
         try {
-            await api.projects.create({ name, description: description || undefined });
+            await api.projects.create({ name, description: description || undefined, storeId });
             showToast(`Project "${name}" created successfully.`, 'success');
             form.reset();
             formWrapper.hidden = true;
@@ -1511,8 +1547,10 @@ export function applyFiltersAndSort(filterState, allProjects) {
  * @param {Array<{ fullProject: Object, wsCount: number }>} filtered
  * @param {boolean} hasAnyProjects - Whether the unfiltered project list is
  *   non-empty. Used to choose the correct empty-state message.
+ * @param {Object[]} stores - The loaded store list (empty when it could not be
+ *   loaded); drives the per-card store badge.
  */
-function renderProjectGrid(listContainer, filtered, hasAnyProjects) {
+function renderProjectGrid(listContainer, filtered, hasAnyProjects, stores) {
     clearElement(listContainer);
 
     if (filtered.length === 0) {
@@ -1531,7 +1569,7 @@ function renderProjectGrid(listContainer, filtered, hasAnyProjects) {
     grid.className = 'project-grid';
 
     filtered.forEach(({ fullProject, wsCount }) => {
-        grid.appendChild(buildProjectCard(fullProject, wsCount));
+        grid.appendChild(buildProjectCard(fullProject, wsCount, stores));
     });
 
     listContainer.appendChild(grid);
@@ -1552,8 +1590,9 @@ function renderProjectGrid(listContainer, filtered, hasAnyProjects) {
  * @param {HTMLElement} listContainer - Element to render the list into.
  * @param {FilterState} filterState   - Current filter/sort state to apply
  *   after the data is loaded.
+ * @param {Object[]} stores           - The loaded store list, passed on to the grid.
  */
-async function renderProjectList(listContainer, filterState) {
+async function renderProjectList(listContainer, filterState, stores) {
     showLoading(listContainer);
 
     let projects;
@@ -1571,7 +1610,7 @@ async function renderProjectList(listContainer, filterState) {
 
     if (!Array.isArray(projects) || projects.length === 0) {
         _allProjects = [];
-        renderProjectGrid(listContainer, [], false);
+        renderProjectGrid(listContainer, [], false, stores);
         return;
     }
 
@@ -1598,7 +1637,7 @@ async function renderProjectList(listContainer, filterState) {
     _allProjects = projectDetails;
 
     const filtered = applyFiltersAndSort(filterState, _allProjects);
-    renderProjectGrid(listContainer, filtered, _allProjects.length > 0);
+    renderProjectGrid(listContainer, filtered, _allProjects.length > 0, stores);
 }
 
 // ---------------------------------------------------------------------------
@@ -1639,6 +1678,9 @@ export async function renderDashboard(container, _params) {
     /** @type {FilterState} */
     const filterState = { search: '', repoId: '', sort: 'alpha' };
 
+    /** Store list of this render; stays empty when `api.stores.list()` fails. @type {Object[]} */
+    let stores = [];
+
     /**
      * Called whenever a toolbar control changes.  Applies the updated
      * filter/sort state to the cached project data without re-fetching.
@@ -1648,7 +1690,7 @@ export async function renderDashboard(container, _params) {
     const onFilterChange = (newState) => {
         Object.assign(filterState, newState);
         const filtered = applyFiltersAndSort(filterState, _allProjects);
-        renderProjectGrid(listContainer, filtered, _allProjects.length > 0);
+        renderProjectGrid(listContainer, filtered, _allProjects.length > 0, stores);
     };
 
     const toolbar = await buildFilterToolbar(filterState, onFilterChange);
@@ -1660,17 +1702,19 @@ export async function renderDashboard(container, _params) {
     // -----------------------------------------------------------------------
     // Create Project section
     // -----------------------------------------------------------------------
+    const loadedStores = await api.stores.list().catch(() => []);
+    stores = Array.isArray(loadedStores) ? loadedStores : [];
     const createSection = buildCreateProjectSection(() => {
         // Re-fetch all project data from the API and re-apply the current
         // filter/sort state so newly created projects appear immediately.
-        renderProjectList(listContainer, filterState);
-    });
+        renderProjectList(listContainer, filterState, stores);
+    }, stores);
     container.appendChild(createSection);
 
     // -----------------------------------------------------------------------
     // Initial load
     // -----------------------------------------------------------------------
-    await renderProjectList(listContainer, filterState);
+    await renderProjectList(listContainer, filterState, stores);
 }
 
 ```
@@ -2844,6 +2888,224 @@ export async function renderNotesCollected(container, _params) {
 }
 
 ```
+###  Path: `/gui/public/js/views/project-custom-files.js`
+
+```js
+/**
+ * Project Custom Files tab — Repo Parallelizer GUI.
+ *
+ * CRUD for the files a project copies into every workspace. Rendered inside
+ * the "Custom Files" tab panel of `project-detail.js`.
+ *
+ *   - List: label, workspace-relative path, "listed in AGENTS.md" state,
+ *     Edit / Delete per row.
+ *   - Editor form (add + edit share one form): label, directory, file name,
+ *     description, plain-text content (monospace textarea, no highlighting),
+ *     and a "List in AGENTS.md" switch (default off).
+ *
+ * The server is authoritative for validation (path containment, collisions,
+ * size); the form only does cheap required-field/format checks and shows the
+ * server's message inline when a save is rejected.
+ *
+ * ## Keyboard
+ *
+ * Inside the content textarea, Tab inserts a tab character (scripts and
+ * Makefiles need them). To avoid a keyboard trap, pressing Escape first makes
+ * the next Tab/Shift+Tab move focus as normal; the hint under the field says so.
+ *
+ * @module project-custom-files
+ */
+
+import { api } from '../api.js';
+import { showToast } from '../components/toast.js';
+import { showConfirm } from '../components/confirm-dialog.js';
+import { buildFileDefinitionTable, buildFileDefinitionEditor } from '../components/file-definition-editor.js';
+
+/** Extensions that the server marks executable (mirror of `isExecutableFile`). */
+const EXECUTABLE_EXTENSIONS = ['.sh', '.bash', '.zsh', '.ksh', '.command'];
+
+/**
+ * Normalise a custom file object from the backend (PascalCase or camelCase).
+ *
+ * @param {Object} f
+ * @returns {{ id: string, directory: string, fileName: string, label: string, description: string, content: string, listInAgents: boolean }}
+ */
+export function normaliseCustomFile(f) {
+    return {
+        id:           f.Id           || f.id           || '',
+        directory:    f.Directory    ?? f.directory    ?? '',
+        fileName:     f.FileName     ?? f.fileName     ?? '',
+        label:        f.Label        ?? f.label        ?? '',
+        description:  f.Description  ?? f.description  ?? '',
+        content:      f.Content      ?? f.content      ?? '',
+        listInAgents: (f.ListInAgents ?? f.listInAgents) === true,
+    };
+}
+
+/**
+ * Join a directory and file name into the workspace-relative display path.
+ *
+ * @param {string} directory
+ * @param {string} fileName
+ * @returns {string}
+ */
+export function formatCustomFilePath(directory, fileName) {
+    const dir = (directory || '').trim().replace(/\\/g, '/').replace(/^(\.\/)+/, '').replace(/\/+$/, '');
+    const name = (fileName || '').trim();
+    return dir === '' || dir === '.' ? name : `${dir}/${name}`;
+}
+
+/**
+ * Client-side mirror of the server's executable heuristic, used only for the
+ * live hint in the form. The server decides what is actually written.
+ *
+ * @param {string} fileName
+ * @param {string} content
+ * @returns {boolean}
+ */
+export function isExecutableHint(fileName, content) {
+    const lower = (fileName || '').trim().toLowerCase();
+    return EXECUTABLE_EXTENSIONS.some((ext) => lower.endsWith(ext)) || (content || '').startsWith('#!');
+}
+
+/**
+ * Build the Custom Files section.
+ *
+ * @param {string} projectId
+ * @param {Array<Object>} rawFiles - `project.CustomFiles` from the API (may be undefined).
+ * @param {function(): Promise<void>} onRefresh - Re-renders the whole project view.
+ * @returns {HTMLElement}
+ */
+export function buildCustomFilesSection(projectId, rawFiles, onRefresh) {
+    const files = Array.isArray(rawFiles) ? rawFiles.map(normaliseCustomFile) : [];
+
+    const section = document.createElement('section');
+    section.className = 'project-custom-files-section';
+
+    const intro = document.createElement('p');
+    intro.className = 'text-secondary custom-files-intro';
+    intro.textContent =
+        'Files listed here are copied into every workspace of this project and kept in sync. ' +
+        'Edits made to a copy inside a workspace are overwritten on the next sync, and deleting ' +
+        'an entry (or changing its path or name) removes the old copies from all workspaces.';
+    section.appendChild(intro);
+
+    const editorSlot = document.createElement('div');
+    editorSlot.className = 'custom-file-editor-slot';
+
+    const addBtn = document.createElement('button');
+    addBtn.type = 'button';
+    addBtn.className = 'btn btn-secondary btn-sm';
+    addBtn.textContent = '+ Add Custom File';
+
+    /** Opens the editor for `file` (or a blank one) and hides the add button. */
+    function openEditor(file) {
+        editorSlot.replaceChildren(
+            buildEditorForm(projectId, file, {
+                onSaved: onRefresh,
+                onClose: () => {
+                    editorSlot.replaceChildren();
+                    addBtn.hidden = false;
+                    addBtn.focus();
+                },
+            }),
+        );
+        addBtn.hidden = true;
+        const first = editorSlot.querySelector('input, textarea');
+        if (first) first.focus();
+    }
+
+    addBtn.addEventListener('click', () => openEditor(null));
+
+    if (files.length === 0) {
+        const empty = document.createElement('p');
+        empty.className = 'empty-state-inline text-secondary';
+        empty.textContent = 'No custom files yet.';
+        section.appendChild(empty);
+    } else {
+        section.appendChild(buildFileTable(projectId, files, openEditor, onRefresh));
+    }
+
+    const toolbar = document.createElement('div');
+    toolbar.className = 'custom-files-toolbar';
+    toolbar.appendChild(addBtn);
+    section.appendChild(toolbar);
+    section.appendChild(editorSlot);
+
+    return section;
+}
+
+/**
+ * @param {string} projectId
+ * @param {ReturnType<typeof normaliseCustomFile>[]} files
+ * @param {function(Object): void} openEditor
+ * @param {function(): Promise<void>} onRefresh
+ * @returns {HTMLElement} A scroll wrapper containing the table.
+ */
+function buildFileTable(projectId, files, openEditor, onRefresh) {
+    return buildFileDefinitionTable({
+        files,
+        caption: 'Custom files of this project',
+        pathColumnHeader: 'Path in workspace',
+        formatPath: (file) => formatCustomFilePath(file.directory, file.fileName),
+        statusColumn: {
+            header: 'In AGENTS.md',
+            render: (file) => (file.listInAgents ? 'Listed' : '—'),
+            ariaLabel: (file) => (file.listInAgents ? '' : 'Not listed'),
+        },
+        onEdit: openEditor,
+        onDelete: async (file) => {
+            // Lets a cancel/Escape rejection from showConfirm propagate unchanged — the
+            // table's own catch just re-enables the Delete button, with no toast, matching
+            // the pre-extraction behaviour of never disabling it for a cancelled confirm.
+            await showConfirm(
+                'Delete Custom File',
+                `Delete "${file.label}" (${formatCustomFilePath(file.directory, file.fileName)})? ` +
+                'The copies in all workspaces of this project are removed from disk. ' +
+                'This cannot be undone.',
+            );
+            try {
+                await api.projects.customFiles.remove(projectId, file.id);
+            } catch (err) {
+                showToast(err.message || 'Failed to delete custom file.', 'error');
+                throw err;
+            }
+            showToast(`Custom file "${file.label}" deleted.`, 'success');
+            await onRefresh();
+        },
+    });
+}
+
+/**
+ * Build the add/edit form.
+ *
+ * @param {string} projectId
+ * @param {ReturnType<typeof normaliseCustomFile>|null} file - `null` for a new file.
+ * @param {{ onSaved: function(): Promise<void>, onClose: function(): void }} cb
+ * @returns {HTMLElement}
+ */
+function buildEditorForm(projectId, file, cb) {
+    const isEdit = file !== null;
+
+    return buildFileDefinitionEditor({
+        file,
+        pathPrefixLabel: '<workspace>/',
+        computeExecutableHint: isExecutableHint,
+        formatPathPreview: formatCustomFilePath,
+        onSave: async (payload) => {
+            if (isEdit) {
+                await api.projects.customFiles.update(projectId, file.id, payload);
+            } else {
+                await api.projects.customFiles.create(projectId, payload);
+            }
+            showToast(`Custom file "${payload.label}" ${isEdit ? 'saved' : 'created'}.`, 'success');
+            await cb.onSaved();
+        },
+        onClose: cb.onClose,
+    });
+}
+
+```
 ###  Path: `/gui/public/js/views/project-detail.js`
 
 ```js
@@ -2855,6 +3117,10 @@ export async function renderNotesCollected(container, _params) {
  *   - Repositories section: list with per-repo Remove (deletes the repo's cloned
  *     folders from disk across this project's workspaces; the global repository
  *     record is retained), plus "Add Repository" picker.
+ *   - Custom Files tab (see `project-custom-files.js`): per-project files copied into
+ *     every workspace, with an add/edit form and delete.
+ *   - Directives tab (see `project-directives.js`): project-wide agent directives
+ *     rendered into every workspace's generated AGENTS.md.
  *   - Workspaces section: list with links, per-workspace Delete (STABLE disabled),
  *     and "Add Workspace" form.
  *   - Rename Project action (changes project ID).
@@ -2898,6 +3164,10 @@ import { createFormField, validateRequired, WORKSPACE_ID_PATTERN } from '../comp
 import { normaliseProject, normaliseRepo, normaliseWorkspace } from '../utils/normalise.js';
 import { STABLE_WS_ID, APP_NAME_SHORT } from '../utils/constants.js';
 import { buildCredentialBadge } from '../utils/dom.js';
+import { buildCustomFilesSection } from './project-custom-files.js';
+import { buildProjectDirectivesSection } from './project-directives.js';
+import { buildRepositoryRoleCell } from './project-repository-roles.js';
+import { buildProjectStorageSection } from './project-storage-section.js';
 
 // ---------------------------------------------------------------------------
 // Router reference — injected from app.js via setRouter()
@@ -2906,6 +3176,14 @@ import { buildCredentialBadge } from '../utils/dom.js';
 
 /** @type {import('../router.js').Router|null} */
 let _router = null;
+
+/**
+ * Last active tab, remembered per project so the full re-render that follows
+ * a mutation (e.g. saving a custom file) does not bounce the user back to
+ * the first tab.
+ * @type {{ projectId: string, tabId: string }|null}
+ */
+let _activeTab = null;
 
 /**
  * Inject the router instance so project-detail can navigate on rename/delete.
@@ -3072,9 +3350,10 @@ function buildMetaSection(project) {
  * @param {Array<{ id: string, name: string, url: string }>} allRepos
  *   Full global repository list.
  * @param {function(): Promise<void>} onRefresh - Re-renders the entire view.
+ * @param {Record<string, string>} [repositoryRoles] - Role text per repo ID.
  * @returns {HTMLElement}
  */
-function buildRepositoriesSection(projectId, projectRepoIds, allRepos, onRefresh) {
+function buildRepositoriesSection(projectId, projectRepoIds, allRepos, onRefresh, repositoryRoles = {}) {
     const section = document.createElement('section');
     section.className = 'project-repos-section';
 
@@ -3093,7 +3372,7 @@ function buildRepositoriesSection(projectId, projectRepoIds, allRepos, onRefresh
 
         const thead = document.createElement('thead');
         const htr   = document.createElement('tr');
-        ['Name', 'ID', 'Credential', 'Actions'].forEach((label) => {
+        ['Name', 'ID', 'Credential', 'Role / relations', 'Actions'].forEach((label) => {
             const th = document.createElement('th');
             th.textContent = label;
             htr.appendChild(th);
@@ -3123,6 +3402,9 @@ function buildRepositoriesSection(projectId, projectRepoIds, allRepos, onRefresh
             credCell.className = 'repo-credential-cell';
             credCell.appendChild(buildCredentialBadge(repo && repo.credentialId));
             tr.appendChild(credCell);
+
+            // Role / relations cell (inline click-to-edit)
+            tr.appendChild(buildRepositoryRoleCell(projectId, repoId, repositoryRoles[repoId]));
 
             // Actions cell
             const actCell = document.createElement('td');
@@ -3629,10 +3911,12 @@ function buildRenameSection(project) {
  * Shows a strong warning and confirmation dialog before deletion.
  * On success, navigates back to the dashboard (#/).
  *
- * @param {{ id: string, name: string }} project
+ * @param {{ id: string, name: string, storeId?: string }} project
+ * @param {{ storeId: string, name?: string }|undefined} [store] - The project's
+ *   store when it is in the store list (the ID is used when it is not).
  * @returns {HTMLElement}
  */
-function buildDeleteSection(project) {
+function buildDeleteSection(project, store) {
     const section = document.createElement('section');
     section.className = 'project-delete-section card danger-zone-section';
 
@@ -3655,12 +3939,15 @@ function buildDeleteSection(project) {
     section.appendChild(deleteBtn);
 
     deleteBtn.addEventListener('click', async () => {
+        const storeSentence = project.storeId && project.storeId !== 'default'
+            ? ` It is also removed from store "${store?.name || project.storeId}" (${project.storeId}), which others may share.`
+            : '';
         try {
             await showConfirm(
                 'Delete Project',
                 `Permanently delete project "${project.name || project.id}"? ` +
                 `All workspaces and cloned repositories will be removed from disk. ` +
-                `This action cannot be undone.`,
+                `This action cannot be undone.` + storeSentence,
             );
         } catch {
             return;
@@ -3706,12 +3993,13 @@ export async function renderProjectDetail(container, params) {
     // -----------------------------------------------------------------------
     // Data fetching — all three in parallel
     // -----------------------------------------------------------------------
-    let project, workspaces, allRepos;
+    let project, workspaces, allRepos, stores;
     try {
-        [project, workspaces, allRepos] = await Promise.all([
+        [project, workspaces, allRepos, stores] = await Promise.all([
             api.projects.get(projectId),
             api.workspaces.list(projectId),
             api.repositories.list(),
+            api.stores.list().catch(() => []),
         ]);
     } catch (err) {
         container.innerHTML = '';
@@ -3788,6 +4076,15 @@ export async function renderProjectDetail(container, params) {
     // ---- Metadata section ----
     container.appendChild(buildMetaSection(normProject));
 
+    // ---- Storage section (hidden when only the default store exists) ----
+    const storeList = Array.isArray(stores) ? stores : [];
+    const storageSection = buildProjectStorageSection({
+        project: normProject,
+        stores: storeList,
+        onMoved: refresh,
+    });
+    if (storageSection) container.appendChild(storageSection);
+
     // ---- Tab navigation ----
     const tabNav = document.createElement('nav');
     tabNav.className = 'tab-nav';
@@ -3796,25 +4093,33 @@ export async function renderProjectDetail(container, params) {
     const tabs = [
         { id: 'workspaces', label: 'Workspaces' },
         { id: 'repositories', label: 'Repositories' },
+        { id: 'custom-files', label: 'Custom Files' },
+        { id: 'directives', label: 'Directives' },
         { id: 'danger', label: 'Danger Zone' },
     ];
 
     const panels = {};
 
+    const restoredTab = _activeTab && _activeTab.projectId === projectId
+        ? tabs.findIndex((t) => t.id === _activeTab.tabId)
+        : -1;
+    const activeIndex = restoredTab === -1 ? 0 : restoredTab;
+
     tabs.forEach((tab, index) => {
+        const isActive = index === activeIndex;
         const btn = document.createElement('button');
         btn.type = 'button';
-        btn.className = 'tab-btn' + (index === 0 ? ' active' : '');
+        btn.className = 'tab-btn' + (isActive ? ' active' : '');
         btn.textContent = tab.label;
         btn.setAttribute('role', 'tab');
-        btn.setAttribute('aria-selected', index === 0 ? 'true' : 'false');
+        btn.setAttribute('aria-selected', isActive ? 'true' : 'false');
         btn.setAttribute('aria-controls', `tab-panel-${tab.id}`);
         btn.dataset.tab = tab.id;
         tabNav.appendChild(btn);
 
         const panel = document.createElement('div');
         panel.id = `tab-panel-${tab.id}`;
-        panel.className = 'tab-panel' + (index === 0 ? ' active' : '');
+        panel.className = 'tab-panel' + (isActive ? ' active' : '');
         panel.setAttribute('role', 'tabpanel');
         panels[tab.id] = panel;
     });
@@ -3823,6 +4128,7 @@ export async function renderProjectDetail(container, params) {
         const btn = e.target.closest('.tab-btn');
         if (!btn) return;
         const tabId = btn.dataset.tab;
+        _activeTab = { projectId, tabId };
 
         tabNav.querySelectorAll('.tab-btn').forEach((b) => {
             b.classList.remove('active');
@@ -3844,9 +4150,20 @@ export async function renderProjectDetail(container, params) {
             normProject.repositories,
             normAllRepos,
             refresh,
+            normProject.repositoryRoles,
         ),
     );
     container.appendChild(panels.repositories);
+
+    // ---- Custom Files panel ----
+    panels['custom-files'].appendChild(
+        buildCustomFilesSection(normProject.id, normProject.customFiles, refresh),
+    );
+    container.appendChild(panels['custom-files']);
+
+    // ---- Directives panel ----
+    panels.directives.appendChild(buildProjectDirectivesSection(normProject.id));
+    container.appendChild(panels.directives);
 
     // ---- Workspaces panel ----
     panels.workspaces.appendChild(
@@ -3859,10 +4176,298 @@ export async function renderProjectDetail(container, params) {
     dangerZone.className = 'danger-zone';
 
     dangerZone.appendChild(buildRenameSection(normProject));
-    dangerZone.appendChild(buildDeleteSection(normProject));
+    dangerZone.appendChild(buildDeleteSection(
+        normProject,
+        storeList.find((s) => s.storeId === normProject.storeId),
+    ));
 
     panels.danger.appendChild(dangerZone);
     container.appendChild(panels.danger);
+}
+
+```
+###  Path: `/gui/public/js/views/project-directives.js`
+
+```js
+/**
+ * Project Directives tab — Repo Parallelizer GUI.
+ *
+ * Project-wide agent directives: owner-defined single-paragraph rules that
+ * paralizer renders into the generated AGENTS.md of every workspace of the
+ * project. Rendered inside the "Directives" tab panel of `project-detail.js`.
+ *
+ * The list is fetched on its own (`api.projects.directives.list`) rather than
+ * from the project payload, and the shared `directive-list-editor.js`
+ * component re-reads it after each mutation, so this tab never forces a full
+ * project-view re-render.
+ *
+ * @module project-directives
+ */
+
+import { api } from '../api.js';
+import { buildDirectiveListEditor } from '../components/directive-list-editor.js';
+
+/** Mirror of the server's `DIRECTIVE_MAX_LENGTH` (counter limit only; the server validates). */
+export const DIRECTIVE_MAX_LENGTH = 1000;
+
+/** Mirror of the server's `DIRECTIVES_MAX_COUNT`. */
+export const DIRECTIVES_MAX_COUNT = 50;
+
+/**
+ * Build the Directives section for a project.
+ *
+ * @param {string} projectId
+ * @returns {HTMLElement} The section; its list is filled in once loaded.
+ */
+export function buildProjectDirectivesSection(projectId) {
+    const section = document.createElement('section');
+    section.className = 'project-directives-section';
+
+    const intro = document.createElement('p');
+    intro.className = 'text-secondary directives-intro';
+    intro.textContent =
+        'Directives are rules written into the generated AGENTS.md of every workspace of this ' +
+        'project, so agents entering a workspace follow them. Changes are re-rendered into all ' +
+        'workspaces automatically. Workspace-specific directives are managed per workspace.';
+    section.appendChild(intro);
+
+    const body = document.createElement('div');
+    body.className = 'directives-body';
+    body.textContent = 'Loading directives…';
+    section.appendChild(body);
+
+    const reload = () => api.projects.directives.list(projectId);
+
+    reload().then(
+        (directives) => {
+            body.replaceChildren(buildDirectiveListEditor({
+                directives,
+                maxLength: DIRECTIVE_MAX_LENGTH,
+                maxCount: DIRECTIVES_MAX_COUNT,
+                scopeLabel: 'project',
+                onCreate: (text) => api.projects.directives.create(projectId, text),
+                onUpdate: (id, text) => api.projects.directives.update(projectId, id, text),
+                onDelete: (id) => api.projects.directives.remove(projectId, id),
+                reload,
+            }));
+        },
+        (err) => {
+            const failure = document.createElement('p');
+            failure.className = 'form-error';
+            failure.setAttribute('role', 'alert');
+            failure.textContent = (err && err.message) || 'Failed to load directives.';
+            body.replaceChildren(failure);
+        },
+    );
+
+    return section;
+}
+
+```
+###  Path: `/gui/public/js/views/project-repository-roles.js`
+
+```js
+/**
+ * Repository role cell — inline click-to-edit "Role / relations" cell of the
+ * project's repository table.
+ *
+ * Clicking the cell swaps the text for an input. The role is saved on blur or
+ * Enter and cleared by saving empty text; Escape cancels the edit. The server
+ * normalises the text (single paragraph, length-limited), so the value it
+ * returns is what the cell displays afterwards.
+ *
+ * @module views/project-repository-roles
+ */
+
+import { api } from '../api.js';
+import { showToast } from '../components/toast.js';
+
+/** Mirrors REPOSITORY_ROLE_MAX_LENGTH on the server. */
+export const REPOSITORY_ROLE_MAX_LENGTH = 500;
+
+/** Placeholder shown while a repository has no role. */
+export const ROLE_PLACEHOLDER = 'Add role…';
+
+/**
+ * Build the role table cell for one repository.
+ *
+ * @param {string} projectId
+ * @param {string} repoId
+ * @param {string} [initialRole] - Stored role text; empty or missing for none.
+ * @returns {HTMLTableCellElement}
+ */
+export function buildRepositoryRoleCell(projectId, repoId, initialRole) {
+    const cell = document.createElement('td');
+    cell.className = 'repo-role-cell';
+
+    let role = typeof initialRole === 'string' ? initialRole : '';
+
+    function renderDisplay() {
+        cell.innerHTML = '';
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'repo-role-display' + (role === '' ? ' repo-role-display--empty' : '');
+        btn.textContent = role === '' ? ROLE_PLACEHOLDER : role;
+        btn.title = 'Click to edit the role / relations of this repository';
+        btn.addEventListener('click', renderEditor);
+        cell.appendChild(btn);
+    }
+
+    function renderEditor() {
+        cell.innerHTML = '';
+        const input = document.createElement('input');
+        input.type = 'text';
+        input.className = 'repo-role-input';
+        input.value = role;
+        input.maxLength = REPOSITORY_ROLE_MAX_LENGTH;
+        input.placeholder = 'e.g. Backend API; consumed by web-app';
+        input.setAttribute('aria-label', `Role / relations of ${repoId}`);
+
+        let settled = false;
+
+        async function save() {
+            if (settled) return;
+            settled = true;
+            const text = input.value.trim();
+
+            if (text === role) {
+                renderDisplay();
+                return;
+            }
+
+            input.disabled = true;
+            try {
+                const res = await api.projects.setRepositoryRole(projectId, repoId, text);
+                role = res && typeof res.role === 'string' ? res.role : text;
+                renderDisplay();
+            } catch (err) {
+                showToast(err.message || 'Failed to save the repository role.', 'error');
+                settled = false;
+                input.disabled = false;
+                input.focus();
+            }
+        }
+
+        input.addEventListener('keydown', (ev) => {
+            if (ev.key === 'Enter') {
+                ev.preventDefault();
+                save();
+            } else if (ev.key === 'Escape') {
+                ev.preventDefault();
+                settled = true;
+                renderDisplay();
+            }
+        });
+        input.addEventListener('blur', save);
+
+        cell.appendChild(input);
+        input.focus();
+    }
+
+    renderDisplay();
+    return cell;
+}
+
+```
+###  Path: `/gui/public/js/views/project-storage-section.js`
+
+```js
+/**
+ * Project "Storage" section — shows which project store holds the project and
+ * lets the user move it to another writable store.
+ *
+ * Thin mount: it performs no fetch of its own. The caller (the project view)
+ * passes the store list, so a failing `api.stores.list()` never affects this
+ * section — an empty list simply hides it.
+ */
+
+import { api } from '../api.js';
+import { showToast } from '../components/toast.js';
+import { DEFAULT_STORE_ID } from '../utils/constants.js';
+
+/**
+ * @param {Object} store
+ * @returns {boolean} Whether the store is the built-in default.
+ */
+function isDefaultStore(store) {
+    return store.kind === 'default' || store.storeId === DEFAULT_STORE_ID;
+}
+
+/**
+ * Build the Storage section, or `null` when only the default store exists.
+ *
+ * @param {{
+ *   project: { id: string, storeId?: string },
+ *   stores: Object[],
+ *   onMoved?: () => (void|Promise<void>),
+ * }} options
+ * @returns {HTMLElement|null}
+ */
+export function buildProjectStorageSection({ project, stores, onMoved }) {
+    const storeList = Array.isArray(stores) ? stores : [];
+    if (!storeList.some((s) => !isDefaultStore(s))) return null;
+
+    const currentId = project.storeId || DEFAULT_STORE_ID;
+    const current   = storeList.find((s) => s.storeId === currentId);
+
+    const section = document.createElement('section');
+    section.className = 'project-storage-section card';
+
+    const heading = document.createElement('h3');
+    heading.className = 'section-title';
+    heading.textContent = 'Storage';
+    section.appendChild(heading);
+
+    const currentLine = document.createElement('p');
+    currentLine.className = 'project-storage-current';
+    currentLine.textContent = current
+        ? `Stored in "${current.name || current.storeId}" (${current.storeId}).`
+        : `Stored in store "${currentId}".`;
+    section.appendChild(currentLine);
+
+    const targets = storeList.filter((s) => s.storeId !== currentId && s.status === 'ready');
+
+    if (targets.length > 0) {
+        const row = document.createElement('div');
+        row.className = 'project-storage-move';
+
+        const select = document.createElement('select');
+        select.className = 'form-select project-storage-select';
+        select.setAttribute('aria-label', 'Move project to store');
+        targets.forEach((s) => {
+            const opt = document.createElement('option');
+            opt.value = s.storeId;
+            opt.textContent = `${s.name || s.storeId} (${s.storeId})`;
+            select.appendChild(opt);
+        });
+        row.appendChild(select);
+
+        const moveBtn = document.createElement('button');
+        moveBtn.type = 'button';
+        moveBtn.className = 'btn btn-secondary project-storage-move-btn';
+        moveBtn.textContent = 'Move';
+        moveBtn.addEventListener('click', async () => {
+            moveBtn.disabled = true;
+            try {
+                await api.projects.moveToStore(project.id, select.value);
+                showToast('Project moved.', 'success');
+                if (onMoved) await onMoved();
+            } catch (err) {
+                showToast(err.message || 'Failed to move project.', 'error');
+                moveBtn.disabled = false;
+            }
+        });
+        row.appendChild(moveBtn);
+        section.appendChild(row);
+    }
+
+    const link = document.createElement('a');
+    link.className = 'project-storage-link';
+    link.href = '#/settings/storage';
+    link.textContent = 'Manage stores in Settings > Storage';
+    section.appendChild(link);
+
+    return section;
 }
 
 ```
@@ -3903,7 +4508,7 @@ function buildTableHead() {
     const thead = document.createElement('thead');
     const tr    = document.createElement('tr');
 
-    ['ID', 'Name', 'URL', 'Description', 'Credential', 'Actions'].forEach((label) => {
+    ['ID', 'Name', 'URL', 'Description', 'Credential', 'Sync', 'Actions'].forEach((label) => {
         const th = document.createElement('th');
         th.textContent = label;
         tr.appendChild(th);
@@ -3931,6 +4536,32 @@ const DESCRIPTION_TRUNCATE_LENGTH = 60;
 function truncateDescription(text) {
     if (text.length <= DESCRIPTION_TRUNCATE_LENGTH) return text;
     return `${text.slice(0, DESCRIPTION_TRUNCATE_LENGTH).trimEnd()}…`;
+}
+
+/**
+ * Build the "Sync" column badge for a repository row, reflecting whether
+ * workspace info sync is enabled. Sourced entirely from the already-
+ * normalised `repo.infoSync?.enabled` field (see `utils/normalise.js`), so
+ * rendering the list never issues a per-row `info-sync` status request.
+ *
+ * State is never conveyed by colour alone: the badge carries the visible
+ * text "On"/"Off" in addition to its `aria-label`.
+ *
+ * @param {boolean} enabled
+ * @returns {HTMLSpanElement}
+ */
+function buildSyncBadge(enabled) {
+    const span = document.createElement('span');
+    if (enabled) {
+        span.className   = 'sync-badge sync-badge--on';
+        span.textContent = 'On';
+        span.setAttribute('aria-label', 'Workspace info sync enabled');
+    } else {
+        span.className   = 'sync-badge sync-badge--off';
+        span.textContent = 'Off';
+        span.setAttribute('aria-label', 'Workspace info sync off');
+    }
+    return span;
 }
 
 /**
@@ -3995,6 +4626,12 @@ function buildRepoRow(repo, onChanged) {
     credentialCell.className = 'repo-credential-cell';
     credentialCell.appendChild(buildCredentialBadge(repo.credentialId));
     tr.appendChild(credentialCell);
+
+    // ---- Sync status cell ----
+    const syncCell = document.createElement('td');
+    syncCell.className = 'repo-sync-cell';
+    syncCell.appendChild(buildSyncBadge(Boolean(repo.infoSync?.enabled)));
+    tr.appendChild(syncCell);
 
     // ---- Actions cell ----
     const actionsCell = document.createElement('td');
@@ -4219,6 +4856,10 @@ export async function renderRepositories(container, _params) {
  * 4. Per matching project: `api.workspaces.list(pid)` — list workspaces.
  * 5. Per workspace: `api.status.get(pid, wid)` — extract the single repo's status.
  * 6. `api.config.webserverUrl.get()` — fetch webserver URL once.
+ * 7. `api.repositories.infoSync.status(id)` — fetched once here (separately
+ *    from the info-sync section's own internal load) purely to decide
+ *    whether the Files section (Milestone 2) starts read-only. A failed
+ *    fetch is treated the same as "disabled", the safer default.
  *
  * Steps 2–5 use `Promise.allSettled` so individual project/workspace fetch
  * failures do not abort the entire load. Failed fetches are silently skipped;
@@ -4244,6 +4885,8 @@ import { buildRepoStatusCells, updateRepoStatusCells } from '../components/repo-
 import { normaliseRepo, normaliseProject, normaliseWorkspace } from '../utils/normalise.js';
 import { STABLE_WS_ID, APP_NAME_SHORT } from '../utils/constants.js';
 import { clearElement } from '../utils/dom.js';
+import { buildRepositoryInfoSyncSection } from './repository-info-sync-section.js';
+import { buildRepositoryFilesSection } from './repository-files-section.js';
 
 // ---------------------------------------------------------------------------
 // Router reference — injected from app.js via setRouter()
@@ -4292,6 +4935,7 @@ function buildCredentialSection(repoId, storedCredentialId) {
 
     const heading = document.createElement('h2');
     heading.className   = 'section-title';
+    heading.tabIndex    = -1;
     heading.textContent = 'Credential';
     section.appendChild(heading);
 
@@ -4811,26 +5455,44 @@ function updateStatusTable(tbody, repoId, freshRows, onBranchCellClick) {
  * Render the Repository Detail view.
  *
  * Fetches repository metadata, all projects, workspaces, and Git status in
- * parallel. Then renders the header and status table. The Refresh button
- * re-fetches all status data and updates existing rows in-place.
+ * parallel. Then renders the header, the Credential section, the Workspace
+ * info sync section, the Files section (Milestone 2), and the status table.
+ * The Refresh button re-fetches all status data and updates existing rows
+ * in-place.
  *
  * @param {HTMLElement}     container - The `#app` DOM element provided by the router.
  * @param {{ id: string }}  params    - Route parameters.
+ * @returns {function(): void} Cleanup function — tears down the info-sync
+ *   and files sections (cancels their in-flight work flags). The router
+ *   stores and calls this before rendering the next view.
  */
 export function renderRepositoryDetail(container, params) {
     const repoId = params.id;
 
+    // Cleanup for the info-sync and files sections, populated once they
+    // mount. Returned synchronously below so the router can call it even if
+    // the view is navigated away from before the initial data fetch resolves.
+    let infoSyncCleanup = null;
+    let filesSectionCleanup = null;
+
     // Show loading state immediately.
     showLoading(container, 'Loading repository overview…');
 
-    // Fetch repository metadata, all projects, and webserver URL in parallel.
+    // Fetch repository metadata, all projects, webserver URL, and the
+    // repository's info-sync status (for the Files section's initial
+    // read-only decision — see the "Data loading flow" doc comment above)
+    // in parallel.
     Promise.all([
         api.repositories.get(repoId),
         api.projects.list(),
         api.config.webserverUrl.get().catch(() => null),
-    ]).then(async ([rawRepo, allProjects, webserverUrlConfig]) => {
+        api.repositories.infoSync.status(repoId).catch(() => null),
+    ]).then(async ([rawRepo, allProjects, webserverUrlConfig, infoSyncStatus]) => {
         if (!container.isConnected) return;
 
+        // Mutated in place (not reassigned) by applyRepositoryUpdate() below,
+        // so every closure that reads repo.name / repo.description continues
+        // to see the latest values without needing to be rebuilt itself.
         const repo = normaliseRepo(rawRepo);
         document.title = `${repo.name || repoId} - ${APP_NAME_SHORT}`;
 
@@ -4883,7 +5545,7 @@ export function renderRepositoryDetail(container, params) {
         // Build DOM.
         clearElement(container);
 
-        const { header, refreshBtn, lastRefreshedEl } = buildHeader(repo);
+        let { header, refreshBtn, lastRefreshedEl } = buildHeader(repo);
         let { section: statusSection, tbody } = buildStatusSection(
             currentRows, repoId, repo.name || repoId, webserverUrl, onBranchCellClick,
         );
@@ -4995,17 +5657,91 @@ export function renderRepositoryDetail(container, params) {
             }
         }
 
-        refreshBtn.addEventListener('click', doRefresh);
-
-        // Set initial timestamp from persisted value if available, otherwise show "Never".
-        lastRefreshedEl.textContent = repo.LastRefreshedAt
-            ? `Last refreshed: ${formatRelativeTime(new Date(repo.LastRefreshedAt))}`
-            : 'Last refreshed: Never';
+        /** Wires the Refresh button and sets the "Last refreshed" label on the current `header`. */
+        function bindHeader() {
+            refreshBtn.addEventListener('click', doRefresh);
+            lastRefreshedEl.textContent = repo.LastRefreshedAt
+                ? `Last refreshed: ${formatRelativeTime(new Date(repo.LastRefreshedAt))}`
+                : 'Last refreshed: Never';
+        }
+        bindHeader();
 
         const credentialSection = buildCredentialSection(repoId, repo.credentialId);
 
+        /**
+         * Applies an updated repository (currently only reachable from a
+         * successful info-sync import, which can change Name/Description) to
+         * the already-rendered header, without a full navigation.
+         *
+         * `repo` itself is mutated in place rather than reassigned, so every
+         * other closure that reads `repo.name` / `repo.description` (the
+         * workspace table's row builders, `doRefresh`) keeps seeing current
+         * values without needing to be rebuilt.
+         *
+         * @param {Object} updatedRepo - Raw repository response (PascalCase).
+         */
+        function applyRepositoryUpdate(updatedRepo) {
+            Object.assign(repo, normaliseRepo(updatedRepo));
+            document.title = `${repo.name || repoId} - ${APP_NAME_SHORT}`;
+
+            const rebuilt = buildHeader(repo);
+            container.replaceChild(rebuilt.header, header);
+            header = rebuilt.header;
+            refreshBtn = rebuilt.refreshBtn;
+            lastRefreshedEl = rebuilt.lastRefreshedEl;
+            bindHeader();
+        }
+
+        /**
+         * Scrolls to and focuses the Credential section's heading — the
+         * `configure-credential` fix action in the info-sync section's health
+         * alert (plan step 16(d)).
+         */
+        function onConfigureCredential() {
+            const heading = credentialSection.querySelector('.section-title');
+            if (!heading) return;
+            // Not implemented by jsdom (the test environment); real browsers
+            // always provide it.
+            if (typeof heading.scrollIntoView === 'function') {
+                heading.scrollIntoView({ behavior: 'smooth', block: 'start' });
+            }
+            heading.focus();
+        }
+
+        let infoSyncSection = buildRepositoryInfoSyncSection(repo, {
+            onRepositoryChanged: applyRepositoryUpdate,
+            onConfigureCredential,
+        });
+        infoSyncCleanup = infoSyncSection.cleanup;
+
+        /**
+         * Rebuilds the info-sync section from scratch — its own internal
+         * `load()` re-fetches status as a side effect of construction — so
+         * that the Files section's `onChanged` callback can "ask the info
+         * sync section to refresh its status" (plan step 8) without this WP
+         * needing to add a public refresh method to that M1-owned module.
+         */
+        function refreshInfoSyncSection() {
+            if (!container.isConnected) return;
+            const previous = infoSyncSection;
+            infoSyncSection = buildRepositoryInfoSyncSection(repo, {
+                onRepositoryChanged: applyRepositoryUpdate,
+                onConfigureCredential,
+            });
+            infoSyncCleanup = infoSyncSection.cleanup;
+            container.replaceChild(infoSyncSection.element, previous.element);
+            previous.cleanup();
+        }
+
+        const filesSection = buildRepositoryFilesSection(repo, infoSyncStatus, {
+            onChanged: refreshInfoSyncSection,
+        });
+        filesSectionCleanup = filesSection.cleanup;
+
         container.appendChild(header);
         container.appendChild(credentialSection);
+        container.appendChild(infoSyncSection.element);
+        container.appendChild(filesSection.element);
         container.appendChild(statusSection);
 
         // Show a warning toast if some fetches failed (partial data).
@@ -5045,6 +5781,1910 @@ export function renderRepositoryDetail(container, params) {
             container.appendChild(errorEl);
         }
     });
+
+    // Returned synchronously (the data load above is async) so the router
+    // can call it regardless of whether the info-sync section ever mounted.
+    return () => {
+        if (infoSyncCleanup) infoSyncCleanup();
+        if (filesSectionCleanup) filesSectionCleanup();
+    };
+}
+
+```
+###  Path: `/gui/public/js/views/repository-files-section.js`
+
+```js
+/**
+ * Repository Files Section — Repo Parallelizer GUI (Milestone 2).
+ *
+ * Renders the "Files" section on the repository detail page: small
+ * per-repository files (mainly wrapper scripts) that Paralizer writes into
+ * the repository's managed main folder (`.workspace/files/`) while info sync
+ * is enabled, and that reach workspace clones only through git — Commit &
+ * Push from the managed clone, then a pull in each workspace. Paralizer
+ * never copies these files directly into workspaces.
+ *
+ * The section wraps the shared table/editor extracted in
+ * `components/file-definition-editor.js` (WP-013) the same way
+ * `views/project-custom-files.js` does, with its own section shell: intro
+ * text, busy/error state, delete confirmation through
+ * `components/confirm-dialog.js`'s `showConfirm()`, and a read-only state
+ * (list visible, no mutation controls actionable) while info sync is
+ * disabled for the repository — files only ever reach git through the
+ * managed clone, so mutating them makes no sense without it.
+ *
+ * `formatCustomFilePath()` and `isExecutableHint()` are reused from
+ * `views/project-custom-files.js` rather than duplicated — both are pure,
+ * scope-neutral helpers (no project binding), matching this plan's
+ * "promote shared logic once a second consumer arrives" rationale.
+ *
+ * @module views/repository-files-section
+ */
+
+import { api } from '../api.js';
+import { showToast } from '../components/toast.js';
+import { showConfirm } from '../components/confirm-dialog.js';
+import { buildFileDefinitionTable, buildFileDefinitionEditor } from '../components/file-definition-editor.js';
+import { formatCustomFilePath, isExecutableHint } from './project-custom-files.js';
+import { clearElement } from '../utils/dom.js';
+
+/** Text shown while info sync is disabled — no mutation control is actionable. */
+const ENABLE_HINT = 'Enable workspace info sync above to add, edit, or delete repository files.';
+
+/** Shared title attribute for every disabled mutation control while sync is off. */
+const DISABLED_REASON = 'Enable workspace info sync above to manage repository files.';
+
+/**
+ * Normalise a repository file object from the backend (PascalCase or
+ * camelCase) into the shape `file-definition-editor.js` expects.
+ *
+ * Mirrors `normaliseCustomFile()` in `project-custom-files.js`, widened with
+ * the explicit `executable` flag repository files carry (Decision 7 of the
+ * Milestone 2 plan — project custom files have no such field, only the
+ * client-side heuristic hint).
+ *
+ * @param {Object} f
+ * @returns {{ id: string, directory: string, fileName: string, label: string, description: string, content: string, listInAgents: boolean, executable: boolean }}
+ */
+export function normaliseRepositoryFile(f) {
+    return {
+        id:           f.Id           || f.id           || '',
+        directory:    f.Directory    ?? f.directory    ?? '',
+        fileName:     f.FileName     ?? f.fileName     ?? '',
+        label:        f.Label        ?? f.label        ?? '',
+        description:  f.Description  ?? f.description  ?? '',
+        content:      f.Content      ?? f.content      ?? '',
+        listInAgents: (f.ListInAgents ?? f.listInAgents) === true,
+        executable:   (f.Executable   ?? f.executable)   === true,
+    };
+}
+
+/**
+ * Format the `sh`-invocation hint for an executable repository file, or an
+ * em dash for one that is not — rendered as the table's "Run with" column.
+ *
+ * @param {ReturnType<typeof normaliseRepositoryFile>} file
+ * @returns {string}
+ */
+function formatRunHint(file) {
+    if (!file.executable) return '—';
+    return `sh .workspace/files/${formatCustomFilePath(file.directory, file.fileName)}`;
+}
+
+/**
+ * Wire a newly-created (non-edit) editor form so its Executable checkbox
+ * tracks the heuristic default live as the file name/content change, until
+ * the user manually toggles it — after which the manual choice sticks and
+ * the heuristic no longer overrides it.
+ *
+ * Deliberately implemented here rather than in `file-definition-editor.js`:
+ * that shared module is owned by WP-013 and this plan's "no observable
+ * behaviour change" requirement keeps the project view's form (which never
+ * passes `showExecutable`) untouched. Reaching into the returned form's own
+ * inputs from the caller keeps the auto-check behaviour local to the one
+ * consumer that wants it.
+ *
+ * @param {HTMLFormElement} form
+ */
+function wireExecutableAutoCheck(form) {
+    const executableInput = form.querySelector('[name="executable"]');
+    if (!executableInput) return;
+
+    const fileNameInput = form.querySelector('[name="fileName"]');
+    const contentInput = form.querySelector('[name="content"]');
+
+    let userToggled = false;
+    executableInput.addEventListener('change', () => { userToggled = true; });
+
+    const syncFromHeuristic = () => {
+        if (userToggled) return;
+        executableInput.checked = isExecutableHint(fileNameInput.value, contentInput.value);
+    };
+    fileNameInput.addEventListener('input', syncFromHeuristic);
+    contentInput.addEventListener('input', syncFromHeuristic);
+}
+
+/**
+ * Build the "Files" section for the repository detail page.
+ *
+ * @param {{ id: string, name?: string }} repo - Normalised repository (from `normaliseRepo()`).
+ * @param {{ enabled: boolean }|null} status - The repository's info-sync status
+ *   (only `enabled` is read) at mount time — used to decide whether the
+ *   section starts read-only. `null` (e.g. the caller's own status fetch
+ *   failed) is treated the same as disabled, the safer default.
+ * @param {Object} [options]
+ * @param {function(): void} [options.onChanged] - Called after every
+ *   successful add/update/delete so the caller can ask the info-sync
+ *   section to refresh its own status (pending changes, Commit & Push
+ *   availability). Not called for a failed mutation or a cancelled delete
+ *   confirmation.
+ * @returns {{ element: HTMLElement, cleanup: function(): void }}
+ */
+export function buildRepositoryFilesSection(repo, status, options = {}) {
+    const { onChanged } = options;
+    const repoId = repo.id;
+
+    // ------------------------------------------------------------------
+    // State
+    // ------------------------------------------------------------------
+    let destroyed = false;
+    const enabled = !!(status && status.enabled);
+    /** @type {Array<ReturnType<typeof normaliseRepositoryFile>>|null} `null` until the first load resolves. */
+    let files = null;
+    /** Message shown instead of the list when the initial load fails. */
+    let loadError = null;
+
+    // ------------------------------------------------------------------
+    // Skeleton
+    // ------------------------------------------------------------------
+    const section = document.createElement('section');
+    section.className = 'repository-files-section';
+
+    const heading = document.createElement('h2');
+    heading.className = 'section-title';
+    heading.tabIndex = -1;
+    heading.textContent = 'Files';
+    section.appendChild(heading);
+
+    const intro = document.createElement('p');
+    intro.className = 'text-secondary repository-files-intro';
+    intro.textContent =
+        'Files are written to the repository\'s .workspace/files/ folder and reach workspaces ' +
+        'only after Commit & Push and a pull. Paralizer never copies them into workspaces.';
+    section.appendChild(intro);
+
+    const bodyEl = document.createElement('div');
+    bodyEl.className = 'repository-files-body';
+    section.appendChild(bodyEl);
+
+    // Toolbar + editor slot are built once and reused across renders (like
+    // project-custom-files.js), so the open editor is not torn down by an
+    // unrelated re-render triggered elsewhere.
+    const editorSlot = document.createElement('div');
+    editorSlot.className = 'custom-file-editor-slot';
+
+    const addBtn = document.createElement('button');
+    addBtn.type = 'button';
+    addBtn.className = 'btn btn-secondary btn-sm';
+    addBtn.textContent = '+ Add File';
+    if (!enabled) {
+        addBtn.disabled = true;
+        addBtn.title = DISABLED_REASON;
+    }
+    addBtn.addEventListener('click', () => openEditor(null));
+
+    // ------------------------------------------------------------------
+    // Rendering
+    // ------------------------------------------------------------------
+
+    function renderBody() {
+        if (destroyed) return;
+        clearElement(bodyEl);
+
+        if (loadError) {
+            renderLoadError();
+            return;
+        }
+        if (files === null) {
+            renderLoadingPlaceholder();
+            return;
+        }
+        renderLoaded();
+    }
+
+    function renderLoadingPlaceholder() {
+        section.setAttribute('aria-busy', 'true');
+        const p = document.createElement('p');
+        p.className = 'text-muted';
+        p.setAttribute('role', 'status');
+        p.setAttribute('aria-live', 'polite');
+        p.textContent = 'Loading repository files…';
+        bodyEl.appendChild(p);
+    }
+
+    function renderLoadError() {
+        section.removeAttribute('aria-busy');
+        const wrap = document.createElement('div');
+        wrap.className = 'info-sync-load-error';
+
+        const msg = document.createElement('p');
+        msg.className = 'text-error';
+        msg.setAttribute('role', 'alert');
+        msg.textContent = loadError;
+        wrap.appendChild(msg);
+
+        const retryBtn = document.createElement('button');
+        retryBtn.type = 'button';
+        retryBtn.className = 'btn btn-secondary btn-sm';
+        retryBtn.textContent = 'Retry';
+        retryBtn.addEventListener('click', () => { loadFiles(); });
+        wrap.appendChild(retryBtn);
+
+        bodyEl.appendChild(wrap);
+    }
+
+    function renderLoaded() {
+        section.removeAttribute('aria-busy');
+
+        if (!enabled) {
+            const hint = document.createElement('p');
+            hint.className = 'hint repository-files-enable-hint';
+            hint.textContent = ENABLE_HINT;
+            bodyEl.appendChild(hint);
+        }
+
+        if (files.length === 0) {
+            // Not `.empty-state-inline` (generic, used elsewhere on this same
+            // page by the workspace status table's own empty state) — a
+            // distinct class keeps the two states independently queryable.
+            const empty = document.createElement('p');
+            empty.className = 'repository-files-empty text-secondary';
+            empty.textContent = 'No repository files yet.';
+            bodyEl.appendChild(empty);
+        } else {
+            bodyEl.appendChild(buildTable());
+        }
+
+        const toolbar = document.createElement('div');
+        toolbar.className = 'custom-files-toolbar';
+        toolbar.appendChild(addBtn);
+        bodyEl.appendChild(toolbar);
+        bodyEl.appendChild(editorSlot);
+    }
+
+    // ------------------------------------------------------------------
+    // Table
+    // ------------------------------------------------------------------
+
+    function buildTable() {
+        const wrap = buildFileDefinitionTable({
+            files,
+            caption: 'Files of this repository',
+            formatPath: (file) => formatCustomFilePath(file.directory, file.fileName),
+            statusColumn: {
+                header: 'Run with',
+                render: formatRunHint,
+                ariaLabel: (file) => (file.executable ? '' : 'Not executable'),
+            },
+            onEdit: (file) => openEditor(file),
+            onDelete: (file) => handleDelete(file),
+        });
+
+        if (!enabled) {
+            // Read-only: the list stays visible, but no row action is
+            // actionable (plan: "with sync disabled, the list is read-only
+            // with an enable hint").
+            wrap.querySelectorAll('button').forEach((btn) => {
+                btn.disabled = true;
+                btn.title = DISABLED_REASON;
+            });
+        }
+
+        return wrap;
+    }
+
+    // ------------------------------------------------------------------
+    // Editor
+    // ------------------------------------------------------------------
+
+    /**
+     * Opens the editor for `file` (or a blank one for `null`) and hides the
+     * Add button while it is open. A no-op while sync is disabled — the
+     * caller-side controls that reach this are already disabled, but the
+     * guard keeps the function safe to call unconditionally.
+     *
+     * @param {ReturnType<typeof normaliseRepositoryFile>|null} file
+     */
+    function openEditor(file) {
+        if (!enabled) return;
+        const form = buildEditorForm(file);
+        editorSlot.replaceChildren(form);
+        addBtn.hidden = true;
+        const first = editorSlot.querySelector('input, textarea');
+        if (first) first.focus();
+    }
+
+    function closeEditor() {
+        editorSlot.replaceChildren();
+        addBtn.hidden = false;
+        addBtn.focus();
+    }
+
+    /**
+     * @param {ReturnType<typeof normaliseRepositoryFile>|null} file - `null` for a new file.
+     * @returns {HTMLFormElement}
+     */
+    function buildEditorForm(file) {
+        const isEdit = file !== null;
+
+        const form = buildFileDefinitionEditor({
+            file,
+            showExecutable: true,
+            pathPrefixLabel: '.workspace/files/',
+            computeExecutableHint: isExecutableHint,
+            formatPathPreview: formatCustomFilePath,
+            onSave: async (payload) => {
+                if (isEdit) {
+                    await api.repositories.files.update(repoId, file.id, payload);
+                } else {
+                    await api.repositories.files.create(repoId, payload);
+                }
+                showToast(`Repository file "${payload.label}" ${isEdit ? 'saved' : 'created'}.`, 'success');
+                closeEditor();
+                await afterChange();
+            },
+            onClose: closeEditor,
+        });
+
+        // Only a brand-new file's Executable checkbox auto-tracks the
+        // heuristic — an existing file keeps showing (and defaults to) its
+        // saved, explicit flag untouched.
+        if (!isEdit) wireExecutableAutoCheck(form);
+
+        return form;
+    }
+
+    /**
+     * Table row Delete handler — confirms, then deletes. Lets a cancelled
+     * confirmation's rejection propagate unchanged so the shared table's own
+     * catch re-enables the Delete button without a toast (matching
+     * `project-custom-files.js`'s established pattern).
+     *
+     * @param {ReturnType<typeof normaliseRepositoryFile>} file
+     */
+    async function handleDelete(file) {
+        await showConfirm(
+            'Delete Repository File',
+            `Delete "${file.label}" (${formatCustomFilePath(file.directory, file.fileName)})? ` +
+            'It is removed from the managed clone on the next sync, and from the repository itself ' +
+            'once committed and pushed. This cannot be undone.',
+        );
+        try {
+            await api.repositories.files.remove(repoId, file.id);
+        } catch (err) {
+            showToast(err.message || 'Failed to delete repository file.', 'error');
+            throw err;
+        }
+        showToast(`Repository file "${file.label}" deleted.`, 'success');
+        await afterChange();
+    }
+
+    /**
+     * Re-fetches this section's own file list, then asks the caller to
+     * refresh the info-sync section's status (plan: "after a save, the
+     * section asks the info sync section to refresh its status, so pending
+     * changes and the Commit & Push button update").
+     */
+    async function afterChange() {
+        await loadFiles();
+        if (!destroyed && typeof onChanged === 'function') onChanged();
+    }
+
+    // ------------------------------------------------------------------
+    // Initial load
+    // ------------------------------------------------------------------
+
+    async function loadFiles() {
+        loadError = null;
+        files = null;
+        renderBody();
+
+        try {
+            const raw = await api.repositories.files.list(repoId);
+            if (destroyed) return;
+            files = Array.isArray(raw) ? raw.map(normaliseRepositoryFile) : [];
+            renderBody();
+        } catch (err) {
+            if (destroyed) return;
+            loadError = err.message || 'Failed to load repository files.';
+            renderBody();
+        }
+    }
+
+    loadFiles();
+
+    // ------------------------------------------------------------------
+    // Public API
+    // ------------------------------------------------------------------
+
+    function cleanup() {
+        destroyed = true;
+    }
+
+    return { element: section, cleanup };
+}
+
+```
+###  Path: `/gui/public/js/views/repository-info-sync-section.js`
+
+```js
+/**
+ * Repository Info-Sync Section — Repo Parallelizer GUI.
+ *
+ * Renders the "Workspace info sync" section on the repository detail page:
+ * the enable/disable toggle (does not save until Save is pressed), a status
+ * block, the pending-files list, a health alert with fix actions, and the
+ * Refresh / Import… / Commit & Push buttons.
+ *
+ * This module owns the full interaction and accessibility contract described
+ * in the plan's step 16 "GUI Interaction & Accessibility Spec":
+ *   a) toggle/save behaviour (no implicit save, busy state, failure revert);
+ *   b) the button-enablement matrix per state, plus a global "any request in
+ *      flight" override;
+ *   c) loading/error/success feedback via `toast.js` and a single
+ *      `role="status"`/`aria-live="polite"` region for the state block;
+ *   d) the `conflict` auto-open-once-per-page-visit rule and focus
+ *      management after every modal closes;
+ *   e) post-action refresh (import notifies the caller; Save/Refresh/
+ *      Commit & Push only re-fetch this section's own status);
+ *   f) the accessibility floor for the new controls (native elements, no
+ *      colour-only state, fieldset/legend grouping is left to the modals
+ *      themselves — see `repository-info-import-modal.js`).
+ *
+ * The whole section is rebuilt on every state change rather than patched
+ * in place (the state space is small and the DOM is cheap to recreate).
+ * `safeRender()` is the one entry point every handler uses for that
+ * rebuild: it additionally restores focus to the section heading when the
+ * element that held focus before the rebuild no longer exists afterwards —
+ * this is what satisfies the "focus moves to the section heading when the
+ * opener was replaced" rule in step 16(d) without needing a special case for
+ * every action that can destroy the currently-focused control.
+ *
+ * @module views/repository-info-sync-section
+ */
+
+import { api } from '../api.js';
+import { showToast } from '../components/toast.js';
+import { showConfirm } from '../components/confirm-dialog.js';
+import { buildHealthAlert } from '../components/health-alert.js';
+import { showRepositoryInfoImportModal } from '../components/repository-info-import-modal.js';
+import { showInfoCommitDialog } from '../components/info-commit-dialog.js';
+import { clearElement } from '../utils/dom.js';
+
+// ---------------------------------------------------------------------------
+// Configuration
+// ---------------------------------------------------------------------------
+
+/** State labels (plan step 16). */
+const STATE_LABELS = {
+    'in-sync':                 'Up to date',
+    'write-required':          'Will be written on next sync',
+    'incoming':                'Import available',
+    'conflict':                'Conflict',
+    'disabled':                'Off',
+    'main-folder-unavailable': 'Main folder unavailable',
+    'invalid-file':            'Invalid info file',
+    'id-mismatch':             'Id mismatch',
+    'unsupported-schema':      'Unsupported file version',
+};
+
+/**
+ * Repository IDs whose `conflict` state has already auto-opened the import
+ * modal during this page visit. Deliberately module-level (not per-render,
+ * not per-instance) so a re-render — after `onRepositoryChanged`, Refresh,
+ * Save, Commit & Push, or navigating away and back without a page reload —
+ * never reopens the modal a second time for the same repository, and a
+ * cancelled auto-open does not reopen either (plan step 16(d)).
+ *
+ * @type {Set<string>}
+ */
+const autoOpenedConflicts = new Set();
+
+// ---------------------------------------------------------------------------
+// Button-enablement matrix (plan step 16(b))
+// ---------------------------------------------------------------------------
+
+/**
+ * Base enablement entry per state, before the "a request is in flight"
+ * override is applied. `hidden` buttons are never shown regardless of busy
+ * state; everything else becomes disabled while busy (see
+ * `computeButtonMatrix`).
+ */
+const BASE_BUTTON_MATRIX = {
+    'disabled': {
+        refresh: { hidden: true },
+        import:  { hidden: true },
+        commit:  { hidden: true },
+    },
+    'main-folder-unavailable': {
+        refresh: { hidden: true },
+        import:  { disabled: true, reason: 'The main folder is unavailable — recreate it first.' },
+        commit:  { disabled: true, reason: 'The main folder is unavailable — recreate it first.' },
+    },
+    'in-sync': {
+        refresh: {},
+        import:  { disabled: true, reason: 'No import available.' },
+        commit:  { disabled: true, reason: 'Nothing to commit.' },
+    },
+    'write-required': {
+        refresh: {},
+        import:  { disabled: true, reason: 'No import available.' },
+        commit:  {},
+    },
+    'incoming': {
+        refresh: {},
+        import:  { primary: true },
+        commit:  { disabled: true, reason: 'Resolve the import first.' },
+    },
+    'conflict': {
+        refresh: {},
+        import:  { primary: true },
+        commit:  { disabled: true, reason: 'Resolve the import first.' },
+    },
+    'invalid-file': {
+        refresh: {},
+        import:  { disabled: true, reason: 'No import available.' },
+        commit:  { disabled: true, reason: 'Resolve the info file issue first.' },
+    },
+    'id-mismatch': {
+        refresh: {},
+        import:  { disabled: true, reason: 'No import available.' },
+        commit:  { disabled: true, reason: 'Resolve the info file issue first.' },
+    },
+    'unsupported-schema': {
+        refresh: {},
+        import:  { disabled: true, reason: 'No import available.' },
+        commit:  { disabled: true, reason: 'Resolve the info file issue first.' },
+    },
+};
+
+/** Text used for every button's disabled reason while a request is in flight. */
+const BUSY_REASON = 'A request for this section is already in progress.';
+
+/**
+ * Resolve the per-button `{ hidden?, disabled?, primary?, reason? }` state
+ * for the current status and busy flag.
+ *
+ * `in-sync` with pending changes behaves like `write-required` (Commit &
+ * Push becomes available) even though the evaluator only reports
+ * `write-required` when a *new* local write is pending — an already-written
+ * file with uncommitted changes in the managed clone is still `in-sync` from
+ * the hash's point of view.
+ *
+ * @param {Object} status - `InfoSyncStatus`.
+ * @param {boolean} busy - Whether a request for this section is in flight.
+ * @returns {{ refresh: Object, import: Object, commit: Object }}
+ */
+function computeButtonMatrix(status, busy) {
+    const hasPending = Array.isArray(status.pendingChanges) && status.pendingChanges.length > 0;
+    const effectiveState = (status.state === 'in-sync' && hasPending) ? 'write-required' : status.state;
+    const base = BASE_BUTTON_MATRIX[effectiveState] || BASE_BUTTON_MATRIX['invalid-file'];
+
+    const result = {};
+    for (const key of ['refresh', 'import', 'commit']) {
+        const entry = { ...base[key] };
+        if (!entry.hidden && busy) {
+            entry.disabled = true;
+            entry.reason = BUSY_REASON;
+        }
+        result[key] = entry;
+    }
+    return result;
+}
+
+// ---------------------------------------------------------------------------
+// Small DOM helpers
+// ---------------------------------------------------------------------------
+
+/**
+ * Build a button plus its paired visually-hidden reason span, used for every
+ * action-row/fix-action button that can be disabled with an explanation
+ * (plan step 16(b): "title plus visually-hidden text tied via
+ * aria-describedby").
+ *
+ * @param {string} id - Unique `id` for the button; the reason span uses `${id}-reason`.
+ * @param {string} label
+ * @returns {{ wrap: HTMLElement, btn: HTMLButtonElement, reasonEl: HTMLElement }}
+ */
+function buildReasonedButton(id, label) {
+    const wrap = document.createElement('span');
+    wrap.className = 'info-sync-action';
+
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.id = id;
+    btn.className = 'btn btn-secondary';
+    btn.textContent = label;
+
+    const reasonEl = document.createElement('span');
+    reasonEl.className = 'sr-only';
+    reasonEl.id = `${id}-reason`;
+    reasonEl.hidden = true;
+
+    wrap.appendChild(btn);
+    wrap.appendChild(reasonEl);
+
+    return { wrap, btn, reasonEl };
+}
+
+/**
+ * Apply a resolved matrix entry (`{ hidden?, disabled?, primary?, reason? }`)
+ * to a button built by {@link buildReasonedButton}.
+ *
+ * @param {{ btn: HTMLButtonElement, reasonEl: HTMLElement }} button
+ * @param {{ hidden?: boolean, disabled?: boolean, primary?: boolean, reason?: string }} entry
+ */
+function applyButtonState({ btn, reasonEl }, entry) {
+    btn.hidden = !!entry.hidden;
+    btn.disabled = !!entry.disabled;
+    btn.classList.toggle('btn-primary', !!entry.primary);
+    btn.classList.toggle('btn-secondary', !entry.primary);
+
+    if (entry.disabled && entry.reason) {
+        btn.title = entry.reason;
+        btn.setAttribute('aria-describedby', reasonEl.id);
+        reasonEl.textContent = entry.reason;
+        reasonEl.hidden = false;
+    } else {
+        btn.removeAttribute('title');
+        btn.removeAttribute('aria-describedby');
+        reasonEl.textContent = '';
+        reasonEl.hidden = true;
+    }
+}
+
+/**
+ * Format an ISO timestamp for the status block. Falls back to the raw
+ * string when it does not parse (defensive — the server always sends ISO
+ * 8601 when present).
+ *
+ * @param {string} iso
+ * @returns {string}
+ */
+function formatTimestamp(iso) {
+    const d = new Date(iso);
+    return Number.isNaN(d.getTime()) ? iso : d.toLocaleString();
+}
+
+// ---------------------------------------------------------------------------
+// buildRepositoryInfoSyncSection
+// ---------------------------------------------------------------------------
+
+/**
+ * Build the "Workspace info sync" section for the repository detail page.
+ *
+ * @param {{ id: string, name?: string }} repo - Normalised repository (from `normaliseRepo()`).
+ * @param {Object} [options]
+ * @param {function(Object): void} [options.onRepositoryChanged] - Called with
+ *   the freshly fetched repository object after a successful import (the
+ *   only action that can change `Name`/`Description`). Not called after
+ *   Save, Refresh, Commit & Push or a health-alert fix action — those only
+ *   re-fetch this section's own status (plan step 16(e)).
+ * @param {function(): void} [options.onConfigureCredential] - Invoked by the
+ *   `configure-credential` fix action; the caller scrolls to and focuses the
+ *   Credential section of the same page.
+ * @returns {{ element: HTMLElement, cleanup: function(): void }}
+ */
+export function buildRepositoryInfoSyncSection(repo, options = {}) {
+    const { onRepositoryChanged, onConfigureCredential } = options;
+    const repoId = repo.id;
+    const repoName = repo.name || repoId;
+
+    // ------------------------------------------------------------------
+    // State
+    // ------------------------------------------------------------------
+    let destroyed = false;
+    /** @type {Object|null} Latest `InfoSyncStatus`, `null` until the first load resolves. */
+    let status = null;
+    /** @type {boolean|null} Pending (unsaved) toggle value; `null` before the first load. */
+    let pendingEnabled = null;
+    /** Whether a request specific to this section (not a modal's own request) is in flight. */
+    let busy = false;
+    /** Which busy operation is running, for toggle/Save busy labels — `'enabling' | 'disabling' | null`. */
+    let busyKind = null;
+    /** Whether a modal opened by this section (import or commit) is currently open. */
+    let modalOpen = false;
+    /** Inline `role="alert"` message shown for Save/Refresh/recreate-main-folder failures. */
+    let inlineError = null;
+    /** Message shown instead of the whole section body when the initial load fails. */
+    let loadError = null;
+
+    // ------------------------------------------------------------------
+    // Skeleton
+    // ------------------------------------------------------------------
+    const section = document.createElement('section');
+    section.className = 'repository-info-sync-section';
+
+    const heading = document.createElement('h2');
+    heading.className = 'section-title';
+    heading.tabIndex = -1;
+    heading.textContent = 'Workspace info sync';
+    section.appendChild(heading);
+
+    const bodyEl = document.createElement('div');
+    bodyEl.className = 'repository-info-sync-body';
+    section.appendChild(bodyEl);
+
+    // ------------------------------------------------------------------
+    // Rendering
+    // ------------------------------------------------------------------
+
+    /**
+     * Re-render `bodyEl` from the current state, then restore focus to the
+     * section heading when the previously-focused control no longer exists
+     * afterwards (plan step 16(d): "focus moves to the section heading when
+     * the opener was replaced").
+     */
+    function safeRender() {
+        if (destroyed) return;
+        const hadFocusInSection = section.contains(document.activeElement);
+        renderBody();
+        if (hadFocusInSection && !section.contains(document.activeElement)) {
+            heading.focus();
+        }
+    }
+
+    function renderBody() {
+        clearElement(bodyEl);
+
+        if (loadError) {
+            renderLoadError();
+            return;
+        }
+        if (!status) {
+            renderLoadingPlaceholder();
+            return;
+        }
+        renderLoaded();
+    }
+
+    function renderLoadingPlaceholder() {
+        section.setAttribute('aria-busy', 'true');
+        const p = document.createElement('p');
+        p.className = 'text-muted';
+        p.setAttribute('role', 'status');
+        p.setAttribute('aria-live', 'polite');
+        p.textContent = 'Loading sync status…';
+        bodyEl.appendChild(p);
+    }
+
+    function renderLoadError() {
+        section.removeAttribute('aria-busy');
+        const wrap = document.createElement('div');
+        wrap.className = 'info-sync-load-error';
+
+        const msg = document.createElement('p');
+        msg.className = 'text-error';
+        msg.setAttribute('role', 'alert');
+        msg.textContent = loadError;
+        wrap.appendChild(msg);
+
+        const retryBtn = document.createElement('button');
+        retryBtn.type = 'button';
+        retryBtn.className = 'btn btn-secondary btn-sm';
+        retryBtn.textContent = 'Retry';
+        retryBtn.addEventListener('click', () => {
+            loadError = null;
+            load();
+        });
+        wrap.appendChild(retryBtn);
+
+        bodyEl.appendChild(wrap);
+    }
+
+    function renderLoaded() {
+        if (busy) {
+            section.setAttribute('aria-busy', 'true');
+        } else {
+            section.removeAttribute('aria-busy');
+        }
+
+        if (inlineError) {
+            const err = document.createElement('p');
+            err.className = 'form-error';
+            err.setAttribute('role', 'alert');
+            err.textContent = inlineError;
+            bodyEl.appendChild(err);
+        }
+
+        bodyEl.appendChild(buildToggleRow());
+        bodyEl.appendChild(buildStatusBlock());
+
+        if (status.pendingChanges && status.pendingChanges.length > 0) {
+            bodyEl.appendChild(buildPendingFilesList());
+        }
+
+        const healthEl = buildHealthAlert(status.health, {
+            title: 'Workspace info sync issues',
+            actions: buildHealthActions(),
+        });
+        if (healthEl) bodyEl.appendChild(healthEl);
+
+        bodyEl.appendChild(buildActionRow());
+    }
+
+    // ------------------------------------------------------------------
+    // Toggle + Save row (plan step 16(a))
+    // ------------------------------------------------------------------
+
+    function buildToggleRow() {
+        const row = document.createElement('div');
+        row.className = 'info-sync-toggle-row';
+
+        const label = document.createElement('label');
+        label.className = 'switch-label';
+
+        const checkbox = document.createElement('input');
+        checkbox.type = 'checkbox';
+        checkbox.setAttribute('role', 'switch');
+        checkbox.id = `info-sync-toggle-${repoId}`;
+        checkbox.checked = !!pendingEnabled;
+        checkbox.disabled = busy;
+        checkbox.setAttribute('aria-describedby', `info-sync-help-${repoId}`);
+        checkbox.addEventListener('change', () => {
+            pendingEnabled = checkbox.checked;
+            inlineError = null;
+            safeRender();
+        });
+        label.appendChild(checkbox);
+
+        const text = document.createElement('span');
+        text.textContent = 'Sync workspace info';
+        label.appendChild(text);
+
+        row.appendChild(label);
+
+        const saveBtn = document.createElement('button');
+        saveBtn.type = 'button';
+        saveBtn.className = 'btn btn-primary btn-sm';
+        const dirty = pendingEnabled !== status.enabled;
+        saveBtn.disabled = busy || !dirty;
+        saveBtn.textContent = (busy && busyKind === 'enabling')
+            ? 'Cloning repository…'
+            : (busy && busyKind === 'disabling')
+                ? 'Removing clone…'
+                : 'Save';
+        saveBtn.addEventListener('click', () => { handleSave(); });
+        row.appendChild(saveBtn);
+
+        const help = document.createElement('p');
+        help.className = 'hint';
+        help.id = `info-sync-help-${repoId}`;
+        help.textContent =
+            'Enabling creates a Paralizer-managed clone of this repository and writes ' +
+            '.workspace/info.json in it with the name, description (and URL, for information), ' +
+            'keeping the file in sync afterwards and recreating it if it is ever deleted. ' +
+            'If the repository already carries workspace info that differs from this data, ' +
+            'it is offered for import. Committing those changes is a separate step (Commit & Push). ' +
+            'Credentials are never written to the file.';
+        row.appendChild(help);
+
+        if (busy && (busyKind === 'enabling' || busyKind === 'disabling')) {
+            const note = document.createElement('p');
+            note.className = 'hint';
+            note.textContent = 'This can take a while — cloning the repository runs in the background.';
+            row.appendChild(note);
+        }
+
+        return row;
+    }
+
+    // ------------------------------------------------------------------
+    // Status block (plan step 18: state pill, main folder path, branch,
+    // ahead/behind, last synced — a single live region).
+    // ------------------------------------------------------------------
+
+    function buildStatusBlock() {
+        const dl = document.createElement('dl');
+        dl.className = 'info-sync-status-block';
+        dl.setAttribute('role', 'status');
+        dl.setAttribute('aria-live', 'polite');
+
+        function addRow(labelText, valueOrNode) {
+            const dt = document.createElement('dt');
+            dt.textContent = labelText;
+            const dd = document.createElement('dd');
+            if (valueOrNode instanceof HTMLElement) {
+                dd.appendChild(valueOrNode);
+            } else {
+                dd.textContent = valueOrNode;
+            }
+            dl.appendChild(dt);
+            dl.appendChild(dd);
+        }
+
+        const pill = document.createElement('span');
+        pill.className = `status-pill info-sync-state info-sync-state--${status.state}`;
+        pill.textContent = STATE_LABELS[status.state] || status.state;
+        addRow('State', pill);
+
+        const pathEl = document.createElement('span');
+        pathEl.className = 'font-mono info-sync-main-folder-path';
+        pathEl.textContent = status.mainFolder ? status.mainFolder.path : '—';
+        addRow('Main folder', pathEl);
+
+        if (status.mainFolder && status.mainFolder.isGitRepository) {
+            addRow('Branch', status.mainFolder.currentBranch || '—');
+            addRow('Ahead / behind', `${status.mainFolder.ahead} / ${status.mainFolder.behind}`);
+        }
+
+        addRow('Last synced', status.lastSyncedAt ? formatTimestamp(status.lastSyncedAt) : 'Never');
+
+        return dl;
+    }
+
+    function buildPendingFilesList() {
+        const wrap = document.createElement('div');
+        wrap.className = 'info-sync-pending-files';
+
+        const label = document.createElement('p');
+        label.className = 'hint';
+        label.textContent = 'Pending changes:';
+        wrap.appendChild(label);
+
+        const ul = document.createElement('ul');
+        status.pendingChanges.forEach((path) => {
+            const li = document.createElement('li');
+            li.textContent = path;
+            ul.appendChild(li);
+        });
+        wrap.appendChild(ul);
+
+        return wrap;
+    }
+
+    // ------------------------------------------------------------------
+    // Health alert — fix-action registry (plan step 8's issue types)
+    // ------------------------------------------------------------------
+
+    function buildHealthActions() {
+        return {
+            'recreate-main-folder': {
+                label: 'Recreate main folder',
+                loadingLabel: 'Recreating…',
+                onClick: () => doRecreateMainFolder(),
+            },
+            'refresh': {
+                label: 'Refresh',
+                loadingLabel: 'Refreshing…',
+                onClick: () => doRefresh(),
+            },
+            'commit-push': {
+                label: 'Commit & Push',
+                onClick: () => doCommitPush(),
+            },
+            'import': {
+                label: 'Import…',
+                onClick: () => doImport(),
+            },
+            'configure-credential': {
+                label: 'Configure',
+                onClick: () => doConfigureCredential(),
+            },
+        };
+    }
+
+    // ------------------------------------------------------------------
+    // Action row (Refresh / Import… / Commit & Push)
+    // ------------------------------------------------------------------
+
+    function buildActionRow() {
+        const row = document.createElement('div');
+        row.className = 'info-sync-action-row';
+
+        const matrix = computeButtonMatrix(status, busy);
+
+        const refreshBtn = buildReasonedButton(`info-sync-refresh-${repoId}`, 'Refresh');
+        applyButtonState(refreshBtn, matrix.refresh);
+        refreshBtn.btn.addEventListener('click', () => doRefresh());
+
+        const importBtn = buildReasonedButton(`info-sync-import-${repoId}`, 'Import…');
+        applyButtonState(importBtn, matrix.import);
+        importBtn.btn.addEventListener('click', () => doImport());
+
+        const commitBtn = buildReasonedButton(`info-sync-commit-${repoId}`, 'Commit & Push');
+        applyButtonState(commitBtn, matrix.commit);
+        commitBtn.btn.addEventListener('click', () => doCommitPush());
+
+        [refreshBtn, importBtn, commitBtn].forEach((b) => row.appendChild(b.wrap));
+
+        return row;
+    }
+
+    // ------------------------------------------------------------------
+    // Actions
+    // ------------------------------------------------------------------
+
+    /** Re-fetches status without throwing; keeps the previous status on failure. */
+    async function reloadStatusSilently() {
+        try {
+            status = await api.repositories.infoSync.status(repoId);
+        } catch {
+            // Keep the previous status — any caller that needs to surface this
+            // failure has already shown its own error.
+        }
+    }
+
+    /**
+     * Opens the confirmation for a destructive action that would discard
+     * pending changes. Resolves `true` when the user confirmed, `false`
+     * when they cancelled.
+     *
+     * @param {string} title
+     * @param {string} verb - e.g. "Disabling sync" / "Recreating the main folder".
+     * @returns {Promise<boolean>}
+     */
+    async function confirmDiscard(title, verb) {
+        try {
+            await showConfirm(
+                title,
+                `${verb} will discard the pending changes in the managed clone: ` +
+                `${status.pendingChanges.join(', ')}. Continue?`,
+            );
+            return true;
+        } catch {
+            return false;
+        }
+    }
+
+    async function handleSave() {
+        if (busy) return;
+        const nextEnabled = pendingEnabled;
+        let discard = false;
+
+        if (!nextEnabled && status.pendingChanges && status.pendingChanges.length > 0) {
+            const confirmed = await confirmDiscard('Disable workspace info sync', 'Disabling sync');
+            if (!confirmed) return;
+            discard = true;
+        }
+
+        busy = true;
+        busyKind = nextEnabled ? 'enabling' : 'disabling';
+        inlineError = null;
+        safeRender();
+
+        try {
+            const input = discard ? { enabled: nextEnabled, discardPendingChanges: true } : { enabled: nextEnabled };
+            status = await api.repositories.infoSync.saveSettings(repoId, input);
+            pendingEnabled = status.enabled;
+            busy = false;
+            busyKind = null;
+            showToast(nextEnabled ? 'Sync enabled' : 'Sync disabled', 'success');
+            if (nextEnabled) notifyFilterFallback(status, 'clone');
+            safeRender();
+            maybeAutoOpenConflict();
+        } catch (err) {
+            busy = false;
+            busyKind = null;
+            // "Failed enable attempts leave no half-state in the UI ... the
+            // status is re-fetched after any failure" (plan step 16(a)).
+            await reloadStatusSilently();
+            pendingEnabled = status ? status.enabled : nextEnabled;
+            inlineError = err.message || 'Failed to save sync settings.';
+            safeRender();
+        }
+    }
+
+    async function doRefresh() {
+        if (busy) return;
+        busy = true;
+        busyKind = 'refresh';
+        inlineError = null;
+        safeRender();
+
+        const before = status;
+        try {
+            status = await api.repositories.infoSync.refresh(repoId);
+            busy = false;
+            busyKind = null;
+            showToast(describeRefreshOutcome(before, status), 'success');
+            notifyFilterFallback(status, 'fetch');
+            safeRender();
+            maybeAutoOpenConflict();
+        } catch (err) {
+            busy = false;
+            busyKind = null;
+            inlineError = err.message || 'Failed to refresh sync status.';
+            safeRender();
+        }
+    }
+
+    /**
+     * Picks one of the three refresh toasts from the plan (step 16(c)) based
+     * on the before/after status. `RepositoryInfoSyncStatus` carries no
+     * explicit "did we fast-forward" flag, so this is a best-effort read of
+     * the available fields, not a literal mirror of server-side bookkeeping.
+     *
+     * @param {Object|null} before
+     * @param {Object} after
+     * @returns {string}
+     */
+    function describeRefreshOutcome(before, after) {
+        if (after.state === 'incoming') return 'Incoming changes found — import available.';
+        const wasBehind = !!(before && before.mainFolder && before.mainFolder.behind > 0);
+        const nowBehind = !!(after.mainFolder && after.mainFolder.behind > 0);
+        if (wasBehind && !nowBehind) return 'Fetched and fast-forwarded.';
+        return 'Already up to date.';
+    }
+
+    async function doRecreateMainFolder() {
+        if (busy) return;
+        let discard = false;
+
+        if (status.pendingChanges && status.pendingChanges.length > 0) {
+            const confirmed = await confirmDiscard('Recreate main folder', 'Recreating the main folder');
+            if (!confirmed) return;
+            discard = true;
+        }
+
+        busy = true;
+        busyKind = 'recreate';
+        inlineError = null;
+        safeRender();
+
+        try {
+            status = await api.repositories.infoSync.recreateMainFolder(repoId, discard || undefined);
+            busy = false;
+            busyKind = null;
+            showToast('Main folder recreated.', 'success');
+            notifyFilterFallback(status, 'clone');
+            safeRender();
+            maybeAutoOpenConflict();
+        } catch (err) {
+            busy = false;
+            busyKind = null;
+            inlineError = err.message || 'Failed to recreate the main folder.';
+            safeRender();
+        }
+    }
+
+    async function doImport() {
+        if (busy || modalOpen) return;
+        busy = true;
+        busyKind = 'import';
+        inlineError = null;
+        safeRender();
+
+        let preview;
+        try {
+            preview = await api.repositories.infoSync.importPreview(repoId);
+        } catch (err) {
+            busy = false;
+            busyKind = null;
+            inlineError = err.message || 'Failed to load the import preview.';
+            safeRender();
+            return;
+        }
+
+        busy = false;
+        busyKind = null;
+        modalOpen = true;
+        safeRender();
+
+        const { applied } = await showRepositoryInfoImportModal({ repoId, repoName, preview });
+        if (destroyed) return;
+        modalOpen = false;
+
+        if (applied) {
+            showToast('Import applied.', 'success');
+
+            // Import is the only action that can change Name/Description, so
+            // it is the only one that notifies the caller (step 16(e)).
+            try {
+                const updatedRepo = await api.repositories.get(repoId);
+                if (!destroyed && typeof onRepositoryChanged === 'function') {
+                    onRepositoryChanged(updatedRepo);
+                }
+            } catch {
+                // Best-effort — the header/table refresh is secondary to this
+                // section's own status, which is re-fetched below regardless.
+            }
+
+            await reloadStatusSilently();
+        }
+
+        if (destroyed) return;
+        safeRender();
+    }
+
+    /**
+     * Shows the shared partial-clone-filtering fallback notice when `result`
+     * reports it, replacing what would otherwise be a fourth inline copy of
+     * the same toast (Enable, Refresh, Recreate, and Commit & Push each call
+     * this after their own success toast, rather than duplicating the text
+     * and condition locally).
+     *
+     * @param {{ filterFallback?: boolean }|null|undefined} result
+     * @param {'clone'|'fetch'} transfer - which git operation the fallback applied to.
+     */
+    function notifyFilterFallback(result, transfer) {
+        if (result && result.filterFallback) {
+            showToast(`The remote does not support partial-clone filtering — a full ${transfer} was used.`, 'info');
+        }
+    }
+
+    /**
+     * Builds the success toast text for a Commit & Push outcome.
+     *
+     * Names the pushed commit when both a `commitSha` and the main folder's
+     * `defaultBranch` are known (`Pushed {sha7} to {branch}.`); falls back to
+     * the generic `Committed and pushed.` otherwise — e.g. an older server
+     * response shape, or a repository whose main folder was recreated
+     * between the dialog opening and the commit landing.
+     *
+     * @param {{ commitSha?: string }} result - `CommitPushResult` from `commitPush()`.
+     * @returns {string}
+     */
+    function describeCommitOutcome(result) {
+        const branch = status.mainFolder ? status.mainFolder.defaultBranch : undefined;
+        if (result && result.commitSha && branch) {
+            return `Pushed ${result.commitSha.slice(0, 7)} to ${branch}.`;
+        }
+        return 'Committed and pushed.';
+    }
+
+    async function doCommitPush() {
+        if (busy || modalOpen) return;
+        modalOpen = true;
+        safeRender();
+
+        // The dialog performs the commit itself (see info-commit-dialog.js);
+        // it already surfaces its own errors inline in its modal, so errors
+        // from Commit & Push never reach this section's inline alert.
+        const outcome = await showInfoCommitDialog({
+            repoId,
+            pendingFiles: status.pendingChanges,
+            defaultMessage: status.defaultCommitMessage,
+        });
+        if (destroyed) return;
+        modalOpen = false;
+
+        if (outcome !== null) {
+            showToast(describeCommitOutcome(outcome.result), 'success');
+            notifyFilterFallback(outcome.result, 'fetch');
+            await reloadStatusSilently();
+        }
+
+        if (destroyed) return;
+        safeRender();
+        maybeAutoOpenConflict();
+    }
+
+    function doConfigureCredential() {
+        if (typeof onConfigureCredential === 'function') onConfigureCredential();
+    }
+
+    /**
+     * Auto-opens the import modal for a `conflict` state, at most once per
+     * repository per page visit (plan step 16(d)).
+     *
+     * There is no human "opener" for an auto-open, so the section heading
+     * is focused first — this gives `modal-shell.js`'s own focus-restoration
+     * a sane target to return to once the modal closes (Cancel or Apply),
+     * instead of leaving focus on `<body>`.
+     */
+    function maybeAutoOpenConflict() {
+        if (destroyed || !status || status.state !== 'conflict') return;
+        if (modalOpen || busy) return;
+        if (autoOpenedConflicts.has(repoId)) return;
+        autoOpenedConflicts.add(repoId);
+        heading.focus();
+        doImport();
+    }
+
+    // ------------------------------------------------------------------
+    // Initial load
+    // ------------------------------------------------------------------
+
+    async function load() {
+        loadError = null;
+        status = null;
+        safeRender();
+
+        try {
+            status = await api.repositories.infoSync.status(repoId);
+            if (destroyed) return;
+            pendingEnabled = status.enabled;
+            safeRender();
+            maybeAutoOpenConflict();
+        } catch (err) {
+            if (destroyed) return;
+            loadError = err.message || 'Failed to load sync status.';
+            safeRender();
+        }
+    }
+
+    load();
+
+    // ------------------------------------------------------------------
+    // Public API
+    // ------------------------------------------------------------------
+
+    function cleanup() {
+        destroyed = true;
+    }
+
+    return { element: section, cleanup };
+}
+
+```
+###  Path: `/gui/public/js/views/settings-storage.js`
+
+```js
+/**
+ * Settings > Storage tab — Repo Parallelizer GUI.
+ *
+ * Manages project stores: lists the built-in default store (read-only row)
+ * and the registered folder stores, surfaces conflicts, problems and
+ * "content changed since review" banners, and offers the per-store actions
+ * Edit, Refresh, Materialize, Regenerate, Aliases and Disconnect plus the
+ * Create and Connect store flows.
+ *
+ * Exports `buildStorageTab()`, which returns `{ element, cleanup }`. `cleanup`
+ * sets a `destroyed` flag checked by every async continuation, so a response
+ * arriving after the user navigated away never touches a detached tree.
+ *
+ * The tab owns no Save footer: every action is applied immediately through
+ * `api.stores`.
+ */
+
+import { api } from '../api.js';
+import { showToast } from '../components/toast.js';
+import { showConfirm } from '../components/confirm-dialog.js';
+import { showStoreFormDialog } from '../components/store-form-dialog.js';
+import { showStoreConnectDialog } from '../components/store-connect-dialog.js';
+import { showStoreMaterializeDialog } from '../components/store-materialize-dialog.js';
+import { STORE_DISCONNECT_NOTICE } from '../components/store-trust-warning.js';
+import { normaliseRepo } from '../utils/normalise.js';
+import { clearElement } from '../utils/dom.js';
+import { DEFAULT_STORE_ID } from '../utils/constants.js';
+
+// ---------------------------------------------------------------------------
+// Small DOM helpers
+// ---------------------------------------------------------------------------
+
+/**
+ * @param {string} text
+ * @param {string} className
+ * @param {() => (void|Promise<void>)} onClick
+ * @returns {HTMLButtonElement}
+ */
+function buildButton(text, className, onClick) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = className;
+    btn.textContent = text;
+    btn.addEventListener('click', onClick);
+    return btn;
+}
+
+/**
+ * @param {string} text
+ * @returns {HTMLTableCellElement}
+ */
+function buildCell(text) {
+    const td = document.createElement('td');
+    td.textContent = text;
+    return td;
+}
+
+/**
+ * @param {string} status - A `StoreStatusCode`.
+ * @returns {HTMLSpanElement}
+ */
+function buildStatusBadge(status) {
+    const span = document.createElement('span');
+    span.className = `store-status-badge store-status-badge--${status}`;
+    span.textContent = status;
+    return span;
+}
+
+// ---------------------------------------------------------------------------
+// Alias panel
+// ---------------------------------------------------------------------------
+
+/**
+ * Build the alias editor of one store: a table of aliases (change/remove,
+ * dangling flagged) and an add form.
+ *
+ * @param {string} storeId
+ * @param {{ onChanged: () => void, isDestroyed: () => boolean }} hooks
+ * @returns {{ element: HTMLElement, load: () => Promise<void> }}
+ */
+export function buildAliasPanel(storeId, { onChanged, isDestroyed }) {
+    const element = document.createElement('div');
+    element.className = 'store-alias-panel';
+
+    const tableHost = document.createElement('div');
+    element.appendChild(tableHost);
+
+    const errorEl = document.createElement('p');
+    errorEl.className = 'error-message';
+    errorEl.setAttribute('role', 'alert');
+    errorEl.hidden = true;
+    element.appendChild(errorEl);
+
+    let localRepos = [];
+
+    /** Typed values of the add form; they survive `render()` and clear after a successful add. */
+    let draftSource = '';
+    let draftTarget = '';
+
+    function showError(message) {
+        errorEl.textContent = message;
+        errorEl.hidden = !message;
+    }
+
+    /** Build a `<select>` of local repositories; keeps an unknown (dangling) value selectable. */
+    function buildRepoSelect(selected, label) {
+        const select = document.createElement('select');
+        select.className = 'form-select';
+        select.setAttribute('aria-label', label);
+        const ids = localRepos.map((r) => r.id);
+        const options = selected && !ids.includes(selected) ? [selected, ...ids] : ids;
+        options.forEach((id) => {
+            const opt = document.createElement('option');
+            opt.value = id;
+            opt.textContent = id;
+            select.appendChild(opt);
+        });
+        if (selected) select.value = selected;
+        return select;
+    }
+
+    async function mutate(fn, failureMessage) {
+        showError('');
+        try {
+            await fn();
+        } catch (err) {
+            if (!isDestroyed()) showError(err.message || failureMessage);
+            return;
+        }
+        if (isDestroyed()) return;
+        await load();
+        onChanged();
+    }
+
+    /** Add-form submit: clears the draft only once the server accepted the alias. */
+    async function addAlias(source, target) {
+        showError('');
+        try {
+            await api.stores.aliases.set(storeId, source, target);
+        } catch (err) {
+            if (!isDestroyed()) showError(err.message || 'Failed to add the alias.');
+            return;
+        }
+        if (isDestroyed()) return;
+        draftSource = '';
+        draftTarget = '';
+        await load();
+        onChanged();
+    }
+
+    function render(aliases) {
+        clearElement(tableHost);
+
+        if (aliases.length === 0) {
+            const empty = document.createElement('p');
+            empty.className = 'empty-state';
+            empty.textContent = 'No repository aliases.';
+            tableHost.appendChild(empty);
+        } else {
+            const table = document.createElement('table');
+            table.className = 'store-alias-table';
+            const thead = document.createElement('thead');
+            const hr = document.createElement('tr');
+            ['Store repository ID', 'Local repository', 'Actions'].forEach((t) => {
+                const th = document.createElement('th');
+                th.textContent = t;
+                hr.appendChild(th);
+            });
+            thead.appendChild(hr);
+            table.appendChild(thead);
+
+            const tbody = document.createElement('tbody');
+            aliases.forEach((alias) => {
+                const tr = document.createElement('tr');
+                tr.dataset.storeRepositoryId = alias.storeRepositoryId;
+                if (alias.dangling) tr.classList.add('store-alias-row--dangling');
+
+                tr.appendChild(buildCell(alias.storeRepositoryId));
+
+                const targetTd = document.createElement('td');
+                const select = buildRepoSelect(alias.localRepositoryId, `Local repository for ${alias.storeRepositoryId}`);
+                targetTd.appendChild(select);
+                if (alias.dangling) {
+                    const flag = document.createElement('span');
+                    flag.className = 'store-status-badge store-status-badge--dangling';
+                    flag.textContent = 'dangling';
+                    flag.title = 'The target repository is no longer registered.';
+                    targetTd.appendChild(flag);
+                }
+                tr.appendChild(targetTd);
+
+                const actionsTd = document.createElement('td');
+                actionsTd.appendChild(buildButton('Change', 'btn btn-secondary btn-sm alias-change-btn', () =>
+                    mutate(
+                        () => api.stores.aliases.set(storeId, alias.storeRepositoryId, select.value),
+                        'Failed to change the alias.',
+                    )));
+                actionsTd.appendChild(buildButton('Remove', 'btn btn-danger btn-sm alias-remove-btn', () =>
+                    mutate(
+                        () => api.stores.aliases.remove(storeId, alias.storeRepositoryId),
+                        'Failed to remove the alias.',
+                    )));
+                tr.appendChild(actionsTd);
+                tbody.appendChild(tr);
+            });
+            table.appendChild(tbody);
+            tableHost.appendChild(table);
+        }
+
+        // ---- Add form ----
+        const form = document.createElement('form');
+        form.className = 'store-alias-add form-inline';
+        form.noValidate = true;
+
+        const sourceInput = document.createElement('input');
+        sourceInput.type = 'text';
+        sourceInput.name = 'storeRepositoryId';
+        sourceInput.className = 'form-input';
+        sourceInput.placeholder = 'store repository ID';
+        sourceInput.setAttribute('aria-label', 'Store repository ID');
+
+        sourceInput.value = draftSource;
+        sourceInput.addEventListener('input', () => { draftSource = sourceInput.value; });
+
+        const targetSelect = buildRepoSelect(draftTarget, 'Local repository');
+        targetSelect.name = 'localId';
+        targetSelect.addEventListener('change', () => { draftTarget = targetSelect.value; });
+
+        const addBtn = document.createElement('button');
+        addBtn.type = 'submit';
+        addBtn.className = 'btn btn-primary btn-sm';
+        addBtn.textContent = 'Add alias';
+
+        form.appendChild(sourceInput);
+        form.appendChild(targetSelect);
+        form.appendChild(addBtn);
+        form.addEventListener('submit', (event) => {
+            event.preventDefault();
+            const source = sourceInput.value.trim();
+            if (!source || !targetSelect.value) {
+                showError('Enter a store repository ID and choose a local repository.');
+                return;
+            }
+            addAlias(source, targetSelect.value);
+        });
+        tableHost.appendChild(form);
+    }
+
+    async function load() {
+        try {
+            const [aliases, repos] = await Promise.all([
+                api.stores.aliases.list(storeId),
+                api.repositories.list(),
+            ]);
+            if (isDestroyed()) return;
+            localRepos = (Array.isArray(repos) ? repos : []).map(normaliseRepo);
+            render(Array.isArray(aliases) ? aliases : []);
+        } catch (err) {
+            if (isDestroyed()) return;
+            clearElement(tableHost);
+            showError(err.message || 'Failed to load the aliases.');
+        }
+    }
+
+    return { element, load };
+}
+
+// ---------------------------------------------------------------------------
+// Storage tab
+// ---------------------------------------------------------------------------
+
+/**
+ * Build the Storage tab content.
+ *
+ * @returns {{ element: HTMLElement, cleanup: () => void }}
+ */
+export function buildStorageTab() {
+    let destroyed = false;
+    const isDestroyed = () => destroyed;
+
+    /** Store IDs whose alias panel is expanded; survives reloads. */
+    const openAliasPanels = new Set();
+
+    const element = document.createElement('section');
+    element.className = 'settings-section storage-tab';
+
+    const heading = document.createElement('h2');
+    heading.textContent = 'Project Stores';
+    element.appendChild(heading);
+
+    const intro = document.createElement('p');
+    intro.className = 'text-muted';
+    intro.textContent =
+        'A store holds shareable project definitions. The built-in default store always exists; ' +
+        'connect folder stores to share projects through version control.';
+    element.appendChild(intro);
+
+    const toolbar = document.createElement('div');
+    toolbar.className = 'storage-toolbar';
+    element.appendChild(toolbar);
+
+    const bannersHost = document.createElement('div');
+    bannersHost.className = 'store-banners';
+    element.appendChild(bannersHost);
+
+    const tableHost = document.createElement('div');
+    tableHost.className = 'storage-table-container';
+    element.appendChild(tableHost);
+
+    const problemsHost = document.createElement('div');
+    problemsHost.className = 'store-problems';
+    element.appendChild(problemsHost);
+
+    // ---- Shared action plumbing ----
+
+    /** Run `fn`, toast failures, and reload the list afterwards. */
+    async function runAction(btn, fn, successMessage) {
+        btn.disabled = true;
+        try {
+            await fn();
+            if (successMessage && !destroyed) showToast(successMessage, 'success');
+        } catch (err) {
+            if (err && err.message === 'User cancelled') {
+                btn.disabled = false;
+                return;
+            }
+            if (!destroyed) showToast(err.message || 'The action failed.', 'error');
+        }
+        if (destroyed) return;
+        await load();
+    }
+
+    function asDialogStore(store) {
+        return { id: store.storeId, name: store.name, description: store.description };
+    }
+
+    // ---- Toolbar ----
+    toolbar.appendChild(buildButton('Create store', 'btn btn-primary storage-create-btn', async () => {
+        try {
+            await showStoreFormDialog({ mode: 'create' });
+        } catch {
+            return; // cancelled
+        }
+        if (!destroyed) await load();
+    }));
+    toolbar.appendChild(buildButton('Connect store', 'btn btn-secondary storage-connect-btn', async () => {
+        try {
+            await showStoreConnectDialog();
+        } catch {
+            return; // cancelled
+        }
+        if (!destroyed) await load();
+    }));
+
+    // ---- Rendering ----
+
+    function renderBanners(stores) {
+        clearElement(bannersHost);
+        stores.filter((s) => s.contentChangedSinceReview).forEach((store) => {
+            const banner = document.createElement('div');
+            banner.className = 'store-banner store-banner--changed';
+            banner.setAttribute('role', 'status');
+            banner.dataset.storeId = store.storeId;
+
+            const text = document.createElement('span');
+            text.textContent =
+                `The content of store "${store.name}" changed since you last reviewed it. ` +
+                'Check what changed (directives and executable files in particular) before relying on it.';
+            banner.appendChild(text);
+
+            const ackBtn = buildButton('Mark reviewed', 'btn btn-secondary btn-sm store-acknowledge-btn', () =>
+                runAction(ackBtn, () => api.stores.acknowledge(store.storeId), 'Store marked as reviewed.'));
+            banner.appendChild(ackBtn);
+            bannersHost.appendChild(banner);
+        });
+    }
+
+    function buildStoreRow(store) {
+        const isDefault = store.kind === 'default' || store.storeId === DEFAULT_STORE_ID;
+        const tr = document.createElement('tr');
+        tr.dataset.storeId = store.storeId;
+        if (isDefault) tr.classList.add('store-row--default');
+
+        tr.appendChild(buildCell(store.storeId));
+        tr.appendChild(buildCell(store.name || ''));
+        tr.appendChild(buildCell(store.description || ''));
+        const pathTd = buildCell(store.rootPath || '');
+        pathTd.className = 'store-path-cell';
+        tr.appendChild(pathTd);
+
+        const statusTd = document.createElement('td');
+        statusTd.appendChild(buildStatusBadge(store.status));
+        tr.appendChild(statusTd);
+
+        const actionsTd = document.createElement('td');
+        actionsTd.className = 'store-actions-cell';
+        if (isDefault) {
+            const note = document.createElement('span');
+            note.className = 'text-muted';
+            note.textContent = 'Built-in';
+            actionsTd.appendChild(note);
+        } else {
+            const add = (text, cls, handler) => {
+                const btn = buildButton(text, `btn btn-sm ${cls}`, () => handler(btn));
+                actionsTd.appendChild(btn);
+            };
+            add('Edit', 'btn-secondary store-edit-btn', async (btn) => {
+                btn.disabled = true;
+                try {
+                    await showStoreFormDialog({ mode: 'edit', store: asDialogStore(store) });
+                } catch {
+                    btn.disabled = false;
+                    return;
+                }
+                if (!destroyed) await load();
+            });
+            add('Refresh', 'btn-secondary store-refresh-btn', (btn) =>
+                runAction(btn, () => api.stores.refresh(store.storeId), 'Store refreshed.'));
+            add('Materialize', 'btn-secondary store-materialize-btn', (btn) =>
+                runAction(btn, () => showStoreMaterializeDialog({ store: asDialogStore(store) })));
+            add('Regenerate', 'btn-secondary store-regenerate-btn', (btn) =>
+                runAction(btn, async () => {
+                    const result = await api.stores.regenerate(store.storeId);
+                    const failed = (result.projects || []).reduce((n, p) => n + p.failed.length, 0);
+                    if (failed > 0) {
+                        showToast('Regeneration finished with failures; see the error log.', 'error');
+                    }
+                }, 'Workspace files regenerated.'));
+            add('Aliases', 'btn-secondary store-aliases-btn', () => toggleAliases(store.storeId));
+            add('Disconnect', 'btn-danger store-disconnect-btn', (btn) =>
+                runAction(btn, async () => {
+                    await showConfirm('Disconnect store', STORE_DISCONNECT_NOTICE);
+                    await api.stores.disconnect(store.storeId);
+                }, `Store "${store.name}" disconnected.`));
+        }
+        tr.appendChild(actionsTd);
+        return tr;
+    }
+
+    function buildAliasRow(store) {
+        const tr = document.createElement('tr');
+        tr.className = 'store-alias-row';
+        tr.dataset.storeId = store.storeId;
+        const td = document.createElement('td');
+        td.colSpan = 6;
+        const panel = buildAliasPanel(store.storeId, { onChanged: refreshSilently, isDestroyed });
+        td.appendChild(panel.element);
+        tr.appendChild(td);
+        panel.load();
+        return tr;
+    }
+
+    function toggleAliases(storeId) {
+        if (openAliasPanels.has(storeId)) openAliasPanels.delete(storeId);
+        else openAliasPanels.add(storeId);
+        if (lastStores) renderTable(lastStores);
+    }
+
+    let lastStores = null;
+
+    function renderTable(stores) {
+        clearElement(tableHost);
+
+        const table = document.createElement('table');
+        table.className = 'storage-table';
+        const thead = document.createElement('thead');
+        const hr = document.createElement('tr');
+        ['Id', 'Name', 'Description', 'Path', 'Status', 'Actions'].forEach((t) => {
+            const th = document.createElement('th');
+            th.textContent = t;
+            hr.appendChild(th);
+        });
+        thead.appendChild(hr);
+        table.appendChild(thead);
+
+        const tbody = document.createElement('tbody');
+        stores.forEach((store) => {
+            tbody.appendChild(buildStoreRow(store));
+            if (openAliasPanels.has(store.storeId)) tbody.appendChild(buildAliasRow(store));
+        });
+        table.appendChild(tbody);
+        tableHost.appendChild(table);
+    }
+
+    function renderProblems(stores) {
+        clearElement(problemsHost);
+        const items = [];
+        stores.forEach((store) => {
+            if (store.conflicts > 0) {
+                items.push(`${store.name}: ${store.conflicts} project ID(s) in conflict with another store.`);
+            }
+            if (store.danglingAliases > 0) {
+                items.push(`${store.name}: ${store.danglingAliases} repository alias(es) point to repositories that are no longer registered.`);
+            }
+            (store.problems || []).forEach((p) => {
+                items.push(`${store.name}: ${p.projectId ? `[${p.projectId}] ` : ''}${p.message}`);
+            });
+            if (store.localStateQuarantinePath) {
+                items.push(`${store.name}: a corrupt local-state file was set aside at ${store.localStateQuarantinePath}.`);
+            }
+        });
+        if (items.length === 0) return;
+
+        const title = document.createElement('h3');
+        title.textContent = 'Conflicts and problems';
+        problemsHost.appendChild(title);
+        const ul = document.createElement('ul');
+        ul.className = 'store-problem-list';
+        items.forEach((text) => {
+            const li = document.createElement('li');
+            li.textContent = text;
+            ul.appendChild(li);
+        });
+        problemsHost.appendChild(ul);
+    }
+
+    function render(stores) {
+        lastStores = stores;
+        renderBanners(stores);
+        renderTable(stores);
+        renderProblems(stores);
+    }
+
+    /** Reload the list without disturbing open alias panels' own rendering. */
+    async function refreshSilently() {
+        try {
+            const stores = await api.stores.list();
+            if (destroyed) return;
+            lastStores = Array.isArray(stores) ? stores : [];
+            renderBanners(lastStores);
+            renderProblems(lastStores);
+        } catch {
+            // Non-fatal: the banners and problems list stay as they were.
+        }
+    }
+
+    async function load() {
+        try {
+            const stores = await api.stores.list();
+            if (destroyed) return;
+            render(Array.isArray(stores) ? stores : []);
+        } catch (err) {
+            if (destroyed) return;
+            clearElement(tableHost);
+            const errorEl = document.createElement('p');
+            errorEl.className = 'error-message';
+            errorEl.setAttribute('role', 'alert');
+            errorEl.textContent = err.message || 'Failed to load the stores.';
+            tableHost.appendChild(errorEl);
+        }
+    }
+
+    const loading = document.createElement('p');
+    loading.className = 'text-muted';
+    loading.textContent = 'Loading…';
+    tableHost.appendChild(loading);
+    load();
+
+    return {
+        element,
+        cleanup() {
+            destroyed = true;
+        },
+    };
 }
 
 ```
@@ -5054,7 +7694,13 @@ export function renderRepositoryDetail(container, params) {
 /**
  * Settings View — Repo Parallelizer GUI.
  *
- * Renders four settings sections:
+ * Renders a tab shell with two tabs, reachable by deep link:
+ *   - **General** (`#/settings`, default) — the four settings sections below
+ *     plus the shared Save footer.
+ *   - **Storage** (`#/settings/storage`) — project store management, see
+ *     `settings-storage.js`. Built lazily on first activation; it has no Save footer.
+ *
+ * The General tab renders four settings sections:
  *   1. **Git Credentials** — table of labeled per-host PATs (Label, Host, Token, Actions) with add/inline-edit/delete controls.
  *   2. **Repositories Refresh Delay** — number input for `gitPollingIntervalSeconds`
  *      with client-side validation (min 10) and save/feedback.
@@ -5064,10 +7710,11 @@ export function renderRepositoryDetail(container, params) {
  *   4. **Notes Display** — number inputs for card height (px) and column count
  *      with client-side range validation and save/feedback.
  *
- * This view has no side-effects (no polling), so it returns no cleanup function.
+ * The only side-effect is the Storage tab's in-flight requests; the view returns
+ * a cleanup function that stops them from touching a detached DOM tree.
  *
  * @param {HTMLElement} container - The `#app` root element supplied by the router.
- * @param {Object}      _params   - Route params (none for this route).
+ * @param {Object}      _params   - Route params (`tab` on `#/settings/:tab`).
  */
 
 import { api } from '../api.js';
@@ -5076,6 +7723,7 @@ import { showConfirm } from '../components/confirm-dialog.js';
 import { APP_NAME_SHORT } from '../utils/constants.js';
 import { createFormField, validateRequired } from '../components/form-helpers.js';
 import { clearElement } from '../utils/dom.js';
+import { buildStorageTab } from './settings-storage.js';
 
 // ---------------------------------------------------------------------------
 // Table rendering
@@ -5926,43 +8574,39 @@ function buildNotesDisplaySection() {
 }
 
 // ---------------------------------------------------------------------------
+// Tab shell
+// ---------------------------------------------------------------------------
+
+/** Settings tabs; `hash` is the deep link each tab owns. */
+const SETTINGS_TABS = [
+    { id: 'general', label: 'General', hash: '#/settings' },
+    { id: 'storage', label: 'Storage', hash: '#/settings/storage' },
+];
+
+// ---------------------------------------------------------------------------
 // View entry point
 // ---------------------------------------------------------------------------
 
 /**
- * Render the Settings view into `container`.
+ * Build the General tab content: the four settings sections and the shared
+ * Save footer. The DOM is exactly what the view rendered before tabs existed.
  *
- * No cleanup function is returned because this view has no side-effects:
- * it does not start polling, install global event listeners, or hold any
- * external resources. The router does not need to call a teardown. This
- * is consistent with the `repositories` view, which follows the same pattern.
- *
- * @param {HTMLElement} container - The `#app` root element supplied by the router.
- * @param {Object}      _params   - Route params (none for this route).
- * @returns {void}
+ * @param {HTMLElement} panel - The General tab panel to fill.
  */
-export function renderSettings(container, _params) {
-    document.title = 'Settings - ' + APP_NAME_SHORT;
-    clearElement(container);
-
-    // Page heading
-    const heading = document.createElement('h1');
-    heading.textContent = 'Settings';
-    container.appendChild(heading);
-
+function buildGeneralPanel(panel) {
     // Credentials section
     const credentials = buildCredentialsSection();
-    container.appendChild(credentials.element);
+    panel.appendChild(credentials.element);
 
     // ---- Remaining sections ----
     const refreshDelay = buildRefreshDelaySection();
-    container.appendChild(refreshDelay.element);
+    panel.appendChild(refreshDelay.element);
 
     const webserverUrl = buildWebserverUrlSection();
-    container.appendChild(webserverUrl.element);
+    panel.appendChild(webserverUrl.element);
 
     const notesDisplay = buildNotesDisplaySection();
-    container.appendChild(notesDisplay.element);
+    panel.appendChild(notesDisplay.element);
 
     // ---- Form footer ----
     const footer = document.createElement('footer');
@@ -5973,7 +8617,7 @@ export function renderSettings(container, _params) {
     saveBtn.className = 'btn btn-primary';
     saveBtn.textContent = 'Save Settings';
     footer.appendChild(saveBtn);
-    container.appendChild(footer);
+    panel.appendChild(footer);
 
     saveBtn.addEventListener('click', async () => {
         saveBtn.disabled = true;
@@ -5994,6 +8638,93 @@ export function renderSettings(container, _params) {
             saveBtn.textContent = 'Save Settings';
         }
     });
+}
+
+/**
+ * Render the Settings view into `container`.
+ *
+ * @param {HTMLElement} container - The `#app` root element supplied by the router.
+ * @param {{ tab?: string }} [params] - Route params; `tab` selects the initial tab
+ *   (`general` or `storage`, anything else falls back to `general`).
+ * @returns {function(): void} Cleanup function for the Storage tab.
+ */
+export function renderSettings(container, params) {
+    document.title = 'Settings - ' + APP_NAME_SHORT;
+    clearElement(container);
+
+    // Page heading
+    const heading = document.createElement('h1');
+    heading.textContent = 'Settings';
+    container.appendChild(heading);
+
+    const requestedTab = params && typeof params.tab === 'string' ? params.tab : 'general';
+    const initialTab = SETTINGS_TABS.some((t) => t.id === requestedTab) ? requestedTab : 'general';
+
+    // ---- Tab navigation ----
+    const tabNav = document.createElement('nav');
+    tabNav.className = 'tab-nav';
+    tabNav.setAttribute('role', 'tablist');
+
+    const panels = {};
+    SETTINGS_TABS.forEach((tab) => {
+        const isActive = tab.id === initialTab;
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'tab-btn' + (isActive ? ' active' : '');
+        btn.textContent = tab.label;
+        btn.setAttribute('role', 'tab');
+        btn.setAttribute('aria-selected', isActive ? 'true' : 'false');
+        btn.setAttribute('aria-controls', `settings-tab-panel-${tab.id}`);
+        btn.dataset.tab = tab.id;
+        tabNav.appendChild(btn);
+
+        const panel = document.createElement('div');
+        panel.id = `settings-tab-panel-${tab.id}`;
+        panel.className = 'tab-panel' + (isActive ? ' active' : '');
+        panel.setAttribute('role', 'tabpanel');
+        panels[tab.id] = panel;
+    });
+    container.appendChild(tabNav);
+
+    // ---- General panel (always built) ----
+    buildGeneralPanel(panels.general);
+    container.appendChild(panels.general);
+
+    // ---- Storage panel (built on first activation) ----
+    container.appendChild(panels.storage);
+    let storageTab = null;
+
+    function ensureStorageTab() {
+        if (storageTab) return;
+        storageTab = buildStorageTab();
+        panels.storage.appendChild(storageTab.element);
+    }
+
+    function activate(tabId) {
+        tabNav.querySelectorAll('.tab-btn').forEach((b) => {
+            const active = b.dataset.tab === tabId;
+            b.classList.toggle('active', active);
+            b.setAttribute('aria-selected', active ? 'true' : 'false');
+        });
+        Object.entries(panels).forEach(([id, p]) => p.classList.toggle('active', id === tabId));
+        if (tabId === 'storage') ensureStorageTab();
+    }
+
+    tabNav.addEventListener('click', (e) => {
+        const btn = e.target.closest('.tab-btn');
+        if (!btn) return;
+        const tab = SETTINGS_TABS.find((t) => t.id === btn.dataset.tab);
+        if (!tab) return;
+        activate(tab.id);
+        // replaceState neither fires hashchange nor re-renders the view.
+        history.replaceState(null, '', tab.hash);
+    });
+
+    if (initialTab === 'storage') ensureStorageTab();
+
+    return () => {
+        if (storageTab) storageTab.cleanup();
+    };
 }
 
 ```
@@ -6082,10 +8813,12 @@ import { api }               from '../api.js';
 import { showToast }         from '../components/toast.js';
 import { showConfirm }       from '../components/confirm-dialog.js';
 import { buildRepoStatusCells, makeBranchTrigger, updateRepoStatusCells } from '../components/repo-status-cells.js';
+import { buildHealthAlert } from '../components/health-alert.js';
 import { createFormField, validateRequired, WORKSPACE_ID_PATTERN } from '../components/form-helpers.js';
 import { normaliseProject, normaliseWorkspace } from '../utils/normalise.js';
 import { STABLE_WS_ID, APP_NAME_SHORT, CREDENTIAL_MISSING_SENTINEL } from '../utils/constants.js';
 import { clearElement } from '../utils/dom.js';
+import { buildWorkspaceDirectivesSection } from './workspace-directives.js';
 
 // ---------------------------------------------------------------------------
 // Router reference — injected from app.js via setRouter()
@@ -6845,6 +9578,8 @@ function buildRefreshToolbar() {
  * Build a health alert section element from a workspace health report.
  * Returns `null` when the workspace is healthy (no issues to display).
  *
+ * Thin wrapper around the shared {@link buildHealthAlert} component: maps
+ * this view's three known fix actions onto the component's action registry.
  * Fix-action buttons are wired via the `callbacks` argument so the
  * caller can inject async handlers that match the surrounding view's
  * closure state (project/workspace IDs, toast helper, etc.).
@@ -6855,7 +9590,7 @@ function buildRefreshToolbar() {
  * access to IDs held in the view's closure, triggers a loading indicator, or
  * awaits a network request. Use direct navigation (e.g., `window.location.hash`)
  * when the action is self-contained and requires no view-level coordination.
- * The `configure-credential` branch is an example of the latter: it navigates
+ * The `configure-credential` entry is an example of the latter: it navigates
  * directly to `#/repositories` without involving `callbacks` at all.
  *
  * @param {{ healthy: boolean, issues: Array<{ type: string, severity: string, message: string, fixAction: string, repositoryId?: string }> }|null} healthReport
@@ -6866,92 +9601,24 @@ function buildRefreshToolbar() {
  * @returns {HTMLElement|null}
  */
 function buildHealthAlertSection(healthReport, callbacks) {
-    if (
-        !healthReport ||
-        healthReport.healthy ||
-        !Array.isArray(healthReport.issues) ||
-        healthReport.issues.length === 0
-    ) {
-        return null;
-    }
-
-    const section = document.createElement('div');
-    section.className = 'health-alert';
-
-    const title = document.createElement('div');
-    title.className = 'health-alert-title';
-    title.textContent = 'Workspace health issues detected';
-    section.appendChild(title);
-
-    for (const issue of healthReport.issues) {
-        const row = document.createElement('div');
-        row.className = 'health-alert-issue';
-
-        const msg = document.createElement('span');
-        msg.className = 'health-alert-issue__message';
-        msg.textContent = issue.message;
-        row.appendChild(msg);
-
-        if (issue.fixAction === 'regenerate-workspace-file') {
-            const actionWrap = document.createElement('span');
-            actionWrap.className = 'health-alert-issue__action';
-
-            const btn = document.createElement('button');
-            btn.type = 'button';
-            btn.className = 'btn btn-secondary btn-sm';
-            btn.textContent = 'Regenerate Files';
-            btn.addEventListener('click', async () => {
-                btn.disabled = true;
-                btn.textContent = 'Regenerating\u2026';
-                try {
-                    await callbacks.onRegenerate();
-                } finally {
-                    btn.disabled = false;
-                    btn.textContent = 'Regenerate Files';
-                }
-            });
-            actionWrap.appendChild(btn);
-            row.appendChild(actionWrap);
-        } else if (issue.fixAction === 'setup-workspace') {
-            const actionWrap = document.createElement('span');
-            actionWrap.className = 'health-alert-issue__action';
-
-            const btn = document.createElement('button');
-            btn.type = 'button';
-            btn.className = 'btn btn-secondary btn-sm';
-            btn.textContent = 'Fix Setup';
-            btn.addEventListener('click', async () => {
-                btn.disabled = true;
-                btn.textContent = 'Setting up\u2026';
-                try {
-                    await callbacks.onSetup();
-                } finally {
-                    btn.disabled = false;
-                    btn.textContent = 'Fix Setup';
-                }
-            });
-            actionWrap.appendChild(btn);
-            row.appendChild(actionWrap);
-        } else if (issue.fixAction === 'configure-credential') {
-            const actionWrap = document.createElement('span');
-            actionWrap.className = 'health-alert-issue__action';
-
-            const btn = document.createElement('button');
-            btn.type = 'button';
-            btn.className = 'btn btn-secondary btn-sm';
-            btn.textContent = 'Configure';
-            btn.addEventListener('click', () => {
-                window.location.hash = '#/repositories';
-            });
-            actionWrap.appendChild(btn);
-            row.appendChild(actionWrap);
-        }
-        // Issues with an unknown fixAction render the message row without a button.
-
-        section.appendChild(row);
-    }
-
-    return section;
+    return buildHealthAlert(healthReport, {
+        actions: {
+            'regenerate-workspace-file': {
+                label: 'Regenerate Files',
+                loadingLabel: 'Regenerating\u2026',
+                onClick: () => callbacks.onRegenerate(),
+            },
+            'setup-workspace': {
+                label: 'Fix Setup',
+                loadingLabel: 'Setting up\u2026',
+                onClick: () => callbacks.onSetup(),
+            },
+            'configure-credential': {
+                label: 'Configure',
+                onClick: () => { window.location.hash = '#/repositories'; },
+            },
+        },
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -7514,6 +10181,9 @@ export function renderWorkspaceDetail(container, params) {
             await api.workspaces.update(projectId, wid, { notes });
         }));
 
+        // Workspace directives — rules rendered into this workspace's AGENTS.md.
+        container.appendChild(buildWorkspaceDirectivesSection(projectId, wid));
+
         // Start polling countdown when there are repos to update.
         if (tbody && repos.length > 0) {
             startCountdown();
@@ -7553,8 +10223,86 @@ export function renderWorkspaceDetail(container, params) {
 }
 
 ```
+###  Path: `/gui/public/js/views/workspace-directives.js`
+
+```js
+/**
+ * Workspace directives section — Repo Parallelizer GUI.
+ *
+ * Workspace-specific agent directives: owner-defined single-paragraph rules
+ * that paralizer renders into the generated AGENTS.md of this one workspace
+ * (project-wide directives are managed on the project page). Mounted by
+ * `workspace-detail.js` below the Notes section.
+ *
+ * The list is fetched on its own (`api.workspaces.directives.list`) and the
+ * shared `directive-list-editor.js` component re-reads it after each
+ * mutation, so the host view never re-renders.
+ *
+ * @module workspace-directives
+ */
+
+import { api } from '../api.js';
+import { buildDirectiveListEditor } from '../components/directive-list-editor.js';
+import { DIRECTIVE_MAX_LENGTH, DIRECTIVES_MAX_COUNT } from './project-directives.js';
+
+/**
+ * Build the "Workspace directives" section.
+ *
+ * @param {string} projectId
+ * @param {string} wid - Workspace ID.
+ * @returns {HTMLElement} The section; its list is filled in once loaded.
+ */
+export function buildWorkspaceDirectivesSection(projectId, wid) {
+    const section = document.createElement('section');
+    section.className = 'workspace-directives-section';
+
+    const heading = document.createElement('h3');
+    heading.className = 'workspace-directives-heading';
+    heading.textContent = 'Workspace directives';
+    section.appendChild(heading);
+
+    const intro = document.createElement('p');
+    intro.className = 'text-secondary directives-intro';
+    intro.textContent =
+        'Directives are rules written into the generated AGENTS.md of this workspace only, ' +
+        'so agents entering it follow them. Project-wide directives are managed on the project page.';
+    section.appendChild(intro);
+
+    const body = document.createElement('div');
+    body.className = 'directives-body';
+    body.textContent = 'Loading directives…';
+    section.appendChild(body);
+
+    const reload = () => api.workspaces.directives.list(projectId, wid);
+
+    reload().then(
+        (directives) => {
+            body.replaceChildren(buildDirectiveListEditor({
+                directives,
+                maxLength: DIRECTIVE_MAX_LENGTH,
+                maxCount: DIRECTIVES_MAX_COUNT,
+                scopeLabel: 'workspace',
+                onCreate: (text) => api.workspaces.directives.create(projectId, wid, text),
+                onUpdate: (id, text) => api.workspaces.directives.update(projectId, wid, id, text),
+                onDelete: (id) => api.workspaces.directives.remove(projectId, wid, id),
+                reload,
+            }));
+        },
+        (err) => {
+            const failure = document.createElement('p');
+            failure.className = 'form-error';
+            failure.setAttribute('role', 'alert');
+            failure.textContent = (err && err.message) || 'Failed to load directives.';
+            body.replaceChildren(failure);
+        },
+    );
+
+    return section;
+}
+
+```
 ---
 **File Statistics**
-- **Size**: 280.72 KB
-- **Lines**: 7557
+- **Size**: 385.64 KB
+- **Lines**: 10309
 File: `modules/gui/architecture-views.md`

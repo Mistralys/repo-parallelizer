@@ -12,7 +12,10 @@ _SOURCE: REST API route handlers_
             └── notes.ts
             └── projects.ts
             └── repositories.ts
+            └── repository-files.ts
+            └── repository-info-sync.ts
             └── status.ts
+            └── stores.ts
             └── version.ts
             └── workspaces.ts
 
@@ -24,9 +27,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Router } from '../router.js';
 import type { BranchOrchestrator } from '../../orchestration/branch-orchestrator.js';
 import type { WorkspaceManager } from '../../models/workspace/workspace.manager.js';
-// NotFoundError is used in the orchestrator catch block (GET branches handler).
-import { NotFoundError } from '../../errors.js';
-import { parseJsonBody, sendJson, sendError, isPlainObject } from '../requestUtils.js';
+import { errorStatus, sendJson, sendError, isPlainObject, readObjectBody } from '../requestUtils.js';
 import type { BranchInfo } from '../../git/git.types.js';
 import type { WorkspaceInfo } from '../../models/workspace/workspace.types.js';
 
@@ -90,7 +91,7 @@ export function registerBranchRoutes(
             }
             return ws;
         } catch (err) {
-            sendError(res, 404, err instanceof Error ? err.message : 'Not found.');
+            sendError(res, errorStatus(err, 404), err instanceof Error ? err.message : 'Not found.');
             return undefined;
         }
     }
@@ -122,11 +123,8 @@ export function registerBranchRoutes(
             const payload: BranchesResponse = { branches, suggestions };
             sendJson(res, 200, payload);
         } catch (err) {
-            if (err instanceof NotFoundError) {
-                sendError(res, 404, err.message);
-            } else {
-                sendError(res, 500, 'Internal server error.');
-            }
+            const status = errorStatus(err, 500);
+            sendError(res, status, status === 500 || !(err instanceof Error) ? 'Internal server error.' : err.message);
         }
     });
 
@@ -144,18 +142,8 @@ export function registerBranchRoutes(
         // Validate workspace existence before touching the filesystem.
         if (resolveWorkspace(res, projectId, workspaceId) === undefined) return;
 
-        let body: unknown;
-        try {
-            body = await parseJsonBody(req);
-        } catch (err) {
-            sendError(res, 400, err instanceof Error ? err.message : 'Invalid request body.');
-            return;
-        }
-
-        if (!isPlainObject(body)) {
-            sendError(res, 400, 'Request body must be a JSON object.');
-            return;
-        }
+        const body = await readObjectBody(req, res);
+        if (body === undefined) return;
 
         const { assignments } = body as { assignments?: unknown };
 
@@ -198,7 +186,7 @@ import type { AppConfig, GitCredentialEntry } from '../../config/config.types.js
 import type { PollingManager } from '../pollingManager.js';
 import type { ErrorLogManager } from '../../error-log/error-log.manager.js';
 import { saveConfigField } from '../../config/config.js';
-import { parseJsonBody, sendJson, sendError, isPlainObject } from '../requestUtils.js';
+import { sendJson, sendError, readObjectBody } from '../requestUtils.js';
 import { toKebabCase } from '../../utils/slug.js';
 
 // Polling-interval bounds — shared with settings UI (gui/public/js/views/settings.js).
@@ -408,18 +396,8 @@ export function registerConfigRoutes(options: ConfigRoutesOptions): void {
         res: ServerResponse,
         _params: Record<string, string>,
     ): Promise<void> => {
-        let body: unknown;
-        try {
-            body = await parseJsonBody(req);
-        } catch (err) {
-            sendError(res, 400, err instanceof Error ? err.message : 'Invalid request body.');
-            return;
-        }
-
-        if (!isPlainObject(body)) {
-            sendError(res, 400, 'Request body must be a JSON object.');
-            return;
-        }
+        const body = await readObjectBody(req, res);
+        if (body === undefined) return;
 
         const { id, label, host, token } = body as {
             id?: unknown;
@@ -613,18 +591,8 @@ export function registerConfigRoutes(options: ConfigRoutesOptions): void {
         res: ServerResponse,
         _params: Record<string, string>,
     ): Promise<void> => {
-        let body: unknown;
-        try {
-            body = await parseJsonBody(req);
-        } catch (err) {
-            sendError(res, 400, err instanceof Error ? err.message : 'Invalid request body.');
-            return;
-        }
-
-        if (!isPlainObject(body)) {
-            sendError(res, 400, 'Request body must be a JSON object.');
-            return;
-        }
+        const body = await readObjectBody(req, res);
+        if (body === undefined) return;
 
         const { seconds } = body as { seconds?: unknown };
 
@@ -684,18 +652,8 @@ export function registerConfigRoutes(options: ConfigRoutesOptions): void {
         res: ServerResponse,
         _params: Record<string, string>,
     ): Promise<void> => {
-        let body: unknown;
-        try {
-            body = await parseJsonBody(req);
-        } catch (err) {
-            sendError(res, 400, err instanceof Error ? err.message : 'Invalid request body.');
-            return;
-        }
-
-        if (!isPlainObject(body)) {
-            sendError(res, 400, 'Request body must be a JSON object.');
-            return;
-        }
+        const body = await readObjectBody(req, res);
+        if (body === undefined) return;
 
         const { url } = body as { url?: unknown };
 
@@ -752,18 +710,8 @@ export function registerConfigRoutes(options: ConfigRoutesOptions): void {
         res: ServerResponse,
         _params: Record<string, string>,
     ): Promise<void> => {
-        let body: unknown;
-        try {
-            body = await parseJsonBody(req);
-        } catch (err) {
-            sendError(res, 400, err instanceof Error ? err.message : 'Invalid request body.');
-            return;
-        }
-
-        if (!isPlainObject(body)) {
-            sendError(res, 400, 'Request body must be a JSON object.');
-            return;
-        }
+        const body = await readObjectBody(req, res);
+        if (body === undefined) return;
 
         const { notesCardHeight, notesColumns } = body as {
             notesCardHeight?: unknown;
@@ -1094,17 +1042,18 @@ import type { Router } from '../router.js';
 import type { ProjectManager } from '../../models/project/project.manager.js';
 import type { WorkspaceArtifactsOrchestrator } from '../../orchestration/workspace-artifacts.js';
 import type { RepositoryOrchestrator } from '../../orchestration/repository-orchestrator.js';
+import type { StoreOrchestrator } from '../../orchestration/store-orchestrator.js';
 import type { ErrorLogManager } from '../../error-log/error-log.manager.js';
-import { NotFoundError } from '../../errors.js';
-import { parseJsonBody, sendJson, sendError, isPlainObject } from '../requestUtils.js';
+import { errorStatus, sendJson, sendError, readStringField, readObjectBody } from '../requestUtils.js';
 import type { ProjectData } from '../../models/project/project.types.js';
+import type { CustomFileInput } from '../../models/project/custom-file.js';
 
 // ---------------------------------------------------------------------------
 // Route registration
 // ---------------------------------------------------------------------------
 
 /**
- * Registers the eight standard routes for the `/api/projects` resource group
+ * Registers the standard routes for the `/api/projects` resource group
  * and its nested `/repositories` sub-resource on the provided `Router` instance.
  *
  * All handlers delegate to the supplied `ProjectManager` (and optionally
@@ -1115,12 +1064,35 @@ import type { ProjectData } from '../../models/project/project.types.js';
  * |--------|-------------------------------------------|---------|---------|
  * | GET    | /api/projects                             | 200     | —       |
  * | GET    | /api/projects/:id                         | 200     | 404     |
- * | POST   | /api/projects                             | 201     | 400     |
+ * | POST   | /api/projects                             | 201     | 400/404/409 |
  * | PUT    | /api/projects/:id                         | 200     | 404     |
- * | PUT    | /api/projects/:id/rename                  | 200     | 404/400 |
+ * | PUT    | /api/projects/:id/rename                  | 200     | 404/400/409 |
+ * | PUT    | /api/projects/:id/store                   | 200     | 404/400/409 |
  * | DELETE | /api/projects/:id                         | 204     | 404     |
  * | POST   | /api/projects/:id/repositories            | 200     | 404/400 |
  * | DELETE | /api/projects/:id/repositories/:repoId   | 204     | 404, 500 |
+ * | GET    | /api/projects/:id/custom-files            | 200     | 404     |
+ * | POST   | /api/projects/:id/custom-files            | 201     | 404/400 |
+ * | PUT    | /api/projects/:id/custom-files/:fileId    | 200     | 404/400 |
+ * | DELETE | /api/projects/:id/custom-files/:fileId    | 204     | 404     |
+ * | GET    | /api/projects/:id/directives              | 200     | 404     |
+ * | POST   | /api/projects/:id/directives              | 201     | 404/400 |
+ * | PUT    | /api/projects/:id/directives/:directiveId | 200     | 404/400 |
+ * | DELETE | /api/projects/:id/directives/:directiveId | 204     | 404     |
+ * | PUT    | /api/projects/:id/repositories/:repoId/role | 200   | 404/400 |
+ *
+ * `GET /api/projects` entries carry `StoreId`; `GET /api/projects/:id` adds a
+ * `StoreId` field (from `getStoreIdOf`, it is not part of `ProjectData`).
+ * `POST /api/projects` accepts an optional `storeId`; `PUT /:id/store { storeId }`
+ * moves a project to another store without regenerating any artefact. A
+ * `Store*Error` (or any `ConflictError`) thrown by a handler answers 409 with
+ * its message, an unknown store or project 404.
+ *
+ * The directive and role mutations (request bodies `{ text }` and `{ role }`)
+ * are followed by a best-effort `refreshProjectIndexes()` that rewrites the
+ * index files of every workspace of the project; a failure is logged as a
+ * warning and does not change the response. Workspace-scoped directives live
+ * in `routes/workspaces.ts`.
  *
  * The four lifecycle handlers that mutate a project's metadata or
  * workspace/repository set — `PUT /:id`, `DELETE /:id`, `PUT /:id/rename`,
@@ -1159,6 +1131,11 @@ export function registerProjectRoutes(
      */
     repositoryOrchestrator: RepositoryOrchestrator,
     errorLogManager: ErrorLogManager,
+    /**
+     * Store orchestrator; `PUT /:id/store` calls `moveProject()` on it so a
+     * move writes the `move-project` audit entry, as the CLI does.
+     */
+    storeOrchestrator: StoreOrchestrator,
 ): void {
     /**
      * Records a `Severity: 'warning'` entry when an artefact-choke-point call
@@ -1206,6 +1183,7 @@ export function registerProjectRoutes(
         res: ServerResponse,
         projectId: string,
     ): ProjectData | undefined {
+        // A `StoreUnavailableError` propagates to the router safety net (409).
         const project = projectManager.getById(projectId);
         if (project === undefined) {
             sendError(res, 404, `Project with ID "${projectId}" not found.`);
@@ -1236,7 +1214,14 @@ export function registerProjectRoutes(
     ): void => {
         const project = resolveProject(res, params['id']);
         if (project === undefined) return;
-        sendJson(res, 200, project);
+        let storeId: string;
+        try {
+            storeId = projectManager.getStoreIdOf(project.Id);
+        } catch (err) {
+            sendError(res, errorStatus(err, 404), err instanceof Error ? err.message : 'Project not found.');
+            return;
+        }
+        sendJson(res, 200, { ...project, StoreId: storeId });
     });
 
     // ------------------------------------------------------------------
@@ -1247,24 +1232,15 @@ export function registerProjectRoutes(
         res: ServerResponse,
         _params: Record<string, string>,
     ): Promise<void> => {
-        let body: unknown;
-        try {
-            body = await parseJsonBody(req);
-        } catch (err) {
-            sendError(res, 400, err instanceof Error ? err.message : 'Invalid request body.');
-            return;
-        }
+        const body = await readObjectBody(req, res);
+        if (body === undefined) return;
 
-        if (!isPlainObject(body)) {
-            sendError(res, 400, 'Request body must be a JSON object.');
-            return;
-        }
-
-        const { name, repositoryIds, description, id } = body as {
+        const { name, repositoryIds, description, id, storeId } = body as {
             name?: unknown;
             repositoryIds?: unknown;
             description?: unknown;
             id?: unknown;
+            storeId?: unknown;
         };
 
         if (typeof name !== 'string' || name.trim() === '') {
@@ -1287,14 +1263,19 @@ export function registerProjectRoutes(
             }
         }
 
+        if (storeId !== undefined && (typeof storeId !== 'string' || storeId.trim() === '')) {
+            sendError(res, 400, 'Field storeId must be a non-empty string.');
+            return;
+        }
+
         const explicitId = typeof id === 'string' ? id : undefined;
         const desc = typeof description === 'string' ? description : undefined;
 
         try {
-            const project = projectManager.create(name.trim(), repoIds, desc, explicitId);
+            const project = projectManager.create(name.trim(), repoIds, desc, explicitId, storeId);
             sendJson(res, 201, project);
         } catch (err) {
-            sendError(res, 400, err instanceof Error ? err.message : 'Could not create project.');
+            sendError(res, errorStatus(err, 400), err instanceof Error ? err.message : 'Could not create project.');
         }
     });
 
@@ -1308,18 +1289,8 @@ export function registerProjectRoutes(
     ): Promise<void> => {
         const id = params['id'];
 
-        let body: unknown;
-        try {
-            body = await parseJsonBody(req);
-        } catch (err) {
-            sendError(res, 400, err instanceof Error ? err.message : 'Invalid request body.');
-            return;
-        }
-
-        if (!isPlainObject(body)) {
-            sendError(res, 400, 'Request body must be a JSON object.');
-            return;
-        }
+        const body = await readObjectBody(req, res);
+        if (body === undefined) return;
 
         const { name, description } = body as { name?: unknown; description?: unknown };
 
@@ -1345,7 +1316,30 @@ export function registerProjectRoutes(
 
             sendJson(res, 200, updated);
         } catch (err) {
-            sendError(res, 404, err instanceof Error ? err.message : 'Project not found.');
+            sendError(res, errorStatus(err, 404), err instanceof Error ? err.message : 'Project not found.');
+        }
+    });
+
+    // ------------------------------------------------------------------
+    // PUT /api/projects/:id/store — move to another store
+    // ------------------------------------------------------------------
+    router.put('/api/projects/:id/store', async (
+        req: IncomingMessage,
+        res: ServerResponse,
+        params: Record<string, string>,
+    ): Promise<void> => {
+        const targetStoreId = await readStringField(req, res, 'storeId');
+        if (targetStoreId === undefined) return;
+        if (targetStoreId.trim() === '') {
+            sendError(res, 400, 'Field storeId must be a non-empty string.');
+            return;
+        }
+        try {
+            // No artefact regeneration: the project's content and workspaces are unchanged.
+            const moved = storeOrchestrator.moveProject(params['id'], targetStoreId.trim());
+            sendJson(res, 200, { ...moved, StoreId: targetStoreId.trim() });
+        } catch (err) {
+            sendError(res, errorStatus(err, 400), err instanceof Error ? err.message : 'Could not move project.');
         }
     });
 
@@ -1359,18 +1353,8 @@ export function registerProjectRoutes(
     ): Promise<void> => {
         const oldId = params['id'];
 
-        let body: unknown;
-        try {
-            body = await parseJsonBody(req);
-        } catch (err) {
-            sendError(res, 400, err instanceof Error ? err.message : 'Invalid request body.');
-            return;
-        }
-
-        if (!isPlainObject(body)) {
-            sendError(res, 400, 'Request body must be a JSON object.');
-            return;
-        }
+        const body = await readObjectBody(req, res);
+        if (body === undefined) return;
 
         const { newId } = body as { newId?: unknown };
 
@@ -1401,8 +1385,7 @@ export function registerProjectRoutes(
             sendJson(res, 200, renamed);
         } catch (err) {
             const msg = err instanceof Error ? err.message : 'Could not rename project.';
-            const is404 = err instanceof NotFoundError;
-            sendError(res, is404 ? 404 : 400, msg);
+            sendError(res, errorStatus(err, 400), msg);
         }
     });
 
@@ -1419,12 +1402,19 @@ export function registerProjectRoutes(
         // Captured before removal — the workspace list is unavailable once the
         // project's data file is gone, and it's needed to remove every
         // workspace's artefact set below.
-        const project = projectManager.getById(projectId);
-
+        let project: ProjectData | undefined;
         try {
+            project = projectManager.getById(projectId);
             projectManager.remove(projectId);
-        } catch {
-            sendError(res, 404, `Project with ID "${projectId}" not found.`);
+        } catch (err) {
+            const status = errorStatus(err, 404);
+            sendError(
+                res,
+                status,
+                err instanceof Error && status === 409
+                    ? err.message
+                    : `Project with ID "${projectId}" not found.`,
+            );
             return;
         }
 
@@ -1443,6 +1433,256 @@ export function registerProjectRoutes(
     });
 
     // ------------------------------------------------------------------
+    // Custom files — /api/projects/:id/custom-files[/:fileId]
+    //
+    //   Request bodies are camelCase (`directory`, `fileName`, `label`,
+    //   `description`, `content`, `listInAgents`); responses carry the stored
+    //   PascalCase `CustomFile` shape. Every mutation syncs the files into all
+    //   workspaces through the artefact choke-point; delete and move/rename
+    //   first remove the previous on-disk copies. A sync failure is logged as
+    //   a warning and does not change the response.
+    // ------------------------------------------------------------------
+
+    /**
+     * Parses and type-checks a custom file request body. Sends a 400 and
+     * returns `undefined` when the shape is wrong; content rules (paths, size,
+     * collisions) are enforced later by `ProjectManager`.
+     */
+    async function readCustomFileBody(
+        req: IncomingMessage,
+        res: ServerResponse,
+    ): Promise<CustomFileInput | undefined> {
+        const body = await readObjectBody(req, res);
+        if (body === undefined) return undefined;
+
+        const b = body as Record<string, unknown>;
+        for (const key of ['fileName', 'label', 'content'] as const) {
+            if (typeof b[key] !== 'string') {
+                sendError(res, 400, `Missing required field: ${key} (string).`);
+                return undefined;
+            }
+        }
+        for (const key of ['directory', 'description'] as const) {
+            if (b[key] !== undefined && typeof b[key] !== 'string') {
+                sendError(res, 400, `Field ${key} must be a string.`);
+                return undefined;
+            }
+        }
+        if (b['listInAgents'] !== undefined && typeof b['listInAgents'] !== 'boolean') {
+            sendError(res, 400, 'Field listInAgents must be a boolean.');
+            return undefined;
+        }
+
+        return {
+            Directory: (b['directory'] as string | undefined) ?? '',
+            FileName: b['fileName'] as string,
+            Label: b['label'] as string,
+            Description: (b['description'] as string | undefined) ?? '',
+            Content: b['content'] as string,
+            ListInAgents: b['listInAgents'] === true,
+        };
+    }
+
+    router.get('/api/projects/:id/custom-files', (
+        _req: IncomingMessage,
+        res: ServerResponse,
+        params: Record<string, string>,
+    ): void => {
+        try {
+            sendJson(res, 200, projectManager.listCustomFiles(params['id']));
+        } catch (err) {
+            sendError(res, errorStatus(err, 404), err instanceof Error ? err.message : 'Project not found.');
+        }
+    });
+
+    router.post('/api/projects/:id/custom-files', async (
+        req: IncomingMessage,
+        res: ServerResponse,
+        params: Record<string, string>,
+    ): Promise<void> => {
+        const projectId = params['id'];
+        if (resolveProject(res, projectId) === undefined) return;
+
+        const input = await readCustomFileBody(req, res);
+        if (input === undefined) return;
+
+        try {
+            const created = projectManager.addCustomFile(projectId, input);
+            try {
+                workspaceArtifacts.regenerateProject(projectId);
+            } catch (err) {
+                logArtifactWarning('add-custom-file', projectId, undefined, err);
+            }
+            sendJson(res, 201, created);
+        } catch (err) {
+            sendError(res, errorStatus(err, 400), err instanceof Error ? err.message : 'Could not add custom file.');
+        }
+    });
+
+    router.put('/api/projects/:id/custom-files/:fileId', async (
+        req: IncomingMessage,
+        res: ServerResponse,
+        params: Record<string, string>,
+    ): Promise<void> => {
+        const projectId = params['id'];
+        if (resolveProject(res, projectId) === undefined) return;
+
+        const input = await readCustomFileBody(req, res);
+        if (input === undefined) return;
+
+        try {
+            const { previous, updated } = projectManager.updateCustomFile(projectId, params['fileId'], input);
+            try {
+                // A moved or renamed file must not leave its old copy behind.
+                if (previous.Directory !== updated.Directory || previous.FileName !== updated.FileName) {
+                    workspaceArtifacts.removeCustomFileCopies(projectId, previous);
+                }
+                workspaceArtifacts.regenerateProject(projectId);
+            } catch (err) {
+                logArtifactWarning('update-custom-file', projectId, undefined, err);
+            }
+            sendJson(res, 200, updated);
+        } catch (err) {
+            sendError(res, errorStatus(err, 400), err instanceof Error ? err.message : 'Could not update custom file.');
+        }
+    });
+
+    router.delete('/api/projects/:id/custom-files/:fileId', (
+        _req: IncomingMessage,
+        res: ServerResponse,
+        params: Record<string, string>,
+    ): void => {
+        const projectId = params['id'];
+
+        try {
+            const removed = projectManager.removeCustomFile(projectId, params['fileId']);
+            try {
+                workspaceArtifacts.removeCustomFileCopies(projectId, removed);
+                workspaceArtifacts.regenerateProject(projectId);
+            } catch (err) {
+                logArtifactWarning('delete-custom-file', projectId, undefined, err);
+            }
+            res.writeHead(204, {});
+            res.end('');
+        } catch (err) {
+            sendError(res, errorStatus(err, 404), err instanceof Error ? err.message : 'Custom file not found.');
+        }
+    });
+
+    // ------------------------------------------------------------------
+    // Directives — /api/projects/:id/directives[/:directiveId]
+    // Repository role — PUT /api/projects/:id/repositories/:repoId/role
+    //
+    //   Request bodies are `{ text: string }` (directives) and
+    //   `{ role: string }` (role; empty clears it). Every mutation refreshes
+    //   the index files of all workspaces, best-effort.
+    // ------------------------------------------------------------------
+
+    /**
+     * Rewrites the index files of every workspace of the project. Never
+     * throws: a thrown error or a per-workspace failure is logged as a warning.
+     */
+    function refreshIndexesBestEffort(operation: string, projectId: string): void {
+        try {
+            const result = workspaceArtifacts.refreshProjectIndexes(projectId);
+            for (const failure of result.failed) {
+                logArtifactWarning(operation, projectId, failure.workspaceId, new Error(failure.error));
+            }
+        } catch (err) {
+            logArtifactWarning(operation, projectId, undefined, err);
+        }
+    }
+
+    router.get('/api/projects/:id/directives', (
+        _req: IncomingMessage,
+        res: ServerResponse,
+        params: Record<string, string>,
+    ): void => {
+        try {
+            sendJson(res, 200, projectManager.listDirectives(params['id'], { kind: 'project' }));
+        } catch (err) {
+            sendError(res, errorStatus(err, 400), err instanceof Error ? err.message : 'Project not found.');
+        }
+    });
+
+    router.post('/api/projects/:id/directives', async (
+        req: IncomingMessage,
+        res: ServerResponse,
+        params: Record<string, string>,
+    ): Promise<void> => {
+        const projectId = params['id'];
+        if (resolveProject(res, projectId) === undefined) return;
+
+        const text = await readStringField(req, res, 'text');
+        if (text === undefined) return;
+
+        try {
+            const created = projectManager.addDirective(projectId, { kind: 'project' }, { Text: text });
+            refreshIndexesBestEffort('add-directive', projectId);
+            sendJson(res, 201, created);
+        } catch (err) {
+            sendError(res, errorStatus(err, 400), err instanceof Error ? err.message : 'Could not add directive.');
+        }
+    });
+
+    router.put('/api/projects/:id/directives/:directiveId', async (
+        req: IncomingMessage,
+        res: ServerResponse,
+        params: Record<string, string>,
+    ): Promise<void> => {
+        const projectId = params['id'];
+        if (resolveProject(res, projectId) === undefined) return;
+
+        const text = await readStringField(req, res, 'text');
+        if (text === undefined) return;
+
+        try {
+            const updated = projectManager.updateDirective(projectId, { kind: 'project' }, params['directiveId'], { Text: text });
+            refreshIndexesBestEffort('update-directive', projectId);
+            sendJson(res, 200, updated);
+        } catch (err) {
+            sendError(res, errorStatus(err, 400), err instanceof Error ? err.message : 'Could not update directive.');
+        }
+    });
+
+    router.delete('/api/projects/:id/directives/:directiveId', (
+        _req: IncomingMessage,
+        res: ServerResponse,
+        params: Record<string, string>,
+    ): void => {
+        const projectId = params['id'];
+        try {
+            projectManager.removeDirective(projectId, { kind: 'project' }, params['directiveId']);
+        } catch (err) {
+            sendError(res, errorStatus(err, 400), err instanceof Error ? err.message : 'Directive not found.');
+            return;
+        }
+        refreshIndexesBestEffort('delete-directive', projectId);
+        res.writeHead(204, {});
+        res.end('');
+    });
+
+    router.put('/api/projects/:id/repositories/:repoId/role', async (
+        req: IncomingMessage,
+        res: ServerResponse,
+        params: Record<string, string>,
+    ): Promise<void> => {
+        const projectId = params['id'];
+        if (resolveProject(res, projectId) === undefined) return;
+
+        const role = await readStringField(req, res, 'role');
+        if (role === undefined) return;
+
+        try {
+            const stored = projectManager.setRepositoryRole(projectId, params['repoId'], role);
+            refreshIndexesBestEffort('set-repository-role', projectId);
+            sendJson(res, 200, { role: stored });
+        } catch (err) {
+            sendError(res, errorStatus(err, 400), err instanceof Error ? err.message : 'Could not set repository role.');
+        }
+    });
+
+    // ------------------------------------------------------------------
     // POST /api/projects/:id/repositories — link a repo to a project
     // ------------------------------------------------------------------
     router.post('/api/projects/:id/repositories', async (
@@ -1452,18 +1692,8 @@ export function registerProjectRoutes(
     ): Promise<void> => {
         const projectId = params['id'];
 
-        let body: unknown;
-        try {
-            body = await parseJsonBody(req);
-        } catch (err) {
-            sendError(res, 400, err instanceof Error ? err.message : 'Invalid request body.');
-            return;
-        }
-
-        if (!isPlainObject(body)) {
-            sendError(res, 400, 'Request body must be a JSON object.');
-            return;
-        }
+        const body = await readObjectBody(req, res);
+        if (body === undefined) return;
 
         const { repositoryId } = body as { repositoryId?: unknown };
 
@@ -1484,8 +1714,7 @@ export function registerProjectRoutes(
             sendJson(res, 200, updated);
         } catch (err) {
             const msg = err instanceof Error ? err.message : 'Could not link repository.';
-            const is404 = err instanceof NotFoundError;
-            sendError(res, is404 ? 404 : 400, msg);
+            sendError(res, errorStatus(err, 400), msg);
         }
     });
 
@@ -1540,8 +1769,7 @@ import type { Router } from '../router.js';
 import type { RepositoryManager } from '../../models/repository/repository.manager.js';
 import type { WorkspaceArtifactsOrchestrator } from '../../orchestration/workspace-artifacts.js';
 import type { RepositoryOrchestrator } from '../../orchestration/repository-orchestrator.js';
-import { NotFoundError } from '../../errors.js';
-import { parseJsonBody, sendJson, sendError, isPlainObject } from '../requestUtils.js';
+import { errorStatus, sendJson, sendError, readObjectBody } from '../requestUtils.js';
 import type { Repository } from '../../models/repository/repository.types.js';
 import type { AppConfig, GitCredentialEntry } from '../../config/config.types.js';
 import type { ErrorLogManager } from '../../error-log/error-log.manager.js';
@@ -1793,18 +2021,8 @@ export function registerRepositoryRoutes(
         res: ServerResponse,
         _params: Record<string, string>,
     ): Promise<void> => {
-        let body: unknown;
-        try {
-            body = await parseJsonBody(req);
-        } catch (err) {
-            sendError(res, 400, err instanceof Error ? err.message : 'Invalid request body.');
-            return;
-        }
-
-        if (!isPlainObject(body)) {
-            sendError(res, 400, 'Request body must be a JSON object.');
-            return;
-        }
+        const body = await readObjectBody(req, res);
+        if (body === undefined) return;
 
         const { url, name, id, description } = body as {
             url?: unknown;
@@ -1849,18 +2067,8 @@ export function registerRepositoryRoutes(
         const preUpdateRepo = resolveRepository(res, id);
         if (preUpdateRepo === undefined) return;
 
-        let body: unknown;
-        try {
-            body = await parseJsonBody(req);
-        } catch (err) {
-            sendError(res, 400, err instanceof Error ? err.message : 'Invalid request body.');
-            return;
-        }
-
-        if (!isPlainObject(body)) {
-            sendError(res, 400, 'Request body must be a JSON object.');
-            return;
-        }
+        const body = await readObjectBody(req, res);
+        if (body === undefined) return;
 
         const { name, url, description } = body as { name?: unknown; url?: unknown; description?: unknown };
 
@@ -1920,11 +2128,7 @@ export function registerRepositoryRoutes(
             // between the resolveRepository() check and the update() call
             // (race condition). Any other Error (e.g. duplicate URL) is
             // surfaced as a 400, mirroring POST /api/repositories.
-            if (err instanceof NotFoundError) {
-                sendError(res, 404, err.message);
-            } else {
-                sendError(res, 400, err instanceof Error ? err.message : 'Could not update repository.');
-            }
+            sendError(res, errorStatus(err, 400), err instanceof Error ? err.message : 'Could not update repository.');
         }
     });
 
@@ -1951,8 +2155,9 @@ export function registerRepositoryRoutes(
 
         try {
             repositoryOrchestrator.deleteRepositoryGlobally(id);
-        } catch {
-            sendError(res, 500, 'Internal server error.');
+        } catch (err) {
+            const status = errorStatus(err, 500);
+            sendError(res, status, status === 500 || !(err instanceof Error) ? 'Internal server error.' : err.message);
             return;
         }
 
@@ -1977,11 +2182,8 @@ export function registerRepositoryRoutes(
             const updated = repoManager.touchRefreshTimestamp(id);
             sendJson(res, 200, updated);
         } catch (err) {
-            if (err instanceof NotFoundError) {
-                sendError(res, 404, err.message);
-            } else {
-                sendError(res, 500, 'Internal server error.');
-            }
+            const status = errorStatus(err, 500);
+            sendError(res, status, status === 500 || !(err instanceof Error) ? 'Internal server error.' : err.message);
         }
     });
 
@@ -2006,18 +2208,8 @@ export function registerRepositoryRoutes(
         const repo = resolveRepository(res, id);
         if (repo === undefined) return;
 
-        let body: unknown;
-        try {
-            body = await parseJsonBody(req);
-        } catch (err) {
-            sendError(res, 400, err instanceof Error ? err.message : 'Invalid request body.');
-            return;
-        }
-
-        if (!isPlainObject(body)) {
-            sendError(res, 400, 'Request body must be a JSON object.');
-            return;
-        }
+        const body = await readObjectBody(req, res);
+        if (body === undefined) return;
 
         const { credentialId } = body as { credentialId?: unknown };
 
@@ -2070,11 +2262,8 @@ export function registerRepositoryRoutes(
 
             sendJson(res, 200, updated);
         } catch (err) {
-            if (err instanceof NotFoundError) {
-                sendError(res, 404, err.message);
-            } else {
-                sendError(res, 500, 'Internal server error.');
-            }
+            const status = errorStatus(err, 500);
+            sendError(res, status, status === 500 || !(err instanceof Error) ? 'Internal server error.' : err.message);
         }
     });
 
@@ -2113,6 +2302,705 @@ export function registerRepositoryRoutes(
 }
 
 ```
+###  Path: `/src/server/routes/repository-files.ts`
+
+```ts
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import type { Router } from '../router.js';
+import type { RepositoryManager } from '../../models/repository/repository.manager.js';
+import type { RepositoryFileManager } from '../../models/repository/repository-file.manager.js';
+import type { RepositoryInfoSyncOrchestrator } from '../../orchestration/repository-info-sync.js';
+import { SyncPreconditionError } from '../../orchestration/repository-info-sync.js';
+import type { WorkspaceArtifactsOrchestrator } from '../../orchestration/workspace-artifacts.js';
+import type { ErrorLogManager } from '../../error-log/error-log.manager.js';
+import { NotFoundError } from '../../errors.js';
+import { sendJson, sendError, readObjectBody } from '../requestUtils.js';
+import type { RepositoryFileInput } from '../../models/repository/repository-file.js';
+
+/**
+ * Registers the `/api/repositories/:id/files*` routes on the provided
+ * `Router` instance — repository-level custom files (Milestone 2), the
+ * repository-scoped counterpart of `registerProjectRoutes()`'s
+ * `/api/projects/:id/custom-files*` routes.
+ *
+ * | Method | Path                                      | Success | Errors  |
+ * |--------|-------------------------------------------|---------|---------|
+ * | GET    | /api/repositories/:id/files                | 200     | 404     |
+ * | POST   | /api/repositories/:id/files                | 201     | 400/404/409 |
+ * | PUT    | /api/repositories/:id/files/:fileId        | 200     | 400/404/409 |
+ * | DELETE | /api/repositories/:id/files/:fileId        | 204     | 404/409 |
+ *
+ * **Enabled-only mutations:** `GET` always works (list/show), but every
+ * mutation first calls `infoSync.assertSyncEnabled(id)` and maps the
+ * resulting `SyncPreconditionError` to `409` — nothing is written while info
+ * sync is disabled for the repository, matching the "files go through git"
+ * contract (Approach §8 of the Milestone 2 plan).
+ *
+ * **Locking:** every mutation runs inside `infoSync.runLocked(id, fn)`
+ * (the same per-repository async mutex the sync orchestrator itself uses for
+ * `saveSettings`/`refresh`/`applyImport`/`commitAndPush`), so a file CRUD
+ * call can never race a concurrent import/commit-and-push on the same
+ * repository.
+ *
+ * **Artefact regeneration:** a successful mutation also calls
+ * `workspaceArtifacts.regenerateForRepository(id)`, which runs
+ * `RepositoryInfoSyncOrchestrator.syncRepository()` (writing/deleting the
+ * file under the managed clone's `.workspace/files/`) and regenerates every
+ * workspace's `AGENTS.md`. This call is best-effort: a failure is logged to
+ * `errorLogManager` at `Severity: 'warning'` and does not change the
+ * handler's own (already-successful) response — mirroring
+ * `logArtifactWarning()` in `routes/projects.ts` and `routes/repository-info-sync.ts`.
+ * Unlike the project custom-files routes, there is no separate "remove
+ * copies" call on move/rename/delete — `syncRepository()`'s write-only-if-changed
+ * pass already deletes any regular file under `files/` that is not in the
+ * data (see the Milestone 2 plan's deletion-cascade rationale).
+ */
+export function registerRepositoryFileRoutes(
+    router: Router,
+    /**
+     * Not read directly by any handler below — every repository lookup goes
+     * through `fileManager` (which throws `NotFoundError` for an unknown
+     * repository) and `infoSync` (whose `assertSyncEnabled()` does the same).
+     * Kept as a parameter for signature symmetry with the other route
+     * registrars (`registerRepositoryRoutes`, `registerRepositoryInfoSyncRoutes`, ...).
+     */
+    _repoManager: RepositoryManager,
+    fileManager: RepositoryFileManager,
+    infoSync: RepositoryInfoSyncOrchestrator,
+    workspaceArtifacts: WorkspaceArtifactsOrchestrator,
+    errorLogManager?: ErrorLogManager,
+): void {
+    /**
+     * Records a `Severity: 'warning'` entry when the artefact choke-point call
+     * fails after a successful mutation. The handler's own response is
+     * unaffected. Mirrors `logArtifactWarning()` in `routes/repository-info-sync.ts`.
+     */
+    function logArtifactWarning(repositoryId: string, operation: string, err: unknown): void {
+        const message = err instanceof Error ? err.message : String(err);
+        errorLogManager?.append({
+            Severity: 'warning',
+            Source: 'workspace-index',
+            Operation: operation,
+            Context: { RepositoryId: repositoryId },
+            Message: `Failed to update workspace artefacts after "${operation}": ${message}`,
+        });
+    }
+
+    /** Best-effort `regenerateForRepository()` call shared by every mutation handler below. */
+    function regenerateBestEffort(repositoryId: string, operation: string): void {
+        try {
+            workspaceArtifacts.regenerateForRepository(repositoryId);
+        } catch (err) {
+            logArtifactWarning(repositoryId, operation, err);
+        }
+    }
+
+    /**
+     * Maps an error thrown by `fileManager`/`infoSync.assertSyncEnabled()` onto
+     * the appropriate HTTP status code and writes the response.
+     *
+     * @param fallbackStatus Status for anything else — `400` for the two
+     *   body-mutating handlers (a validation failure from
+     *   `validateRepositoryFileInput()`, e.g. an invalid path or a
+     *   duplicate), `500` for `DELETE` (which has no body to get wrong).
+     */
+    function sendMappedError(res: ServerResponse, err: unknown, fallbackStatus: number): void {
+        if (err instanceof NotFoundError) {
+            sendError(res, 404, err.message);
+            return;
+        }
+
+        if (err instanceof SyncPreconditionError) {
+            sendError(res, 409, err.message);
+            return;
+        }
+
+        sendError(res, fallbackStatus, err instanceof Error ? err.message : 'Internal server error.');
+    }
+
+    /**
+     * Parses and type-checks a repository file request body. Sends a 400 and
+     * returns `undefined` when the shape is wrong; content rules (paths,
+     * size, collisions, the 64-file count limit) are enforced later by
+     * `RepositoryFileManager` via `validateRepositoryFileInput()`.
+     */
+    async function readFileBody(
+        req: IncomingMessage,
+        res: ServerResponse,
+    ): Promise<RepositoryFileInput | undefined> {
+        const body = await readObjectBody(req, res);
+        if (body === undefined) return undefined;
+
+        const b = body;
+        for (const key of ['fileName', 'label', 'content'] as const) {
+            if (typeof b[key] !== 'string') {
+                sendError(res, 400, `Missing required field: ${key} (string).`);
+                return undefined;
+            }
+        }
+        for (const key of ['directory', 'description'] as const) {
+            if (b[key] !== undefined && typeof b[key] !== 'string') {
+                sendError(res, 400, `Field ${key} must be a string.`);
+                return undefined;
+            }
+        }
+        if (b['listInAgents'] !== undefined && typeof b['listInAgents'] !== 'boolean') {
+            sendError(res, 400, 'Field listInAgents must be a boolean.');
+            return undefined;
+        }
+        if (b['executable'] !== undefined && typeof b['executable'] !== 'boolean') {
+            sendError(res, 400, 'Field executable must be a boolean.');
+            return undefined;
+        }
+
+        return {
+            Directory: (b['directory'] as string | undefined) ?? '',
+            FileName: b['fileName'] as string,
+            Label: b['label'] as string,
+            Description: (b['description'] as string | undefined) ?? '',
+            Content: b['content'] as string,
+            Executable: b['executable'] as boolean | undefined,
+            ListInAgents: b['listInAgents'] === true,
+        };
+    }
+
+    // ------------------------------------------------------------------
+    // GET /api/repositories/:id/files — list
+    // ------------------------------------------------------------------
+    router.get('/api/repositories/:id/files', (
+        _req: IncomingMessage,
+        res: ServerResponse,
+        params: Record<string, string>,
+    ): void => {
+        try {
+            sendJson(res, 200, fileManager.list(params['id']));
+        } catch (err) {
+            sendMappedError(res, err, 500);
+        }
+    });
+
+    // ------------------------------------------------------------------
+    // POST /api/repositories/:id/files — add
+    // ------------------------------------------------------------------
+    router.post('/api/repositories/:id/files', async (
+        req: IncomingMessage,
+        res: ServerResponse,
+        params: Record<string, string>,
+    ): Promise<void> => {
+        const repositoryId = params['id'];
+
+        const input = await readFileBody(req, res);
+        if (input === undefined) return;
+
+        try {
+            infoSync.assertSyncEnabled(repositoryId);
+            const created = await infoSync.runLocked(repositoryId, async () => fileManager.add(repositoryId, input));
+            regenerateBestEffort(repositoryId, 'add-repository-file');
+            sendJson(res, 201, created);
+        } catch (err) {
+            sendMappedError(res, err, 400);
+        }
+    });
+
+    // ------------------------------------------------------------------
+    // PUT /api/repositories/:id/files/:fileId — update
+    // ------------------------------------------------------------------
+    router.put('/api/repositories/:id/files/:fileId', async (
+        req: IncomingMessage,
+        res: ServerResponse,
+        params: Record<string, string>,
+    ): Promise<void> => {
+        const repositoryId = params['id'];
+
+        const input = await readFileBody(req, res);
+        if (input === undefined) return;
+
+        try {
+            infoSync.assertSyncEnabled(repositoryId);
+            const { updated } = await infoSync.runLocked(
+                repositoryId,
+                async () => fileManager.update(repositoryId, params['fileId'], input),
+            );
+            regenerateBestEffort(repositoryId, 'update-repository-file');
+            sendJson(res, 200, updated);
+        } catch (err) {
+            sendMappedError(res, err, 400);
+        }
+    });
+
+    // ------------------------------------------------------------------
+    // DELETE /api/repositories/:id/files/:fileId — remove
+    // ------------------------------------------------------------------
+    router.delete('/api/repositories/:id/files/:fileId', async (
+        _req: IncomingMessage,
+        res: ServerResponse,
+        params: Record<string, string>,
+    ): Promise<void> => {
+        const repositoryId = params['id'];
+
+        try {
+            infoSync.assertSyncEnabled(repositoryId);
+            await infoSync.runLocked(repositoryId, async () => fileManager.remove(repositoryId, params['fileId']));
+            regenerateBestEffort(repositoryId, 'delete-repository-file');
+            res.writeHead(204, {});
+            res.end('');
+        } catch (err) {
+            sendMappedError(res, err, 500);
+        }
+    });
+}
+
+```
+###  Path: `/src/server/routes/repository-info-sync.ts`
+
+```ts
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import type { Router } from '../router.js';
+import type { RepositoryManager } from '../../models/repository/repository.manager.js';
+import type { WorkspaceArtifactsOrchestrator } from '../../orchestration/workspace-artifacts.js';
+import type { ErrorLogManager } from '../../error-log/error-log.manager.js';
+import {
+    RepositoryInfoSyncOrchestrator,
+    PendingChangesError,
+    SyncPreconditionError,
+    RemoteOperationError,
+} from '../../orchestration/repository-info-sync.js';
+import { MainFolderPreconditionError, MainFolderGitError } from '../../orchestration/repository-main-folder.js';
+import type {
+    RepositoryInfoImportField,
+    RepositoryFileImportAction,
+    RepositoryFileImportSelection,
+} from '../../orchestration/repository-info.js';
+import { NotFoundError } from '../../errors.js';
+import { sendJson, sendError, isPlainObject, readObjectBody } from '../requestUtils.js';
+import { MAX_INFO_COMMIT_MESSAGE_LENGTH } from '../../config/config.constants.js';
+
+const IMPORTABLE_FIELDS: readonly RepositoryInfoImportField[] = ['Name', 'Description'];
+
+/** Every per-file action value `validateFieldsInput()` accepts, independent of the diff it will eventually be resolved against (see `resolveFileImportAction()` in `repository-info.ts` for the kind-specific allowed subset). */
+const VALID_FILE_IMPORT_ACTIONS: readonly RepositoryFileImportAction[] = ['add', 'discard', 'keep', 'delete', 'overwrite'];
+
+/**
+ * Registers the `/api/repositories/:id/info-sync*` routes on the provided
+ * `Router` instance. Every handler delegates to `infoSync`
+ * (`RepositoryInfoSyncOrchestrator`) and maps its thrown errors onto HTTP
+ * status codes:
+ *
+ * | Error type                                                              | Status |
+ * |--------------------------------------------------------------------------|--------|
+ * | `NotFoundError`                                                          | 404    |
+ * | Body validation failure (checked before calling the orchestrator)        | 400    |
+ * | `PendingChangesError` / `SyncPreconditionError` / `MainFolderPreconditionError` | 409 |
+ * | `RemoteOperationError` / `MainFolderGitError`                            | 502    |
+ * | anything else                                                            | 500    |
+ *
+ * `POST /import` is the one exception to the "anything else → 500" row: a
+ * plain `Error` thrown by `applyImport()` there (an unknown `files` path, an
+ * action disallowed for that diff's kind, or a resulting file set that fails
+ * `validateRepositoryFileSet()` — the 64-file cap, path uniqueness, or a
+ * per-file rule, naming the offending file) is a client input mistake, not
+ * a server fault, and is mapped to 400 instead — see that handler.
+ *
+ * | Method | Path                                                | Success |
+ * |--------|-----------------------------------------------------|---------|
+ * | GET    | /api/repositories/:id/info-sync                     | 200     |
+ * | PUT    | /api/repositories/:id/info-sync                     | 200     |
+ * | POST   | /api/repositories/:id/info-sync/refresh             | 200     |
+ * | POST   | /api/repositories/:id/info-sync/recreate-main-folder| 200     |
+ * | GET    | /api/repositories/:id/info-sync/import              | 200     |
+ * | POST   | /api/repositories/:id/info-sync/import              | 200     |
+ * | POST   | /api/repositories/:id/info-sync/commit-push         | 200     |
+ *
+ * A successful `POST /import` also triggers
+ * `workspaceArtifacts.regenerateForRepository()` best-effort — a failure
+ * there is logged as a warning and does not affect the handler's own
+ * response (mirrors `logArtifactWarning()` in `routes/repositories.ts`).
+ */
+export function registerRepositoryInfoSyncRoutes(
+    router: Router,
+    /**
+     * Not read directly by any handler below — every repository lookup goes
+     * through `infoSync`, which already holds its own `RepositoryManager`
+     * reference and is the sole source of the `NotFoundError` that maps to
+     * 404. Kept as a parameter for signature symmetry with the other route
+     * registrars (`registerRepositoryRoutes`, `registerProjectRoutes`, ...)
+     * and in case a future endpoint on this module needs direct manager
+     * access.
+     */
+    _repoManager: RepositoryManager,
+    infoSync: RepositoryInfoSyncOrchestrator,
+    workspaceArtifacts: WorkspaceArtifactsOrchestrator,
+    errorLogManager?: ErrorLogManager,
+): void {
+    /**
+     * Records a `Severity: 'warning'` entry when the artefact choke-point call
+     * fails after a successful import. The handler's own response is
+     * unaffected. Mirrors `logArtifactWarning()` in `routes/repositories.ts`.
+     */
+    function logArtifactWarning(repositoryId: string, err: unknown): void {
+        const message = err instanceof Error ? err.message : String(err);
+        errorLogManager?.append({
+            Severity: 'warning',
+            Source: 'workspace-index',
+            Operation: 'info-sync-import',
+            Context: { RepositoryId: repositoryId },
+            Message: `Failed to update workspace artefacts after "info-sync-import": ${message}`,
+        });
+    }
+
+    /**
+     * Maps an error thrown by any `infoSync` call onto the appropriate HTTP
+     * status code and writes the response. Shared by every handler below so
+     * the mapping cannot drift between routes.
+     */
+    function sendMappedError(res: ServerResponse, err: unknown): void {
+        if (err instanceof NotFoundError) {
+            sendError(res, 404, err.message);
+            return;
+        }
+
+        if (
+            err instanceof PendingChangesError ||
+            err instanceof SyncPreconditionError ||
+            err instanceof MainFolderPreconditionError
+        ) {
+            sendError(res, 409, err.message);
+            return;
+        }
+
+        if (err instanceof RemoteOperationError || err instanceof MainFolderGitError) {
+            sendError(res, 502, err.message);
+            return;
+        }
+
+        sendError(res, 500, err instanceof Error ? err.message : 'Internal server error.');
+    }
+
+    /**
+     * Validates the `PUT /info-sync` body: `enabled` is required and must be
+     * a boolean; `discardPendingChanges`, when present, must be a boolean.
+     */
+    function validateSettingsInput(
+        res: ServerResponse,
+        body: Record<string, unknown>,
+    ): { enabled: boolean; discardPendingChanges?: boolean } | undefined {
+        const { enabled, discardPendingChanges } = body;
+
+        if (typeof enabled !== 'boolean') {
+            sendError(res, 400, 'Field enabled is required and must be a boolean.');
+            return undefined;
+        }
+
+        if (discardPendingChanges !== undefined && typeof discardPendingChanges !== 'boolean') {
+            sendError(res, 400, 'Field discardPendingChanges, when provided, must be a boolean.');
+            return undefined;
+        }
+
+        return discardPendingChanges === undefined
+            ? { enabled }
+            : { enabled, discardPendingChanges };
+    }
+
+    /**
+     * Validates the `POST /recreate-main-folder` body: `discardPendingChanges`,
+     * when present, must be a boolean. The whole body is optional.
+     */
+    function validateDiscardInput(
+        res: ServerResponse,
+        body: Record<string, unknown>,
+    ): { discardPendingChanges?: boolean } | undefined {
+        const { discardPendingChanges } = body;
+
+        if (discardPendingChanges !== undefined && typeof discardPendingChanges !== 'boolean') {
+            sendError(res, 400, 'Field discardPendingChanges, when provided, must be a boolean.');
+            return undefined;
+        }
+
+        return discardPendingChanges === undefined ? {} : { discardPendingChanges };
+    }
+
+    /**
+     * Validates the `POST /import` body: `{ fields?, files? }`. Both are
+     * optional and independently allowed to be empty or omitted entirely — an
+     * omitted/empty `fields` means "keep all local field values", and an
+     * omitted/empty `files` means "keep all local files" (resolved per-diff by
+     * {@link RepositoryInfoSyncOrchestrator.applyImport} via
+     * `defaultFileImportAction()`). An empty body `{}` is therefore valid and
+     * means "keep everything".
+     *
+     * `fields`, when present, must be an array containing only `'Name'`
+     * and/or `'Description'` — any other value, including `'Url'`, is
+     * rejected. `files`, when present, must be an array of
+     * `{ path: string; action: string }` objects whose `action` is one of
+     * {@link VALID_FILE_IMPORT_ACTIONS} (structural validation only — whether
+     * a given path/action pair is actually valid for the current import diff,
+     * e.g. an unknown path or an action disallowed for that diff's kind, is
+     * resolved by `applyImport()` itself and mapped onto a `400` by the
+     * `POST /import` handler below).
+     */
+    function validateFieldsInput(
+        res: ServerResponse,
+        body: Record<string, unknown>,
+    ): { fields: RepositoryInfoImportField[]; files?: RepositoryFileImportSelection[] } | undefined {
+        const { fields, files } = body;
+
+        let validatedFields: RepositoryInfoImportField[];
+        if (fields === undefined) {
+            validatedFields = [];
+        } else if (!Array.isArray(fields)) {
+            sendError(res, 400, 'Field fields, when provided, must be an array.');
+            return undefined;
+        } else {
+            for (const field of fields) {
+                if (!IMPORTABLE_FIELDS.includes(field as RepositoryInfoImportField)) {
+                    sendError(
+                        res,
+                        400,
+                        `Field fields contains an unsupported value "${String(field)}". ` +
+                        `Only ${IMPORTABLE_FIELDS.map((f) => `"${f}"`).join(', ')} are importable.`,
+                    );
+                    return undefined;
+                }
+            }
+            validatedFields = fields as RepositoryInfoImportField[];
+        }
+
+        if (files === undefined) {
+            return { fields: validatedFields };
+        }
+
+        if (!Array.isArray(files)) {
+            sendError(res, 400, 'Field files, when provided, must be an array.');
+            return undefined;
+        }
+
+        const validatedFiles: RepositoryFileImportSelection[] = [];
+        for (const entry of files) {
+            if (!isPlainObject(entry) || typeof entry['path'] !== 'string' || entry['path'].trim() === '') {
+                sendError(res, 400, 'Each entry in files must be an object with a non-empty string path.');
+                return undefined;
+            }
+
+            const action = entry['action'];
+            if (typeof action !== 'string' || !VALID_FILE_IMPORT_ACTIONS.includes(action as RepositoryFileImportAction)) {
+                sendError(
+                    res,
+                    400,
+                    `File "${entry['path']}" has an unsupported action "${String(action)}". ` +
+                    `Allowed actions: ${VALID_FILE_IMPORT_ACTIONS.join(', ')}.`,
+                );
+                return undefined;
+            }
+
+            validatedFiles.push({ path: entry['path'], action: action as RepositoryFileImportAction });
+        }
+
+        return { fields: validatedFields, files: validatedFiles };
+    }
+
+    /**
+     * Validates the `POST /commit-push` body: `message`, when present, must
+     * be a string whose trimmed length is between 1 and
+     * `MAX_INFO_COMMIT_MESSAGE_LENGTH`.
+     */
+    function validateMessageInput(
+        res: ServerResponse,
+        body: Record<string, unknown>,
+    ): { message?: string } | undefined {
+        const { message } = body;
+
+        if (message === undefined) {
+            return {};
+        }
+
+        if (typeof message !== 'string') {
+            sendError(res, 400, 'Field message, when provided, must be a string.');
+            return undefined;
+        }
+
+        const trimmed = message.trim();
+        if (trimmed.length < 1 || trimmed.length > MAX_INFO_COMMIT_MESSAGE_LENGTH) {
+            sendError(
+                res,
+                400,
+                `Field message, when provided, must have a trimmed length between 1 and ` +
+                `${MAX_INFO_COMMIT_MESSAGE_LENGTH} characters.`,
+            );
+            return undefined;
+        }
+
+        return { message: trimmed };
+    }
+
+    // ------------------------------------------------------------------
+    // GET /api/repositories/:id/info-sync — status + health
+    // ------------------------------------------------------------------
+    router.get('/api/repositories/:id/info-sync', async (
+        _req: IncomingMessage,
+        res: ServerResponse,
+        params: Record<string, string>,
+    ): Promise<void> => {
+        try {
+            const status = await infoSync.getStatus(params['id']);
+            sendJson(res, 200, status);
+        } catch (err) {
+            sendMappedError(res, err);
+        }
+    });
+
+    // ------------------------------------------------------------------
+    // PUT /api/repositories/:id/info-sync — save settings (enable/disable)
+    // ------------------------------------------------------------------
+    router.put('/api/repositories/:id/info-sync', async (
+        req: IncomingMessage,
+        res: ServerResponse,
+        params: Record<string, string>,
+    ): Promise<void> => {
+        const body = await readObjectBody(req, res);
+        if (body === undefined) return;
+
+        const input = validateSettingsInput(res, body);
+        if (input === undefined) return;
+
+        try {
+            const status = await infoSync.saveSettings(params['id'], input);
+            sendJson(res, 200, status);
+        } catch (err) {
+            sendMappedError(res, err);
+        }
+    });
+
+    // ------------------------------------------------------------------
+    // POST /api/repositories/:id/info-sync/refresh
+    // ------------------------------------------------------------------
+    router.post('/api/repositories/:id/info-sync/refresh', async (
+        _req: IncomingMessage,
+        res: ServerResponse,
+        params: Record<string, string>,
+    ): Promise<void> => {
+        try {
+            const status = await infoSync.refresh(params['id']);
+            sendJson(res, 200, status);
+        } catch (err) {
+            sendMappedError(res, err);
+        }
+    });
+
+    // ------------------------------------------------------------------
+    // POST /api/repositories/:id/info-sync/recreate-main-folder
+    // ------------------------------------------------------------------
+    router.post('/api/repositories/:id/info-sync/recreate-main-folder', async (
+        req: IncomingMessage,
+        res: ServerResponse,
+        params: Record<string, string>,
+    ): Promise<void> => {
+        const body = await readObjectBody(req, res);
+        if (body === undefined) return;
+
+        const input = validateDiscardInput(res, body);
+        if (input === undefined) return;
+
+        try {
+            const status = await infoSync.recreateManagedClone(params['id'], input);
+            sendJson(res, 200, status);
+        } catch (err) {
+            sendMappedError(res, err);
+        }
+    });
+
+    // ------------------------------------------------------------------
+    // GET /api/repositories/:id/info-sync/import — preview
+    // ------------------------------------------------------------------
+    router.get('/api/repositories/:id/info-sync/import', async (
+        _req: IncomingMessage,
+        res: ServerResponse,
+        params: Record<string, string>,
+    ): Promise<void> => {
+        try {
+            const preview = await infoSync.getImportPreview(params['id']);
+            sendJson(res, 200, preview);
+        } catch (err) {
+            sendMappedError(res, err);
+        }
+    });
+
+    // ------------------------------------------------------------------
+    // POST /api/repositories/:id/info-sync/import — apply
+    // ------------------------------------------------------------------
+    router.post('/api/repositories/:id/info-sync/import', async (
+        req: IncomingMessage,
+        res: ServerResponse,
+        params: Record<string, string>,
+    ): Promise<void> => {
+        const body = await readObjectBody(req, res);
+        if (body === undefined) return;
+
+        const input = validateFieldsInput(res, body);
+        if (input === undefined) return;
+
+        const repositoryId = params['id'];
+
+        try {
+            const status = await infoSync.applyImport(repositoryId, input);
+
+            // Best-effort: the import itself already succeeded; a failure
+            // here is logged, not surfaced to the caller.
+            try {
+                workspaceArtifacts.regenerateForRepository(repositoryId);
+            } catch (err) {
+                logArtifactWarning(repositoryId, err);
+            }
+
+            sendJson(res, 200, status);
+        } catch (err) {
+            // `applyImport()` throws a plain `Error` (not one of the named
+            // error classes mapped by `sendMappedError()`) when `input.files`
+            // names a path outside the current diff, requests an action
+            // disallowed for that diff's kind/problem state, or the resulting
+            // file set fails `validateRepositoryFileSet()` (e.g. the 64-file
+            // cap, including on an untouched, already-stored file) — all are
+            // client input mistakes, not server faults, so they resolve to
+            // 400 rather than `sendMappedError()`'s 500 fallback.
+            if (
+                err instanceof NotFoundError ||
+                err instanceof PendingChangesError ||
+                err instanceof SyncPreconditionError ||
+                err instanceof MainFolderPreconditionError ||
+                err instanceof RemoteOperationError ||
+                err instanceof MainFolderGitError
+            ) {
+                sendMappedError(res, err);
+                return;
+            }
+
+            sendError(res, 400, err instanceof Error ? err.message : 'Could not apply the import.');
+        }
+    });
+
+    // ------------------------------------------------------------------
+    // POST /api/repositories/:id/info-sync/commit-push
+    // ------------------------------------------------------------------
+    router.post('/api/repositories/:id/info-sync/commit-push', async (
+        req: IncomingMessage,
+        res: ServerResponse,
+        params: Record<string, string>,
+    ): Promise<void> => {
+        const body = await readObjectBody(req, res);
+        if (body === undefined) return;
+
+        const input = validateMessageInput(res, body);
+        if (input === undefined) return;
+
+        try {
+            const result = await infoSync.commitAndPush(params['id'], input);
+            sendJson(res, 200, result);
+        } catch (err) {
+            sendMappedError(res, err);
+        }
+    });
+}
+
+```
 ###  Path: `/src/server/routes/status.ts`
 
 ```ts
@@ -2126,8 +3014,7 @@ import type { AppConfig } from '../../config/config.types.js';
 import type { GitStatusInfo } from '../../git/git.types.js';
 import type { ProjectData } from '../../models/project/project.types.js';
 import type { WorkspaceInfo } from '../../models/workspace/workspace.types.js';
-import { NotFoundError } from '../../errors.js';
-import { sendJson, sendError } from '../requestUtils.js';
+import { errorStatus, sendJson, sendError } from '../requestUtils.js';
 
 // ---------------------------------------------------------------------------
 // Response shape
@@ -2214,7 +3101,7 @@ export function registerStatusRoutes(
             }
             return ws;
         } catch (err) {
-            sendError(res, 404, err instanceof Error ? err.message : 'Not found.');
+            sendError(res, errorStatus(err, 404), err instanceof Error ? err.message : 'Not found.');
             return undefined;
         }
     }
@@ -2271,11 +3158,8 @@ export function registerStatusRoutes(
         try {
             await pollingManager.refreshWorkspace(projectId, workspaceId);
         } catch (err) {
-            if (err instanceof NotFoundError) {
-                sendError(res, 404, err.message);
-            } else {
-                sendError(res, 500, 'Internal server error.');
-            }
+            const status = errorStatus(err, 500);
+            sendError(res, status, status === 500 || !(err instanceof Error) ? 'Internal server error.' : err.message);
             return;
         }
 
@@ -2287,6 +3171,357 @@ export function registerStatusRoutes(
         }
 
         sendJson(res, 200, statusMap);
+    });
+}
+
+```
+###  Path: `/src/server/routes/stores.ts`
+
+```ts
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import type { Router } from '../router.js';
+import type { StoreRegistry } from '../../models/store/store-registry.js';
+import { StoreTrustRequiredError } from '../../orchestration/store-orchestrator.js';
+import type { StoreOrchestrator, EditStoreInput } from '../../orchestration/store-orchestrator.js';
+import { parseMaterializeResolutions } from '../../orchestration/store-materialize-orchestrator.js';
+import type { StoreMaterializeOrchestrator } from '../../orchestration/store-materialize-orchestrator.js';
+import { STORE_TRUST_WARNING } from '../../models/store/store-trust.js';
+import { errorStatus, readStringField, sendError, sendJson, readObjectBody } from '../requestUtils.js';
+
+// ---------------------------------------------------------------------------
+// Route registration
+// ---------------------------------------------------------------------------
+
+/**
+ * Registers the `/api/stores` resource group: project store lifecycle, review,
+ * repository aliases, materialize and store-wide regeneration.
+ *
+ * | Method | Path                                          | Success | Failure     |
+ * |--------|-----------------------------------------------|---------|-------------|
+ * | GET    | /api/stores                                   | 200     | —           |
+ * | POST   | /api/stores/preview                           | 200     | 400         |
+ * | POST   | /api/stores/create                            | 201     | 400/409     |
+ * | POST   | /api/stores/connect                           | 201     | 400/409     |
+ * | PUT    | /api/stores/:id                               | 200     | 400/404/409 |
+ * | DELETE | /api/stores/:id                               | 200     | 404/409     |
+ * | GET    | /api/stores/:id/aliases                       | 200     | 404         |
+ * | PUT    | /api/stores/:id/aliases/:storeRepositoryId    | 200     | 400/404     |
+ * | DELETE | /api/stores/:id/aliases/:storeRepositoryId    | 200     | 404         |
+ * | POST   | /api/stores/:id/refresh                       | 200     | 404/409     |
+ * | POST   | /api/stores/:id/acknowledge                   | 200     | 404/409     |
+ * | GET    | /api/stores/:id/materialize                   | 200     | 404/409     |
+ * | POST   | /api/stores/:id/materialize                   | 200     | 400/404/409 |
+ * | POST   | /api/stores/:id/regenerate                    | 200     | 404/409     |
+ *
+ * Status mapping: validation errors 400, unknown store 404, `ConflictError`
+ * family (`Store*Error`) 409 (see `errorStatus`). The error body is
+ * `{ error }`.
+ *
+ * **Trust gate.** The server has no authentication and binds to 127.0.0.1, so
+ * `POST /api/stores/connect` enforces `trustAcknowledged === true` from the
+ * request content: without it the answer is 400 carrying
+ * `{ error, trustWarning, preview }` (the preview is `null` when the folder
+ * cannot be previewed) and nothing is registered.
+ *
+ * `PUT /api/stores/:id` takes an optional boolean `trustAcknowledged`, passed
+ * unchanged to `editStore`. A re-point of `path` without it is answered 400
+ * with the same `{ error, trustWarning, preview }` shape as connect.
+ *
+ * Configuration persistence happens inside the shared `StoreRegistry`, which
+ * holds the explicit `configPath`; `registry` is used here for the list only.
+ */
+export function registerStoreRoutes(
+    router: Router,
+    storeOrchestrator: StoreOrchestrator,
+    materializeOrchestrator: StoreMaterializeOrchestrator,
+    registry: StoreRegistry,
+): void {
+    /** Sends `err` with its mapped status; unrecognised errors fall back to `fallback`. */
+    function fail(res: ServerResponse, err: unknown, fallback: number, defaultMessage: string): void {
+        sendError(res, errorStatus(err, fallback), err instanceof Error ? err.message : defaultMessage);
+    }
+
+    /** Reads `body[field]` when present; sends a 400 and returns `false` when it is not a string. */
+    function optionalString(
+        res: ServerResponse,
+        body: Record<string, unknown>,
+        field: string,
+    ): { ok: true; value: string | undefined } | { ok: false } {
+        const value = body[field];
+        if (value !== undefined && typeof value !== 'string') {
+            sendError(res, 400, `Field ${field} must be a string.`);
+            return { ok: false };
+        }
+        return { ok: true, value };
+    }
+
+    // ------------------------------------------------------------------
+    // GET /api/stores
+    // ------------------------------------------------------------------
+    router.get('/api/stores', (_req: IncomingMessage, res: ServerResponse): void => {
+        sendJson(res, 200, registry.listStores());
+    });
+
+    // ------------------------------------------------------------------
+    // POST /api/stores/preview
+    // ------------------------------------------------------------------
+    router.post('/api/stores/preview', async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+        const storePath = await readStringField(req, res, 'path');
+        if (storePath === undefined) return;
+        try {
+            sendJson(res, 200, storeOrchestrator.previewStore(storePath));
+        } catch (err) {
+            fail(res, err, 400, 'Could not preview the store.');
+        }
+    });
+
+    // ------------------------------------------------------------------
+    // POST /api/stores/create
+    // ------------------------------------------------------------------
+    router.post('/api/stores/create', async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+        const body = await readObjectBody(req, res);
+        if (body === undefined) return;
+
+        for (const field of ['path', 'id', 'name'] as const) {
+            if (typeof body[field] !== 'string') {
+                sendError(res, 400, `Missing required field: ${field} (string).`);
+                return;
+            }
+        }
+        if (body['description'] !== undefined && body['description'] !== null && typeof body['description'] !== 'string') {
+            sendError(res, 400, 'Field description must be a string.');
+            return;
+        }
+
+        try {
+            const summary = storeOrchestrator.createStore({
+                path: body['path'] as string,
+                id: body['id'] as string,
+                name: body['name'] as string,
+                ...(typeof body['description'] === 'string' ? { description: body['description'] } : {}),
+            });
+            sendJson(res, 201, summary);
+        } catch (err) {
+            fail(res, err, 400, 'Could not create the store.');
+        }
+    });
+
+    // ------------------------------------------------------------------
+    // POST /api/stores/connect
+    // ------------------------------------------------------------------
+    router.post('/api/stores/connect', async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+        const body = await readObjectBody(req, res);
+        if (body === undefined) return;
+
+        if (typeof body['path'] !== 'string') {
+            sendError(res, 400, 'Missing required field: path (string).');
+            return;
+        }
+        const storePath = body['path'];
+
+        if (body['trustAcknowledged'] !== true) {
+            let preview: unknown = null;
+            try {
+                preview = storeOrchestrator.previewStore(storePath);
+            } catch {
+                // The folder cannot be previewed; the warning is still returned.
+            }
+            sendJson(res, 400, {
+                error: `Connecting a store requires an explicit trust acknowledgement. ${STORE_TRUST_WARNING}`,
+                trustWarning: STORE_TRUST_WARNING,
+                preview,
+            });
+            return;
+        }
+
+        try {
+            sendJson(res, 201, storeOrchestrator.connectStore(storePath, true));
+        } catch (err) {
+            fail(res, err, 400, 'Could not connect the store.');
+        }
+    });
+
+    // ------------------------------------------------------------------
+    // PUT /api/stores/:id — edit name / description / path
+    // ------------------------------------------------------------------
+    router.put('/api/stores/:id', async (
+        req: IncomingMessage,
+        res: ServerResponse,
+        params: Record<string, string>,
+    ): Promise<void> => {
+        const body = await readObjectBody(req, res);
+        if (body === undefined) return;
+
+        const changes: EditStoreInput = {};
+        if (body['trustAcknowledged'] !== undefined) {
+            if (typeof body['trustAcknowledged'] !== 'boolean') {
+                sendError(res, 400, 'Field trustAcknowledged must be a boolean.');
+                return;
+            }
+            changes.trustAcknowledged = body['trustAcknowledged'];
+        }
+        for (const field of ['name', 'path'] as const) {
+            const read = optionalString(res, body, field);
+            if (!read.ok) return;
+            if (read.value !== undefined) changes[field] = read.value;
+        }
+        // An empty description clears it; the orchestrator validates length and type.
+        if (body['description'] !== undefined) {
+            if (typeof body['description'] !== 'string') {
+                sendError(res, 400, 'Field description must be a string.');
+                return;
+            }
+            changes.description = body['description'];
+        }
+        if (Object.keys(changes).length === 0) {
+            sendError(res, 400, 'At least one of name, description or path must be provided.');
+            return;
+        }
+
+        try {
+            sendJson(res, 200, storeOrchestrator.editStore(params['id'], changes));
+        } catch (err) {
+            if (err instanceof StoreTrustRequiredError) {
+                sendJson(res, 400, { error: err.message, trustWarning: err.warning, preview: err.preview });
+                return;
+            }
+            fail(res, err, 400, 'Could not edit the store.');
+        }
+    });
+
+    // ------------------------------------------------------------------
+    // DELETE /api/stores/:id — disconnect (registration only)
+    // ------------------------------------------------------------------
+    router.delete('/api/stores/:id', (
+        _req: IncomingMessage,
+        res: ServerResponse,
+        params: Record<string, string>,
+    ): void => {
+        try {
+            sendJson(res, 200, storeOrchestrator.disconnectStore(params['id']));
+        } catch (err) {
+            fail(res, err, 400, 'Could not disconnect the store.');
+        }
+    });
+
+    // ------------------------------------------------------------------
+    // Aliases
+    // ------------------------------------------------------------------
+    router.get('/api/stores/:id/aliases', (
+        _req: IncomingMessage,
+        res: ServerResponse,
+        params: Record<string, string>,
+    ): void => {
+        try {
+            sendJson(res, 200, storeOrchestrator.listAliases(params['id']));
+        } catch (err) {
+            fail(res, err, 400, 'Could not list the aliases.');
+        }
+    });
+
+    router.put('/api/stores/:id/aliases/:storeRepositoryId', async (
+        req: IncomingMessage,
+        res: ServerResponse,
+        params: Record<string, string>,
+    ): Promise<void> => {
+        const localId = await readStringField(req, res, 'localId');
+        if (localId === undefined) return;
+        try {
+            sendJson(res, 200, storeOrchestrator.setAlias(params['id'], params['storeRepositoryId'], localId));
+        } catch (err) {
+            fail(res, err, 400, 'Could not set the alias.');
+        }
+    });
+
+    router.delete('/api/stores/:id/aliases/:storeRepositoryId', (
+        _req: IncomingMessage,
+        res: ServerResponse,
+        params: Record<string, string>,
+    ): void => {
+        try {
+            sendJson(res, 200, storeOrchestrator.removeAlias(params['id'], params['storeRepositoryId']));
+        } catch (err) {
+            fail(res, err, 400, 'Could not remove the alias.');
+        }
+    });
+
+    // ------------------------------------------------------------------
+    // Refresh / acknowledge
+    // ------------------------------------------------------------------
+    router.post('/api/stores/:id/refresh', (
+        _req: IncomingMessage,
+        res: ServerResponse,
+        params: Record<string, string>,
+    ): void => {
+        try {
+            sendJson(res, 200, storeOrchestrator.refreshStore(params['id']));
+        } catch (err) {
+            fail(res, err, 400, 'Could not refresh the store.');
+        }
+    });
+
+    router.post('/api/stores/:id/acknowledge', (
+        _req: IncomingMessage,
+        res: ServerResponse,
+        params: Record<string, string>,
+    ): void => {
+        try {
+            sendJson(res, 200, storeOrchestrator.acknowledgeStore(params['id']));
+        } catch (err) {
+            fail(res, err, 400, 'Could not acknowledge the store.');
+        }
+    });
+
+    // ------------------------------------------------------------------
+    // Materialize / regenerate
+    // ------------------------------------------------------------------
+    router.get('/api/stores/:id/materialize', (
+        _req: IncomingMessage,
+        res: ServerResponse,
+        params: Record<string, string>,
+    ): void => {
+        try {
+            sendJson(res, 200, materializeOrchestrator.previewMaterialize(params['id']));
+        } catch (err) {
+            fail(res, err, 400, 'Could not preview the materialize.');
+        }
+    });
+
+    router.post('/api/stores/:id/materialize', async (
+        req: IncomingMessage,
+        res: ServerResponse,
+        params: Record<string, string>,
+    ): Promise<void> => {
+        const body = await readObjectBody(req, res);
+        if (body === undefined) return;
+
+        let resolutions: ReturnType<typeof parseMaterializeResolutions> = { ok: true, resolutions: [] };
+        if (body['resolutions'] !== undefined) {
+            resolutions = parseMaterializeResolutions(body['resolutions']);
+            if (!resolutions.ok) {
+                sendError(res, 400, resolutions.message);
+                return;
+            }
+        }
+
+        try {
+            const result = materializeOrchestrator.applyMaterialize(params['id'], resolutions.resolutions);
+            sendJson(res, 200, result);
+        } catch (err) {
+            fail(res, err, 400, 'Could not materialize the store.');
+        }
+    });
+
+    router.post('/api/stores/:id/regenerate', (
+        _req: IncomingMessage,
+        res: ServerResponse,
+        params: Record<string, string>,
+    ): void => {
+        try {
+            sendJson(res, 200, materializeOrchestrator.regenerateStore(params['id']));
+        } catch (err) {
+            fail(res, err, 400, 'Could not regenerate the store.');
+        }
     });
 }
 
@@ -2362,8 +3597,7 @@ import type { ProjectManager } from '../../models/project/project.manager.js';
 import type { AppConfig } from '../../config/config.types.js';
 import type { ErrorLogManager } from '../../error-log/error-log.manager.js';
 import type { WorkspaceInfo } from '../../models/workspace/workspace.types.js';
-import { NotFoundError } from '../../errors.js';
-import { parseJsonBody, sendJson, sendError, isPlainObject } from '../requestUtils.js';
+import { errorStatus, sendJson, sendError, readStringField, readObjectBody } from '../requestUtils.js';
 import { getWorkspaceFilePath } from '../../orchestration/vscode-workspace.js';
 import { checkWorkspaceHealth } from '../../orchestration/workspace-health.js';
 import { launchApplication, launchTerminal } from '../app-launcher.js';
@@ -2394,6 +3628,14 @@ import { launchApplication, launchTerminal } from '../app-launcher.js';
  * | POST   | /api/projects/:id/workspaces/:wid/launch/vscode                  | 200     | 400/404/500 |
  * | POST   | /api/projects/:id/workspaces/:wid/launch/github-desktop/:rid     | 200     | 400/404/500 |
  * | POST   | /api/projects/:id/workspaces/:wid/launch/terminal                | 200     | 400/404/500 |
+ * | GET    | /api/projects/:id/workspaces/:wid/directives                     | 200     | 404         |
+ * | POST   | /api/projects/:id/workspaces/:wid/directives                     | 201     | 400/404     |
+ * | PUT    | /api/projects/:id/workspaces/:wid/directives/:directiveId        | 200     | 400/404     |
+ * | DELETE | /api/projects/:id/workspaces/:wid/directives/:directiveId        | 204     | 400/404     |
+ *
+ * The workspace directive mutations (body `{ text }`) are followed by a
+ * best-effort `regenerateWorkspace()` of that workspace only; a failure is
+ * logged as a warning and does not change the response.
  */
 export function registerWorkspaceRoutes(
     router: Router,
@@ -2474,6 +3716,115 @@ export function registerWorkspaceRoutes(
         });
     }
 
+    /**
+     * Best-effort sibling refresh: rewrites the index files of every workspace
+     * of `projectId` so their sibling tables reflect a just-completed
+     * create / rename / delete. Runs in its own try/catch, so neither a thrown
+     * error nor a per-workspace `failed` entry can affect the caller's
+     * response; each is logged as a warning with operation `refresh-siblings`.
+     *
+     * @param projectId            - The project whose workspaces are refreshed.
+     * @param triggeringWorkspaceId - The workspace whose lifecycle change triggered the refresh.
+     */
+    function refreshSiblingsBestEffort(projectId: string, triggeringWorkspaceId: string): void {
+        try {
+            const result = workspaceArtifactsOrchestrator.refreshProjectIndexes(projectId);
+            for (const failure of result.failed) {
+                logArtifactWarning(
+                    'refresh-siblings',
+                    projectId,
+                    triggeringWorkspaceId,
+                    new Error(`workspace "${failure.workspaceId}": ${failure.error}`),
+                );
+            }
+        } catch (err) {
+            logArtifactWarning('refresh-siblings', projectId, triggeringWorkspaceId, err);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Directives — /api/projects/:id/workspaces/:wid/directives[/:directiveId]
+    // ------------------------------------------------------------------
+
+    /** Best-effort regeneration of one workspace after a directive change; failures are logged. */
+    function regenerateBestEffort(operation: string, projectId: string, workspaceId: string): void {
+        try {
+            workspaceArtifactsOrchestrator.regenerateWorkspace(projectId, workspaceId);
+        } catch (err) {
+            logArtifactWarning(operation, projectId, workspaceId, err);
+        }
+    }
+
+    router.get('/api/projects/:id/workspaces/:wid/directives', (
+        _req: IncomingMessage,
+        res: ServerResponse,
+        params: Record<string, string>,
+    ): void => {
+        try {
+            sendJson(res, 200, projectManager.listDirectives(params['id'], { kind: 'workspace', workspaceId: params['wid'] }));
+        } catch (err) {
+            sendError(res, errorStatus(err, 400), err instanceof Error ? err.message : 'Not found.');
+        }
+    });
+
+    router.post('/api/projects/:id/workspaces/:wid/directives', async (
+        req: IncomingMessage,
+        res: ServerResponse,
+        params: Record<string, string>,
+    ): Promise<void> => {
+        const projectId = params['id'];
+        const workspaceId = params['wid'];
+        const text = await readStringField(req, res, 'text');
+        if (text === undefined) return;
+
+        try {
+            const created = projectManager.addDirective(projectId, { kind: 'workspace', workspaceId }, { Text: text });
+            regenerateBestEffort('add-workspace-directive', projectId, workspaceId);
+            sendJson(res, 201, created);
+        } catch (err) {
+            sendError(res, errorStatus(err, 400), err instanceof Error ? err.message : 'Could not add directive.');
+        }
+    });
+
+    router.put('/api/projects/:id/workspaces/:wid/directives/:directiveId', async (
+        req: IncomingMessage,
+        res: ServerResponse,
+        params: Record<string, string>,
+    ): Promise<void> => {
+        const projectId = params['id'];
+        const workspaceId = params['wid'];
+        const text = await readStringField(req, res, 'text');
+        if (text === undefined) return;
+
+        try {
+            const updated = projectManager.updateDirective(
+                projectId, { kind: 'workspace', workspaceId }, params['directiveId'], { Text: text },
+            );
+            regenerateBestEffort('update-workspace-directive', projectId, workspaceId);
+            sendJson(res, 200, updated);
+        } catch (err) {
+            sendError(res, errorStatus(err, 400), err instanceof Error ? err.message : 'Could not update directive.');
+        }
+    });
+
+    router.delete('/api/projects/:id/workspaces/:wid/directives/:directiveId', (
+        _req: IncomingMessage,
+        res: ServerResponse,
+        params: Record<string, string>,
+    ): void => {
+        const projectId = params['id'];
+        const workspaceId = params['wid'];
+        try {
+            projectManager.removeDirective(projectId, { kind: 'workspace', workspaceId }, params['directiveId']);
+        } catch (err) {
+            sendError(res, errorStatus(err, 400), err instanceof Error ? err.message : 'Directive not found.');
+            return;
+        }
+        regenerateBestEffort('delete-workspace-directive', projectId, workspaceId);
+        res.writeHead(204, {});
+        res.end('');
+    });
+
     // Helper: augment a WorkspaceInfo with an `Initialized` boolean and `FolderPath` string.
     function withInitialized<T extends { ProjectID: string; WorkspaceID: string }>(ws: T): T & { Initialized: boolean; FolderPath: string } {
         const wsFolder = workspaceFolder(ws.ProjectID, ws.WorkspaceID);
@@ -2511,7 +3862,7 @@ export function registerWorkspaceRoutes(
             }
             return ws;
         } catch (err) {
-            sendError(res, 404, err instanceof Error ? err.message : 'Not found.');
+            sendError(res, errorStatus(err, 404), err instanceof Error ? err.message : 'Not found.');
             return undefined;
         }
     }
@@ -2528,11 +3879,8 @@ export function registerWorkspaceRoutes(
             const workspaces = workspaceManager.list(params['id']);
             sendJson(res, 200, workspaces.map(withInitialized));
         } catch (err) {
-            if (err instanceof NotFoundError) {
-                sendError(res, 404, err.message);
-            } else {
-                sendError(res, 500, 'Internal server error.');
-            }
+            const status = errorStatus(err, 500);
+            sendError(res, status, status === 500 || !(err instanceof Error) ? 'Internal server error.' : err.message);
         }
     });
 
@@ -2544,18 +3892,8 @@ export function registerWorkspaceRoutes(
         res: ServerResponse,
         params: Record<string, string>,
     ): Promise<void> => {
-        let body: unknown;
-        try {
-            body = await parseJsonBody(req);
-        } catch (err) {
-            sendError(res, 400, err instanceof Error ? err.message : 'Invalid request body.');
-            return;
-        }
-
-        if (!isPlainObject(body)) {
-            sendError(res, 400, 'Request body must be a JSON object.');
-            return;
-        }
+        const body = await readObjectBody(req, res);
+        if (body === undefined) return;
 
         const { workspaceId, description } = body as {
             workspaceId?: unknown;
@@ -2571,11 +3909,11 @@ export function registerWorkspaceRoutes(
 
         try {
             const created = workspaceManager.create(params['id'], workspaceId.trim(), desc);
+            refreshSiblingsBestEffort(params['id'], created.WorkspaceID);
             sendJson(res, 201, created);
         } catch (err) {
             const msg = err instanceof Error ? err.message : 'Could not create workspace.';
-            const is404 = err instanceof NotFoundError;
-            sendError(res, is404 ? 404 : 400, msg);
+            sendError(res, errorStatus(err, 400), msg);
         }
     });
 
@@ -2600,18 +3938,8 @@ export function registerWorkspaceRoutes(
         res: ServerResponse,
         params: Record<string, string>,
     ): Promise<void> => {
-        let body: unknown;
-        try {
-            body = await parseJsonBody(req);
-        } catch (err) {
-            sendError(res, 400, err instanceof Error ? err.message : 'Invalid request body.');
-            return;
-        }
-
-        if (!isPlainObject(body)) {
-            sendError(res, 400, 'Request body must be a JSON object.');
-            return;
-        }
+        const body = await readObjectBody(req, res);
+        if (body === undefined) return;
 
         const { description, notes } = body as { description?: unknown; notes?: unknown };
 
@@ -2645,8 +3973,7 @@ export function registerWorkspaceRoutes(
             sendJson(res, 200, updated);
         } catch (err) {
             const msg = err instanceof Error ? err.message : 'Not found.';
-            const is404 = err instanceof NotFoundError;
-            sendError(res, is404 ? 404 : 400, msg);
+            sendError(res, errorStatus(err, 400), msg);
         }
     });
 
@@ -2658,18 +3985,8 @@ export function registerWorkspaceRoutes(
         res: ServerResponse,
         params: Record<string, string>,
     ): Promise<void> => {
-        let body: unknown;
-        try {
-            body = await parseJsonBody(req);
-        } catch (err) {
-            sendError(res, 400, err instanceof Error ? err.message : 'Invalid request body.');
-            return;
-        }
-
-        if (!isPlainObject(body)) {
-            sendError(res, 400, 'Request body must be a JSON object.');
-            return;
-        }
+        const body = await readObjectBody(req, res);
+        if (body === undefined) return;
 
         const { newId } = body as { newId?: unknown };
 
@@ -2696,11 +4013,12 @@ export function registerWorkspaceRoutes(
                 logArtifactWarning('rename-workspace', projectId, renamed.WorkspaceID, err);
             }
 
+            refreshSiblingsBestEffort(projectId, renamed.WorkspaceID);
+
             sendJson(res, 200, renamed);
         } catch (err) {
             const msg = err instanceof Error ? err.message : 'Could not rename workspace.';
-            const is404 = err instanceof NotFoundError;
-            sendError(res, is404 ? 404 : 400, msg);
+            sendError(res, errorStatus(err, 400), msg);
         }
     });
 
@@ -2719,8 +4037,7 @@ export function registerWorkspaceRoutes(
             workspaceManager.remove(projectId, workspaceId);
         } catch (err) {
             const msg = err instanceof Error ? err.message : 'Not found.';
-            const is404 = err instanceof NotFoundError;
-            sendError(res, is404 ? 404 : 400, msg);
+            sendError(res, errorStatus(err, 400), msg);
             return;
         }
 
@@ -2729,6 +4046,8 @@ export function registerWorkspaceRoutes(
         } catch (err) {
             logArtifactWarning('delete-workspace', projectId, workspaceId, err);
         }
+
+        refreshSiblingsBestEffort(projectId, workspaceId);
 
         res.writeHead(204, {});
         res.end('');
@@ -2976,6 +4295,6 @@ export function registerWorkspaceRoutes(
 ```
 ---
 **File Statistics**
-- **Size**: 119.95 KB
-- **Lines**: 2951
+- **Size**: 180.39 KB
+- **Lines**: 4301
 File: `modules/server/architecture-routes.md`
