@@ -140,38 +140,7 @@ matching is also more reliable, and a new in-app guide walks through setting up 
 - CLI: Added menu refresh after a successful build.
 - CLI: Fixed Windows cmd launcher script path.
 
-## v0.5.0 - Branch Quick-Switch and Browse Button
-- GUI: Added branch quick-switch popover to switch repo branches from the workspace detail view.
-- GUI: Added "Browse" button per repository row linking to a configurable webserver URL.
-- GUI: Added Webserver URL section to the settings page.
-- Config: Added `webserverUrl` field with API endpoints for reading and persisting the value.
-- Docs: Trimmed README to essential content.
+---
 
-## 0.4.0 - Launch External Apps
-- Server: Added cross-platform external app launcher with detached process spawning.
-- GUI: Added "Open in VS Code" button on workspace detail page.
-- GUI: Added "Open" button per repository row for GitHub Desktop.
-- CLI: Added interactive menu with setup, GUI launch, and docs generation.
-- CLI: Added first-time setup wizard with config prompts and validation.
-- CLI: Added CTX Generator integration for documentation generation.
-- Launcher: Added `menu.sh` (Unix) and `menu.cmd` (Windows) launcher scripts.
-
-## v0.3.0 - Git Module
-- Git: Added core type definitions for results, status, branches, and clone options.
-- Git: Added CLI wrapper with shell-injection-safe spawning.
-- Git: Added repository cloning with depth and branch options.
-- Git: Added seven stateless branch helpers for listing, switching, and detection.
-- Git: Added status aggregation with parallel queries and conflict detection.
-
-## v0.2.0 - Models and Storage
-- Storage: Added idempotent folder initialization with default seed files.
-- Repository: Added full CRUD manager with slug inference from URLs.
-- Project: Added full CRUD manager with auto-generated STABLE workspace.
-- Workspace: Added full CRUD manager with STABLE guard protection.
-
-## v0.1.0 - Foundation
-- Project: Initial scaffold with TypeScript build pipeline.
-- Config: Added config loader with path resolution.
-- Storage: Added generic typed JSON read/write utilities.
-- Utils: Added slug generation, validation, and URL inference.
-- Utils: Added path resolution helpers.
+Older versions are archived in [docs/changelog-history](docs/changelog-history).
+Most recent archive: [v0.5](docs/changelog-history/v0/v0.5.md).
