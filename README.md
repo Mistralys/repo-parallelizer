@@ -33,6 +33,7 @@ A **project store** holds project definitions: name, description, repositories, 
 - **Materialize and aliases:** repositories in a store are referenced by URL. Materialize registers the store's repositories locally; an alias maps a store repository to one you already have registered under another ID.
 - **Move** a project between stores from its **Storage** section, or with `paralizer storage move`.
 - **Disconnect and reconnect** a store at any time. Disconnecting only unregisters the folder; its content is never deleted, and project IDs stay unique across all connected stores.
+- **No built-in sync:** Paralizer does not sync stores. Keep a store folder under git, in a sync tool of your choice, or local only.
 - **Notes stay local:** workspace and repository notes are machine-local and never written into a store.
 
 ```bash

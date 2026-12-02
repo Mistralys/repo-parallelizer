@@ -61,13 +61,13 @@ Project and workspace free text is capped in `src/config/config.constants.ts`: `
 
 ### Folder Store Write Funnel
 
-All mutations of a folder store tree go through `FolderProjectStore`'s `write()`, `remove()`, `rename()` and `writeMarker()` — never write under `.workspace/` directly (M3 seam). The `locations` (`storageFolder`/`projectsFolder`) constructor argument is required, so the store-root overlap (`path-conflict`) check cannot be skipped; every construction (registry, orchestrator, tests) passes it. Hostile-content tests build store directories by hand, not through the serialiser.
+All mutations of a folder store tree go through `FolderProjectStore`'s `write()`, `remove()`, `rename()` and `writeMarker()` — never write under `.workspace/` directly. The funnel is the single place where store-tree writes happen. The `locations` (`storageFolder`/`projectsFolder`) constructor argument is required, so the store-root overlap (`path-conflict`) check cannot be skipped; every construction (registry, orchestrator, tests) passes it. Hostile-content tests build store directories by hand, not through the serialiser.
 
-**Accepted risk (L-6) — check-to-use race.** Symlink and path checks on a store tree (for example the `.workspace` folder and marker file checks) run before the read or write that uses the path, so a local attacker could swap a path component in between. This is accepted: an attacker with write access to the store folder already controls its content, and Node has no portable `openat`/`O_NOFOLLOW` per path component to close the window. Revisit this when M3 builds on the write funnel above, since it is the single place a hardened open could be added.
+**Accepted risk (L-6) — check-to-use race.** Symlink and path checks on a store tree (for example the `.workspace` folder and marker file checks) run before the read or write that uses the path, so a local attacker could swap a path component in between. This is accepted: an attacker with write access to the store folder already controls its content, and Node has no portable `openat`/`O_NOFOLLOW` per path component to close the window. Revisit this when Node offers a portable no-follow open, or a second writer of the store tree is added outside `FolderProjectStore`: the write funnel above is the single place a hardened open could be added.
 
 ### Store Registrations (`config.json` `stores`)
 
-`parseStores()` validates the machine-local `stores` list: kebab-case `id` that is not the reserved `default` and unique; non-empty `path` unique after `path.resolve()` only (no realpath or case-folding, so symlinked or case-variant duplicates are not detected at parse time; connect-time code should add a realpath check); the optional `git` object is opaque and passed through untouched.
+`parseStores()` validates the machine-local `stores` list: kebab-case `id` that is not the reserved `default` and unique; non-empty `path` unique after `path.resolve()` only (no realpath or case-folding, so symlinked or case-variant duplicates are not detected at parse time; connect-time code should add a realpath check); a legacy `git` key on an entry is ignored on load (unknown keys are dropped, not rejected, so an existing `config.json` still loads) and disappears from `config.json` on the next write.
 
 ### Store Connect Flow and Path Input
 
@@ -81,7 +81,7 @@ Every CLI group obtains its collaborators from the shared graph in `src/cli/stor
 
 ### Storage CLI Output Sink (terminal-safe)
 
-`runStorageCommand` wraps the injected writers once before dispatch: `out` and `err` go through `toTerminalSafe()` (`src/utils/terminal-text.ts`), and an internal `writeJson` goes through `toJsonTerminalSafe()`. Handlers receive that wrapped `StorageIo`, never the raw `StorageCliDeps`, and the top-level `catch` writes through the wrapped `err`. New output lines in `src/cli/storage.ts` must write through `deps.out`/`deps.err`, and JSON output through `deps.writeJson` (lossless: it parses to the identical value). Formatters stay pure. LF is kept on purpose, as an accepted limit: the sink receives joined multi-line text, and an unescaped LF can only split a line because CR and ESC are escaped. `custom-files show` and `repo-files show` print file content raw and are out of scope.
+**Every CLI group that prints store-sourced text must wrap its injected writers with `terminalSafeWriters()` (`src/cli/terminal-safe-io.ts`) once before dispatch; do not copy the sanitising closures into the group.** `runStorageCommand` is the reference use: `out` and `err` go through `toTerminalSafe()` (`src/utils/terminal-text.ts`, which also escapes the Unicode line/paragraph separators U+2028/U+2029 and the strong bidi controls U+202A-202E and U+2066-2069 as `\uNNNN`; LRM/RLM/ALM are left alone), and `writeJson` goes through `toJsonTerminalSafe()`. `writeContent` is verbatim only when the options carry an explicit `stdoutIsTerminal: false` (absent means terminal, the safe default). Handlers receive that wrapped `StorageIo` (a type alias over the remaining deps plus `SafeCliWriters`), never the raw `StorageCliDeps`, and the top-level `catch` writes through the wrapped `err`. New output lines in `src/cli/storage.ts` must write through `deps.out`/`deps.err`, and JSON output through `deps.writeJson` (lossless: it parses to the identical value). Formatters stay pure. LF is kept on purpose, as an accepted limit: the sink receives joined multi-line text, and an unescaped LF can only split a line because CR and ESC are escaped. `runCustomFilesCommand` and `runRepoFilesCommand` follow the same pattern (handlers typed as the deps plus `SafeCliWriters`). Their deps carry a required `stdoutIsTerminal: boolean` (default factories: `process.stdout.isTTY === true`), which they pass to `terminalSafeWriters()`: `show` content goes through `writeContent` (byte-exact when redirected, so `show ... > /tmp/deploy.sh` stays a faithful export; escaped on a terminal), `show --json` and `list --json` through `writeJson`, and every other line through the escaping `out`/`err`. `directives`, `repo-roles` and `regenerate` wrap their deps the same way (no `stdoutIsTerminal`, since they print no raw content): store-sourced text (directive text, repository and project/workspace IDs, role text, error messages) is escaped and their `--json` output goes through `writeJson`. `src/cli/docs.ts` and the interactive TUI do not use deps-based writers and are out of scope.
 
 ### Host/Credential Coherence (`PUT /api/repositories/:id/credential`)
 
@@ -291,3 +291,14 @@ QA work packages that follow implementation WPs should cross-check type signatur
 ### Local API cross-site guard
 
 `src/server/request-guard.ts` (`checkLocalRequest`) runs for every request before static serving and routing: `Host` must be `127.0.0.1:{port}`/`localhost:{port}` (403), state-changing methods with a foreign/`null` `Origin` are rejected (403) and must send `Content-Type: application/json` (415). Test clients that hit the real server must send the JSON content type on POST/PUT/DELETE, even without a body.
+
+### Local API trust model
+
+Decision (2026-12-02): the local API has **no per-session token**; the cross-site guard above is the whole defence. Reasons:
+
+1. The server binds to `127.0.0.1` only, so it is not reachable from other machines.
+2. The Host/Origin/Content-Type guard blocks browser-borne requests (DNS rebinding, cross-site form posts and `fetch`).
+3. A process running as the same OS user can read any token (config, process memory, the SPA itself), so a token adds no protection against it.
+4. The CLI does not use HTTP: it calls the services in-process, so a token would protect nothing it does.
+
+The remaining case, other OS users on a shared machine reaching the loopback port, is an unsupported deployment. **Revisit trigger:** binding to a non-loopback interface, or supporting multi-user machines. See `curation-log.md` for the standing decision.

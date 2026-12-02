@@ -12,6 +12,8 @@ Shared test utilities and all unit test suites for the `src/` server layer.
 
 Files live flat in this directory, plus a `fixtures/` subfolder. `test-helpers.ts` and `fixtures/` hold the non-test modules; every `*.test.ts` file is a self-contained test suite.
 
+Suites added with the store hardening: `cli-terminal-safe-io.test.ts` (the shared CLI sink wrapper) and `store-marker-reader.test.ts` (the filesystem marker reader); the per-group `cli-*.test.ts` suites also assert terminal-safe output.
+
 `fixtures/` holds the workspace-index golden-baseline material (compiled to `dist/tests/fixtures/`, not matched by the `npm test` globs):
 
 - `workspace-index-contexts.ts` — fixed `WorkspaceIndexContext` fixtures A (minimal), B (custom/repository files, descriptions) and C (hostile strings).

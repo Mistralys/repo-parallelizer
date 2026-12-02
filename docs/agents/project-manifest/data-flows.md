@@ -141,7 +141,7 @@ Orchestrator receives a repo URL (e.g. https://github.com/org/private.git)
 **Credential injection rules (standing constraints):**
 - `injectCredentialToken()` must only be called immediately before a git subprocess call — never stored or passed through API boundaries.
 - `stripEmbeddedCredentials()` must be applied to any `GitResult.stderr` and `Error.message` before the string is logged or returned in an API response.
-- **`hasEmbeddedCredentials()` pre-check requirement (constraint, not yet enforced):** When the URL may already carry embedded credentials (e.g. from user input), callers should invoke `hasEmbeddedCredentials(url)` before calling `resolveCredential()` + `injectCredentialToken()` and decide explicitly whether to strip and re-inject or reject. The active clone orchestrators (`WorkspaceOrchestrator`, `RepositoryOrchestrator`) currently skip this check and proceed directly to `resolveCredential()`.
+- **Embedded credentials are stripped at the manager boundary, not in the orchestrators:** `RepositoryManager.add()`/`update()` call `hasEmbeddedCredentials(url)` and store the `stripEmbeddedCredentials()` result, so a persisted repository URL never carries credentials. The clone orchestrators (`WorkspaceOrchestrator`, `RepositoryOrchestrator`) therefore proceed directly to `resolveCredential()` + `injectCredentialToken()` without their own pre-check; any new code path that takes a URL from outside the manager (user input, a store-sourced reference) must run `hasEmbeddedCredentials()` first and decide explicitly whether to strip and re-inject or reject.
 
 ---
 
@@ -219,7 +219,7 @@ toast UI.
 
 ### 11a. Folder Store Layout and Write Order
 
-A folder store (`FolderProjectStore`) lives at a registered root: `.workspace/store.json` (marker, written only by `writeMarker()`), `.workspace/projects/{id}/project.json` and `.workspace/projects/{id}/custom-files/{id}/{FileName}`. `LastActivity` and `Notes` never enter this tree; they live in the machine-local `stores-state/{storeId}.json` via `StoreLocalState`.
+A folder store (`FolderProjectStore`) lives at a registered root: `.workspace/store.json` (marker, written only by `writeMarker()`; read by `readStoreMarkerAt()` in `store-marker-reader.ts`), `.workspace/projects/{id}/project.json` and `.workspace/projects/{id}/custom-files/{id}/{FileName}`. `LastActivity` and `Notes` never enter this tree; they live in the machine-local `stores-state/{storeId}.json` via `StoreLocalState`.
 
 `write(project)`: assert writable (status `ready`) -> check alias write collisions (`StoreConflictError`) -> translate local repository IDs to store IDs -> serialise -> write content files atomically -> write `project.json` atomically -> remove orphaned content files (symlinks unlinked, not followed). An interruption leaves the old or the new `project.json`. `rename()` writes the new directory, removes the old one, then re-keys local state; `remove()` deletes the directory and the local-state entries. `read(id)` reverses the alias translation, validates via `parseProject()` and merges local state.
 

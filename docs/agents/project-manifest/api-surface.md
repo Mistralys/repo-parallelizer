@@ -47,7 +47,6 @@ interface StoreRegistrationConfig {
     id: string;                         // unique kebab-case; 'default' is reserved for the built-in store
     path: string;                       // store folder; unique after path.resolve()
     description?: string;               // trimmed, <= MAX_STORE_DESCRIPTION_LENGTH (500); empty = absent
-    git?: Record<string, unknown>;      // opaque git settings, passed through untouched
 }
 
 interface AppConfig {
@@ -584,7 +583,7 @@ class ProjectManager {
 }
 ```
 
-> **`moveToStore()`:** throws `NotFoundError` for an unknown project or store, a plain `Error` when the project already lives in the target (unless `holdersOf()` shows an interrupted earlier move, which is then resumed with the other holder as source), `StoreUnavailableError`/`StoreReadOnlyError` when the target is not `ready` or the source is read-only, and `StoreConflictError` when the target's alias map collides (thrown by `write()` before anything is deleted). After the copy it reads the target back and compares shared data (without `LastActivity`/`Notes`) plus local state; a mismatch removes the partial target copy and throws. Only then is the source removed. A failure after the copy leaves the project in both stores and the next call with the same target resumes. Workspace folders and generated files are untouched; Notes and `LastActivity` follow the project (inline for the default store, overlay for a folder store). No REST route calls it yet. **Known limitation:** resume under a cross-store ID conflict may pick the wrong source.
+> **`moveToStore()`:** throws `NotFoundError` for an unknown project or store, a plain `Error` when the project already lives in the target (unless `holdersOf()` shows an interrupted earlier move, which is then resumed with the other holder as source), `StoreUnavailableError`/`StoreReadOnlyError` when the target or the source's store is not `ready` or the source is read-only (the source is resolved through `requireLocatedBackend`, so an unknown project keeps the message `Cannot move: project with ID "…" does not exist.`), and `StoreConflictError` when the target's alias map collides (thrown by `write()` before anything is deleted). After the copy it reads the target back and compares shared data (without `LastActivity`/`Notes`) plus local state; a mismatch removes the partial target copy and throws. Only then is the source removed. A failure after the copy leaves the project in both stores and the next call with the same target resumes. Workspace folders and generated files are untouched; Notes and `LastActivity` follow the project (inline for the default store, overlay for a folder store). No REST route calls it yet. **Known limitation:** resume under a cross-store ID conflict may pick the wrong source.
 
 
 #### Agent Directives (`directive.ts`)
@@ -1163,22 +1162,22 @@ function normaliseSingleParagraph(raw: string, maxLength: number, what: string):
 
 > **`normaliseSingleParagraph()`:** the shared validator for text that must render as one Markdown list item (used by `validateDirectiveInput()`). Unlike the other helpers it rejects marker text rather than neutralising it. Error messages: `<what> is required.`, `<what> must be at most <n> characters.`, `<what> must not contain generated-region marker text ("paralizer:generated:").`
 
-> **Invariant:** `GENERATED_BEGIN_MARKER` and `GENERATED_END_MARKER` (in `workspace-index.ts`) both contain `GENERATED_MARKER_TOKEN`; the marker literals are not yet derived from the token, so a test guards this. `mergeGeneratedContent()` truncates at the first end marker, which is why unneutralised marker text in a user value would corrupt the region.
+> **Invariant:** `GENERATED_BEGIN_MARKER` and `GENERATED_END_MARKER` (in `workspace-index.ts`) both contain `GENERATED_MARKER_TOKEN`; the marker literals are written out separately rather than derived from the token, so a test guards this. `mergeGeneratedContent()` truncates at the first end marker, which is why unneutralised marker text in a user value would corrupt the region.
 
 ### Project Store Types and Marker (`src/models/store/`)
 
-Milestone 2 foundation; no consumers yet. Model-layer code: imports only storage, models, `src/utils`, `src/git` (never orchestration).
+Milestone 2 project-store model layer. Model-layer code: imports only storage, models, `src/utils`, `src/git` (never orchestration).
 
 ```typescript
 // store.types.ts
 const STORE_PATH_REFUSED = 'path-refused'    // problem code for a path the store guard refused (moved here from folder-project-store.ts)
 const DEFAULT_STORE_ID = 'default'; const STORE_FOLDER_NAME = '.workspace'; const STORE_MARKER_FILE = 'store.json';
-const STORE_PROJECTS_DIR = 'projects'; const STORE_SCHEMA_VERSION = 1; const STORE_TRACKED_PATHSPEC = '.workspace';
+const STORE_PROJECTS_DIR = 'projects'; const STORE_SCHEMA_VERSION = 1;
 const STORE_LOCAL_STATE_DIR = 'stores-state'; const STORE_MARKER_KIND = 'paralizer-store';
 type StoreKind = 'default' | 'folder'
 type StoreStatusCode = 'ready' | 'unavailable' | 'invalid-marker' | 'unsupported-version' | 'path-conflict' | 'read-only'  // only 'ready' is writable
 const UNAVAILABLE_STORE_STATUSES: ReadonlySet<StoreStatusCode>  // { 'unavailable', 'invalid-marker' }: statuses where the store's projects cannot be read at all (as opposed to merely read-only); the one place this pair is listed
-function isUnavailableStoreStatus(status: StoreStatusCode): boolean  // membership test on the set; ProjectManager uses it instead of hand-listing the pair; later store-aware callers (materialize, M3 pull) must too
+function isUnavailableStoreStatus(status: StoreStatusCode): boolean  // membership test on the set; ProjectManager uses it instead of hand-listing the pair; later store-aware callers (materialize) must too
 interface StoreProblem { code: string; projectId?: string; message: string }
 interface BackendStatus { storeId; kind: StoreKind; rootPath: string; status: StoreStatusCode; writable: boolean; problems: StoreProblem[] }
 interface StoreSummary extends BackendStatus { name; description?; conflicts: number; danglingAliases: number; contentChangedSinceReview: boolean; localStateQuarantinePath? }
@@ -1187,13 +1186,15 @@ type LocalRepositoryLookup = Pick<RepositoryManager, 'list' | 'getById'>
 interface ProjectLocalState { LastActivity?: string; Notes: Record<string, string> }       // machine-local, never written to a store tree
 interface ProjectLocalStatePatch { LastActivity?: string; Notes?: Record<string, string | null> }
 
-// store-marker.ts
-const MAX_MARKER_BYTES = 64 * 1024                                     // single declaration; marker size cap
+// store-marker.ts  (pure: no node:fs, no store-path import; pinned by a source-check test)
 const MAX_STORE_NAME_LENGTH = 120
 const STORE_MIGRATIONS: Readonly<Record<number, StoreMarkerMigration>>   // empty for v1
 function migrateStoreMarker(...)                                          // migration dispatch seam
 function parseStoreMarker(text: string): { ok: true; marker: StoreMarker } | { ok: false; code; message }
 function serialiseStoreMarker(marker: StoreMarker): string               // re-parses its output; Description omitted when empty
+
+// store-marker-reader.ts  (the filesystem half; imports node:fs and store-path.ts)
+const MAX_MARKER_BYTES = 64 * 1024                                     // single declaration; marker size cap
 type StoreMarkerReadResult =
   | { ok: true; marker: StoreMarker }
   | { ok: false; code: 'invalid-marker' | 'unsupported-version' | typeof STORE_PATH_REFUSED; message: string; stage: 'read' | 'parse' }
@@ -1214,7 +1215,7 @@ function isAutoExecutingConfigPath(relativePath: string): boolean   // case-inse
 
 > **Patch merge semantics:** an absent field/key leaves the stored value unchanged; `Notes[wid] = string` sets (empty string included); `Notes[wid] = null` deletes; other workspace keys are untouched; `LastActivity` equal to the stored value writes nothing; a workspace re-key is one patch `{ Notes: { [oldId]: null, [newId]: text } }`.
 
-> **`readStoreMarkerAt()`:** the one strict marker reader, used by `FolderProjectStore` status computation and `StoreOrchestrator.previewStore` (the orchestrator's former weaker `readMarkerAt` is gone; a thin private wrapper of the same name remains and only maps results to the existing thrown message texts). It reads through `guardedStorePath()`, so a symlinked `.workspace` folder or marker is refused (`path-refused`), and requires an `lstat` regular file of at most `MAX_MARKER_BYTES`. `stage` distinguishes a read failure (`'read'`: missing, unreadable, refused, oversized) from a parse failure of readable text (`'parse'`) so callers can keep distinct messages. `store-marker.ts` is therefore no longer purely fs-free; `parseStoreMarker()`/`serialiseStoreMarker()` remain pure.
+> **`readStoreMarkerAt()`:** the one strict marker reader, used by `FolderProjectStore` status computation and `StoreOrchestrator.previewStore` (the orchestrator's former weaker reader and its thin `readMarkerAt` wrapper are gone; `previewStore` maps the result `stage` (`'read'`/`'parse'`) to the two thrown message texts inline). It reads through `guardedStorePath()`, so a symlinked `.workspace` folder or marker is refused (`path-refused`), and requires an `lstat` regular file of at most `MAX_MARKER_BYTES`. `stage` distinguishes a read failure (`'read'`: missing, unreadable, refused, oversized) from a parse failure of readable text (`'parse'`) so callers can keep distinct messages. It lives in `store-marker-reader.ts` (with `StoreMarkerReadResult` and `MAX_MARKER_BYTES`) so that `store-marker.ts` stays a pure format module, like `store-project-file.ts`: `parseStoreMarker()`/`serialiseStoreMarker()` do no I/O.
 >
 > **`store-path.ts`:** store-specific guard (store-relative `/` paths, refuses `.`/`..`/empty/backslash/NUL segments, lexical and realpath escape, and any existing symlink component below the root; the root itself may be reached through symlinks; not-yet-existing paths are accepted). Kept out of generic `path-guard.ts` because it encodes the store contract. Model layer: imports `src/utils` only.
 
@@ -1237,7 +1238,7 @@ function planRepositoryResolution(references, localRepositories: ResolutionLocal
 
 > **`buildReferences()`:** returns records in input order, credentials stripped from the URL; never includes `CredentialId`, `InfoSync` or `LastRefreshedAt`; unregistered IDs are skipped.
 >
-> **`isSafeStoreRepositoryUrl()`:** built on `isAllowedCloneUrl()`, then stricter: https, `ssh://` or scp-style only (scp-style limited to `git@` hosts); rejects `file://`, absolute paths, `ext::`, plain `http`/`git`, `-`-prefixed hosts, `ssh://` usernames starting with `-` (raw or percent-decoded; a malformed escape is refused; blocks git option injection such as `ssh://-oProxyCommand@host/x`, mirroring the scp-form user check), whitespace/control characters and embedded credentials. The allowlist is case-sensitive, so an uppercase scheme (`HTTPS://`) is rejected (conservative; such a reference becomes `unresolvable`).
+> **`isSafeStoreRepositoryUrl()`:** built on `isAllowedCloneUrl()`, then stricter: https, `ssh://` or scp-style only (scp-style limited to `git@` hosts); rejects `file://`, absolute paths, `ext::`, plain `http`/`git`, `-`-prefixed hosts, `ssh://` usernames starting with `-` (raw or percent-decoded; a malformed escape is refused; blocks git option injection such as `ssh://-oProxyCommand@host/x`, mirroring the scp-form check; the scp branch uses the same `startsWithDash()` helper for both user and host, so a percent-encoded `%2D` prefix is refused there too), whitespace/control characters and embedded credentials. The allowlist is case-sensitive, so an uppercase scheme (`HTTPS://`) is rejected (conservative; such a reference becomes `unresolvable`).
 >
 > **`planRepositoryResolution()` order of rules (one row per reference, input order):** (1) alias exists and its target is registered -> `aliased` (`urlDiffers` set when the target URL differs); a dangling alias falls through; (2) no URL -> `unresolvable` (`alias` only); (3) same ID locally: URL matches -> `match`, else `blocked-id-conflict` (suggests `create-as` a free `{id}-N` — N from 2 to 1000, none suggested on exhaustion — and `alias` to a repository already holding the URL); (4) same URL under another ID -> `blocked-url-conflict` (suggests `alias` to it); (5) unsafe URL -> `unresolvable` (`alias` only), otherwise `create` (`create-as` or `alias`). URL comparison uses `remoteUrlsMatch()`, so SCP and https forms of one remote count as different (documented limit).
 
@@ -1381,7 +1382,7 @@ class FolderProjectStore implements ProjectStoreBackend {
 }
 ```
 
-> **`FolderProjectStore` layout:** `{root}/.workspace/store.json` (marker) and `{root}/.workspace/projects/{id}/project.json` + `custom-files/{id}/{FileName}`. `write()` order is content files, then `project.json`, then orphan removal under `custom-files/`; every file is written atomically, so an interrupted write leaves the old or the new `project.json`. `read()` validates through `parseProject()` (an invalid project is reported in `list().problems` and excluded, but `has()` stays true for any real project directory so its ID remains reserved) and composes the shared data with the store's `StoreLocalState`; `LastActivity` and `Notes` are never written into the store tree. `readLocalState()`/`writeLocalState()` delegate to `StoreLocalState` and stay writable whatever the status. `remove()` deletes the project directory and its local-state entries; `rename()` writes the new directory, then removes the old one and re-keys local state. Status is recomputed on every call; writes throw `StoreReadOnlyError` unless it is `ready`.
+> **`FolderProjectStore` layout:** `{root}/.workspace/store.json` (marker) and `{root}/.workspace/projects/{id}/project.json` + `custom-files/{id}/{FileName}`. `write()` order is content files, then `project.json`, then orphan removal under `custom-files/`; every file is written atomically, so an interrupted write leaves the old or the new `project.json`. `read()` validates through `parseProject()` (an invalid project is reported in `list().problems` and excluded, but `has()` stays true for any real project directory so its ID remains reserved; `list()` applies the `STORE_MAX_PROJECTS` cap only to valid projects, so trailing invalid directories never trip it, and a real 1001st valid project yields exactly one `too-many-projects` problem whose `projectId` is that first ignored project and whose message names the cap, after which listing stops) and composes the shared data with the store's `StoreLocalState`; `LastActivity` and `Notes` are never written into the store tree. `readLocalState()`/`writeLocalState()` delegate to `StoreLocalState` and stay writable whatever the status. `remove()` deletes the project directory and its local-state entries; `rename()` writes the new directory, then removes the old one and re-keys local state. Status is recomputed on every call; writes throw `StoreReadOnlyError` unless it is `ready`.
 >
 > **`duplicateOf`:** set by the registry when an earlier registration resolves to the same real folder; the later store reports `path-conflict` and is write-refused (`StoreReadOnlyError`).
 >
@@ -1546,7 +1547,7 @@ class StoreMaterializeOrchestrator {
 function parseMaterializeResolutions(value: unknown): ParseMaterializeResolutionsResult          // shape validator for untrusted resolutions (HTTP body, CLI input)
 ```
 
-> **Availability guard:** `previewMaterialize`, `applyMaterialize` (via its preview) and `regenerateStore` first call a private `requireReadableFolderBackend(storeId)`: an unknown store throws `NotFoundError`; a status in `UNAVAILABLE_STORE_STATUSES` (folder removed, invalid marker, ...) throws `StoreUnavailableError` naming the store, path and status (a `ConflictError`, so 409 over HTTP). It returns the generic backend, so the default store still yields empty rows and regenerates. `applyMaterialize`'s best-effort regenerate keeps reporting `regenerateError` instead of throwing.
+> **Availability guard:** `previewMaterialize`, `applyMaterialize` (via its preview) and `regenerateStore` first call a private `requireReadableBackend(storeId)`: an unknown store throws `NotFoundError`; a status in `UNAVAILABLE_STORE_STATUSES` (folder removed, invalid marker, ...) throws `StoreUnavailableError` naming the store, path and status (a `ConflictError`, so 409 over HTTP). It returns the generic backend, so the default store still yields empty rows and regenerates. `applyMaterialize`'s best-effort regenerate keeps reporting `regenerateError` instead of throwing.
 >
 > **`parseMaterializeResolutions`:** validates only the shape of an untrusted list: an array whose elements are plain objects with a string `storeRepositoryId`, an `action` of `alias` or `create-as`, and a string `localId`; returns `{ ok: true, resolutions }` (whitelisted fields copied) or `{ ok: false, message }`. The values are judged later by `applyMaterialize`, which keeps a row `blocked` with a reason.
 >
@@ -1560,12 +1561,14 @@ function parseMaterializeResolutions(value: unknown): ParseMaterializeResolution
 
 ### Terminal Text (`terminal-text.ts`)
 
-Sink-level sanitisers (`src/utils/`) for CLI output that carries store-sourced text. Used once, at the writer, by `runStorageCommand`.
+Sink-level sanitisers (`src/utils/`) for CLI output that carries store-sourced text. Used once, at the writer, through `terminalSafeWriters()` (`src/cli/terminal-safe-io.ts`, see "Terminal-Safe CLI Writers").
 
 ```typescript
-function toTerminalSafe(text: string): string      // U+0000-0009, U+000B-001F, U+007F, U+0080-009F -> `\xNN` (lowercase hex); LF and printable Unicode kept
-function toJsonTerminalSafe(json: string): string  // raw U+007F and U+0080-009F in serialised JSON -> `\u00NN`; JSON.parse of the result deep-equals the original
+function toTerminalSafe(text: string): string      // U+0000-0009, U+000B-001F, U+007F, U+0080-009F -> `\xNN` (lowercase hex); U+2028, U+2029, U+202A-202E, U+2066-2069 -> `\uNNNN` (upper-case hex); LF and other printable Unicode kept
+function toJsonTerminalSafe(json: string): string  // raw U+007F-009F, U+2028, U+2029, U+202A-202E, U+2066-2069 in serialised JSON -> `\uNNNN` (upper-case hex); JSON.parse of the result deep-equals the original
 ```
+
+The weak directional marks U+200E (LRM), U+200F (RLM) and U+061C (ALM) are intentionally left untouched: they occur in legitimate right-to-left text and cannot reorder a line on their own. Escaping every `Cf` character was rejected because it would mangle emoji ZWJ sequences and soft hyphens. The regexes are written with `\u` escapes only (a raw U+2028 in a regex literal is a syntax error).
 
 ### Own-Property Helpers (`own-property.ts`)
 
@@ -1734,7 +1737,7 @@ function assertMaxLength(value: string, maxLength: number, label: string): void
 
 > Shared description rule for repositories and stores: `undefined`/`null` -> `undefined`; non-string throws `<label> description must be a string.`; trimmed length over `maxLength` throws `<label> description exceeds the maximum length of <maxLength> characters.` (boundary inclusive); empty after trim -> `undefined` (callers delete/omit the field). Used by `RepositoryManager.add()`/`update()` (`MAX_REPOSITORY_DESCRIPTION_LENGTH`, label `Repository`) and `parseStores()` (`MAX_STORE_DESCRIPTION_LENGTH`, label `Store`). Both limits are 500 (`config.constants.ts`).
 >
-> `assertMaxLength()` is the length-only part of that rule, shared so writes can enforce a cap without changing persisted bytes: it measures `value.length` as given (**no trimming**), passes at `maxLength` and throws `<label> exceeds the maximum length of <maxLength> characters.` at `maxLength + 1`. `normalizeDescription()` calls it with `<label> description` so its messages are unchanged. Used by `ProjectManager.create()`/`update()` (`MAX_PROJECT_NAME_LENGTH`, `MAX_PROJECT_DESCRIPTION_LENGTH`) and `WorkspaceManager.create()`/`update()` (`MAX_WORKSPACE_DESCRIPTION_LENGTH`); accepted values are stored untrimmed. `ProjectManager` also rejects a project `Name` that is blank after trimming.
+> `assertMaxLength()` is the length-only part of that rule, shared so writes can enforce a cap without changing persisted bytes: it measures `value.length` as given (**no trimming**), passes at `maxLength` and throws `<label> exceeds the maximum length of <maxLength> characters.` at `maxLength + 1`. `normalizeDescription()` calls it with `<label> description` so its messages are unchanged. Used by `ProjectManager.create()`/`update()` (`MAX_PROJECT_NAME_LENGTH`, `MAX_PROJECT_DESCRIPTION_LENGTH`) and `WorkspaceManager.create()`/`update()` (`MAX_WORKSPACE_DESCRIPTION_LENGTH`); accepted values are stored untrimmed. `WorkspaceManager` first rejects a non-string description (`Workspace description must be a string.`, since untyped REST input can reach it despite the `string` parameter type) and only then calls `assertMaxLength()`; `assertMaxLength()`'s own signature is unchanged and it does not type-check. `ProjectManager` also rejects a project `Name` that is blank after trimming.
 
 ### Paths (`paths.ts`)
 
@@ -1778,7 +1781,8 @@ const EXIT_OK = 0; const EXIT_ERROR = 1; const EXIT_SYNC_FAILED = 2;   // 2 = sa
 interface CustomFilesCliDeps {
     projectManager: Pick<ProjectManager, 'listCustomFiles' | 'addCustomFile' | 'updateCustomFile' | 'removeCustomFile'>;
     artifacts: Pick<WorkspaceArtifactsOrchestrator, 'regenerateProject' | 'removeCustomFileCopies'>;
-    readStdin: () => Promise<string>; out: (text: string) => void; err: (text: string) => void;
+    readStdin: () => Promise<string>; out: (text: string) => void; err: (text: string) => void;   // raw writers: runCustomFilesCommand wraps them once with terminalSafeWriters()
+    stdoutIsTerminal: boolean;   // required; default factory sets process.stdout.isTTY === true; only false makes `show` content byte-exact
 }
 const CUSTOM_FILES_HELP: string                                            // shown by `paralizer help` / `custom-files help`
 runCustomFilesCommand(args: string[], deps: CustomFilesCliDeps): Promise<number>   // args after "custom-files"; returns exit code, never throws for user errors
@@ -1863,7 +1867,8 @@ interface RepoFilesCliDeps {
     fileManager: Pick<RepositoryFileManager, 'list' | 'add' | 'update' | 'remove'>;
     infoSync: Pick<RepositoryInfoSyncOrchestrator, 'assertSyncEnabled'>;
     artifacts: Pick<WorkspaceArtifactsOrchestrator, 'regenerateForRepository'>;
-    readStdin: () => Promise<string>; out: (text: string) => void; err: (text: string) => void;
+    readStdin: () => Promise<string>; out: (text: string) => void; err: (text: string) => void;   // raw writers: runRepoFilesCommand wraps them once with terminalSafeWriters()
+    stdoutIsTerminal: boolean;   // required; default factory sets process.stdout.isTTY === true; only false makes `show` content byte-exact
 }
 const REPO_FILES_HELP: string                                              // shown by `paralizer help` / `repo-files help`
 runRepoFilesCommand(args: string[], deps: RepoFilesCliDeps): Promise<number>   // args after "repo-files"; returns exit code, never throws for user errors
@@ -1873,6 +1878,22 @@ createDefaultRepoFilesDeps(): RepoFilesCliDeps                              // l
 > **Validation and sync path mirror the REST routes (WP-008):** every mutation (`add`/`update`/`delete`) calls `infoSync.assertSyncEnabled(repoId)` first — sync disabled throws `SyncPreconditionError`, mapped to exit `1` with nothing written; `list`/`show` work regardless of sync state. On success, `fileManager.add()`/`update()`/`remove()` runs the same `validateRepositoryFileInput()` validation as the REST layer — `applyImport()`'s `replaceAll()` path now validates too, via `validateRepositoryFileSet()` — then `artifacts.regenerateForRepository(repoId)` runs — a regeneration failure returns `EXIT_SYNC_FAILED` (`2`, "saved but regeneration failed"), matching `custom-files.ts`'s existing exit-code convention. `repo-files.ts` never shells out to git; its success/help text says "Commit & Push in the Paralizer GUI to publish" rather than describing a commit it never performs.
 >
 > **`createDefaultRepoFilesDeps()`:** constructs its own `RepositoryManager`/`RepositoryFileManager`/`ProjectManager`/`RepositoryInfoSyncOrchestrator`/`WorkspaceArtifactsOrchestrator` instances (no `errorLogManager`, same as `createDefaultCustomFilesDeps()`), passing the shared `RepositoryFileManager` into both `RepositoryInfoSyncOrchestrator`'s required constructor parameter and `WorkspaceArtifactsOrchestrator`'s optional trailing one, so the "Repository Files" `AGENTS.md` table (see `workspace-index.ts`, above) renders for `repo-files`-triggered regeneration too.
+
+## Terminal-Safe CLI Writers (`src/cli/terminal-safe-io.ts`)
+
+Shared sink wrapper for CLI command groups that print store-sourced text. A group wraps its injected raw writers once; handlers only ever see the wrapped ones. Consumed by `runStorageCommand`, `runCustomFilesCommand`, `runRepoFilesCommand`, `runDirectivesCommand`, `runRepoRolesCommand` and `runRegenerateCommand`. `custom-files` and `repo-files` pass `stdoutIsTerminal` from their deps, so `show` content is byte-exact only when redirected; the other groups print no raw content and pass no options.
+
+```typescript
+interface CliWriters { out: (text: string) => void; err: (text: string) => void }   // raw sinks; no newline appended
+interface SafeCliWriters extends CliWriters {
+    writeJson: (value: unknown) => void;      // JSON.stringify(value, null, 2) + "\n" through toJsonTerminalSafe(); lossless
+    writeContent: (text: string) => void;     // verbatim when stdoutIsTerminal === false, else toTerminalSafe()
+}
+interface TerminalSafeWritersOptions { stdoutIsTerminal?: boolean }   // only an explicit `false` makes writeContent verbatim; absent means terminal
+function terminalSafeWriters(raw: CliWriters, options?: TerminalSafeWritersOptions): SafeCliWriters   // out/err wrapped with toTerminalSafe()
+```
+
+`writeJson(undefined)` throws a `TypeError` (`JSON.stringify` yields `undefined`); no current caller passes it.
 
 ## Storage CLI (`src/cli/storage.ts`, `src/cli/store-services.ts`)
 
@@ -1884,7 +1905,7 @@ interface StorageCliDeps {
     stores: Pick<StoreOrchestrator, 'previewStore' | 'createStore' | 'connectStore' | 'editStore' | 'previewDisconnect'
         | 'disconnectStore' | 'refreshStore' | 'acknowledgeStore' | 'listAliases' | 'setAlias' | 'removeAlias' | 'moveProject'>;
     materialize: Pick<StoreMaterializeOrchestrator, 'previewMaterialize' | 'applyMaterialize'>;
-    out: (text: string) => void; err: (text: string) => void;   // raw writers: runStorageCommand wraps them once with toTerminalSafe; handlers use an internal StorageIo (wrapped out/err + writeJson)
+    out: (text: string) => void; err: (text: string) => void;   // raw writers: runStorageCommand wraps them once with toTerminalSafe; handlers use an internal StorageIo (rest of deps + SafeCliWriters from terminalSafeWriters())
 }
 const STORAGE_HELP: string                                                  // shown by `paralizer help` / `storage help`
 runStorageCommand(args: string[], deps: StorageCliDeps): Promise<number>    // args after "storage"; returns exit code, never throws for user errors
@@ -2252,7 +2273,7 @@ function registerWorkspaceRoutes(
     appConfig: AppConfig,
     projectManager: ProjectManager,
     errorLogManager: ErrorLogManager,
-    workspaceArtifactsOrchestrator: WorkspaceArtifactsOrchestrator,  // injected for future wiring; not yet consulted by any handler body
+    workspaceArtifactsOrchestrator: WorkspaceArtifactsOrchestrator,  // consulted by PUT /:wid, DELETE /:wid and PUT /:wid/rename after the WorkspaceManager call succeeds (regenerate/remove the artefact set; failures are logged as warnings)
     launchFn?: (command: string, args: string[]) => Promise<void>,  // test-only; defaults to launchApplication
     launchTerminalFn?: (directoryPath: string) => Promise<void>,  // test-only; defaults to launchTerminal
 ): void
