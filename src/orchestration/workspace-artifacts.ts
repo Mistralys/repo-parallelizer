@@ -350,7 +350,7 @@ export class WorkspaceArtifactsOrchestrator {
             );
         }
         for (const workspaceId of Object.keys(project.Workspaces)) {
-            removeCustomFileCopy(this.config.projectsFolder, projectId, workspaceId, file);
+            removeCustomFileCopy(this.config.projectsFolder, projectId, workspaceId, file, project.Repositories);
         }
     }
 
@@ -363,12 +363,13 @@ export class WorkspaceArtifactsOrchestrator {
      * @throws {Error} If the project does not exist.
      */
     removeWorkspaceCustomFileCopy(projectId: string, workspaceId: string, file: CustomFile): void {
-        if (!this.projectManager.getById(projectId)) {
+        const project = this.projectManager.getById(projectId);
+        if (!project) {
             throw new Error(
                 `Cannot remove workspace custom file copy: project with ID "${projectId}" does not exist.`
             );
         }
-        removeCustomFileCopy(this.config.projectsFolder, projectId, workspaceId, file);
+        removeCustomFileCopy(this.config.projectsFolder, projectId, workspaceId, file, project.Repositories);
     }
 
     /**

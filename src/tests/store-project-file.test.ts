@@ -176,7 +176,6 @@ test('hostile project definitions are invalid with a StoreProblem', () => {
         ['FileName with separator', hand(baseJson({ CustomFiles: [cf({ FileName: 'd/a.txt' })] }), { 'custom-files/c1/d/a.txt': 'x' })],
         ['traversal custom file Id', hand(baseJson({ CustomFiles: [cf({ Id: '..' })] }), { 'custom-files/../a.txt': 'x' })],
         ['reserved root name', hand(baseJson({ CustomFiles: [cf({ FileName: 'AGENTS.md' })] }), { 'custom-files/c1/AGENTS.md': 'x' })],
-        ['path inside repository folder', hand(baseJson({ CustomFiles: [cf({ Directory: 'api' })] }), { 'custom-files/c1/a.txt': 'x' })],
         ['folder name != Id', hand(baseJson({ Id: 'other' }))],
         ['missing STABLE', hand(baseJson({ Workspaces: { DEV: { Description: '', DateCreated: 'x', DateModified: 'x' } } }))],
         ['bad workspace ID', hand(baseJson({ Workspaces: { STABLE: { DateCreated: 'x', DateModified: 'x' }, 'dev-1': { DateCreated: 'x', DateModified: 'x' } } }))],

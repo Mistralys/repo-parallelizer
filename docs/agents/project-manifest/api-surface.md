@@ -507,7 +507,7 @@ interface CustomFile {
 }
 type CustomFileInput = Omit<CustomFile, 'Id' | 'DateModified'>;
 
-validateCustomFileInput(input: CustomFileInput, repositoryIds: readonly string[], others: readonly CustomFile[]): CustomFileInput  // throws Error with a user-presentable message
+validateCustomFileInput(input: CustomFileInput, others: readonly CustomFile[]): CustomFileInput  // throws Error with a user-presentable message
 normaliseDirectory(raw: string): string          // re-exported from file-definition.ts
 customFileRelativePath(file: Pick<CustomFile, 'Directory' | 'FileName'>): string
 isExecutableFile(fileName: string, content: string): boolean   // re-exported from file-definition.ts; .sh/.bash/.zsh/.ksh/.command or '#!' shebang
@@ -1594,14 +1594,14 @@ Stateless writer/remover for a project's custom files inside one workspace folde
 interface CustomFilesResult { written: string[]; skipped: string[] }   // workspace-relative paths
 
 writeCustomFiles(projectsFolder: string, projectId: string, workspaceId: string, files: readonly CustomFile[], repositoryIds: readonly string[]): CustomFilesResult
-removeCustomFileCopy(projectsFolder: string, projectId: string, workspaceId: string, file: CustomFile): boolean
+removeCustomFileCopy(projectsFolder: string, projectId: string, workspaceId: string, file: CustomFile, repositoryIds?: readonly string[]): boolean
 ```
 
 - **No-op when the workspace folder does not exist** (no `mkdir` of the root), like the index files.
 - **Overwrites unconditionally** — local edits to a copy are lost on the next sync; the project definition is the single source of truth.
-- Skips (never throws) targets that fail lexical containment, the realpath symlink-escape check (re-run after `mkdir -p` of the sub-folder), the directory-shape check, that sit in a repository folder, or that equal a reserved root index file.
+- Skips (never throws) targets that fail lexical containment, the realpath symlink-escape check (re-run after `mkdir -p` of the sub-folder), the directory-shape check, or that equal a reserved root index file. A target inside a repository folder is written when absent (and recorded in the workspace's `.paralizer-managed-files.json`, exported as `MANAGED_REPO_FILES_NAME`); a recorded file is overwritten like any copy, while an existing unrecorded file is left alone (not in `written`/`skipped`).
 - POSIX: `chmod 755` for executable files, `644` otherwise; skipped on win32.
-- `removeCustomFileCopy()` deletes only a regular file/symlink at the guarded path, then prunes directories left empty (never the workspace root).
+- `removeCustomFileCopy()` deletes only a regular file/symlink at the guarded path, then prunes directories left empty (never the workspace root). Inside a repository folder (`repositoryIds`) it deletes only a regular file recorded as Paralizer-created, and pruning stops at the repository folder.
 
 ### Workspace Artifacts Orchestrator (`workspace-artifacts.ts`)
 

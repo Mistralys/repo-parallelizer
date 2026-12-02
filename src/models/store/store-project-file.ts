@@ -400,7 +400,6 @@ function parseDirectives(raw: unknown, scope: string, problems: ProblemCollector
 
 function parseWorkspaces(
     raw: unknown,
-    repositoryIds: readonly string[],
     source: StoreFileSource,
     budget: ContentBudget,
     problems: ProblemCollector,
@@ -449,7 +448,7 @@ function parseWorkspaces(
             workspace.Directives = parseDirectives(entry['Directives'], where, problems);
         }
         if (hasOwnKey(entry, 'CustomFiles') && entry['CustomFiles'] !== undefined) {
-            workspace.CustomFiles = parseCustomFiles(entry['CustomFiles'], repositoryIds, source, problems, {
+            workspace.CustomFiles = parseCustomFiles(entry['CustomFiles'], source, problems, {
                 baseDir: workspaceFilesDir(id),
                 scope: `${where}: custom files`,
                 budget,
@@ -479,7 +478,6 @@ interface CustomFilesParseOptions {
 
 function parseCustomFiles(
     raw: unknown,
-    repositoryIds: readonly string[],
     source: StoreFileSource,
     problems: ProblemCollector,
     options: CustomFilesParseOptions = {},
@@ -570,7 +568,6 @@ function parseCustomFiles(
                     Content: content,
                     ListInAgents: listInAgents,
                 },
-                repositoryIds,
                 accepted,
             );
             // The content lives at the path built from the raw name; a name that
@@ -699,7 +696,7 @@ export function parseProject(source: StoreFileSource, projectId: string): ParseP
     const references = parseReferences(raw['Repositories'], problems);
     const repositoryIds = references.map((ref) => ref.Id);
     const budget: ContentBudget = { totalBytes: 0 };
-    const workspaces = parseWorkspaces(raw['Workspaces'], repositoryIds, source, budget, problems);
+    const workspaces = parseWorkspaces(raw['Workspaces'], source, budget, problems);
 
     const project: Partial<ProjectData> = {
         Id: projectId,
@@ -711,7 +708,7 @@ export function parseProject(source: StoreFileSource, projectId: string): ParseP
         Workspaces: workspaces,
     };
     if (hasOwnKey(raw, 'CustomFiles') && raw['CustomFiles'] !== undefined) {
-        project.CustomFiles = parseCustomFiles(raw['CustomFiles'], repositoryIds, source, problems, { budget });
+        project.CustomFiles = parseCustomFiles(raw['CustomFiles'], source, problems, { budget });
         // A workspace file may not share a path with a project file (the writer would have to pick one).
         const projectPaths = new Set(project.CustomFiles.map((f) => customFileRelativePath(f).toLowerCase()));
         for (const [wsId, ws] of Object.entries(workspaces)) {

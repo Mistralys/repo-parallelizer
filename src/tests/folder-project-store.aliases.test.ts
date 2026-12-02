@@ -79,7 +79,7 @@ test('read: a duplicate after translation yields an alias-collision problem and 
     assert.ok(problems.some((p) => p.code === 'alias-collision' && p.projectId === 'alpha'));
 });
 
-test('read: a custom-file directory clashing with a translated local ID yields alias-collision', () => {
+test('read: a custom-file directory matching a translated local ID is allowed', () => {
     const { store, root, localState } = makeFixture({ repos: [repo('api'), repo('web')] });
     localState.setRepositoryAliases({ 'owner-api': 'api' });
     handWriteProject(root, 'alpha', storeProjectJson('alpha', {
@@ -89,14 +89,8 @@ test('read: a custom-file directory clashing with a translated local ID yields a
         }],
     }), { 'custom-files/c1/a.txt': 'hello' });
 
-    assert.equal(store.read('alpha'), undefined);
-    const problem = store.list().problems.find((p) => p.code === 'alias-collision');
-    assert.equal(problem?.projectId, 'alpha');
-    assert.match(problem?.message ?? '', /api/);
-
-    // Without the alias the very same files are fine (the directory is not an owner repository).
-    localState.setRepositoryAliases({});
     assert.ok(store.read('alpha'));
+    assert.equal(store.list().problems.some((p) => p.code === 'alias-collision'), false);
 });
 
 test('write: adding a local repository whose ID equals an alias source throws StoreConflictError naming the alias', () => {

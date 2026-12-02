@@ -97,9 +97,9 @@ test('project files: rejected on a path already used by any workspace file', () 
     assert.throws(() => pm.updateCustomFile(PROJECT, other.Id, input({ FileName: 'marker' })), /already uses the path/);
 });
 
-test('workspace files: the shared validation rules apply (repository folders, reserved names, containment)', () => {
+test('workspace files: the shared validation rules apply (reserved names, containment; repository folders are allowed)', () => {
     const { pm } = fixture();
-    assert.throws(() => pm.addWorkspaceCustomFile(PROJECT, 'DEV', input({ Directory: 'repo-a' })), /repository/);
+    assert.doesNotThrow(() => pm.addWorkspaceCustomFile(PROJECT, 'DEV', input({ Directory: 'repo-a', FileName: 'dev-marker' })));
     assert.throws(() => pm.addWorkspaceCustomFile(PROJECT, 'DEV', input({ FileName: 'AGENTS.md' })), /generated/);
     assert.throws(() => pm.addWorkspaceCustomFile(PROJECT, 'DEV', input({ Directory: '../x' })));
 });

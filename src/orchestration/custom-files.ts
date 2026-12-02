@@ -24,7 +24,40 @@ import {
  *
  * Local edits to a copy are intentionally overwritten on every sync — the
  * project definition is the single source of truth.
+ *
+ * Exception: a file inside a *repository folder* (a clone owned by the
+ * repository, not by Paralizer) is only ever touched if Paralizer created it.
+ * Created files are listed in {@link MANAGED_REPO_FILES_NAME} at the workspace
+ * root; a listed file is kept in sync (overwritten, removed with its
+ * definition) like any other copy, while a file that exists but is not listed
+ * belongs to the repository and is never overwritten or removed.
  */
+
+/** Workspace-root record of the repository-folder files Paralizer created (JSON array of relative paths). */
+export const MANAGED_REPO_FILES_NAME = '.paralizer-managed-files.json';
+
+function loadManaged(workspaceFolder: string): Set<string> {
+    try {
+        const raw: unknown = JSON.parse(fs.readFileSync(path.join(workspaceFolder, MANAGED_REPO_FILES_NAME), 'utf8'));
+        if (Array.isArray(raw)) return new Set(raw.filter((v): v is string => typeof v === 'string'));
+    } catch {
+        // Missing or unreadable record: nothing is known to be ours — the safe default.
+    }
+    return new Set();
+}
+
+function saveManaged(workspaceFolder: string, managed: ReadonlySet<string>): void {
+    const target = path.join(workspaceFolder, MANAGED_REPO_FILES_NAME);
+    try {
+        if (managed.size === 0) {
+            fs.rmSync(target, { force: true });
+        } else {
+            fs.writeFileSync(target, JSON.stringify([...managed].sort(), null, 2) + '\n', 'utf8');
+        }
+    } catch {
+        // Best effort: a lost record only makes Paralizer more cautious (it will not overwrite).
+    }
+}
 
 /** Result of a write or remove pass. Values are workspace-relative paths. */
 export interface CustomFilesResult {
@@ -36,15 +69,32 @@ function workspaceFolderOf(projectsFolder: string, projectId: string, workspaceI
     return path.join(projectsFolder, projectId, workspaceId);
 }
 
+/** `true` when the first segment of `rel` names one of `repositoryIds` (case-insensitive). */
+function isInRepositoryFolder(rel: string, repositoryIds: readonly string[]): boolean {
+    const first = rel.split('/')[0].toLowerCase();
+    return repositoryIds.some((id) => id.toLowerCase() === first);
+}
+
+/** `true` when something (including a broken symlink) exists at `target`. */
+function pathExists(target: string): boolean {
+    try {
+        fs.lstatSync(target);
+        return true;
+    } catch {
+        return false;
+    }
+}
+
 /**
  * Syncs `files` into one workspace: creates missing directories, overwrites
  * the content, and applies the executable bit (POSIX only — on Windows
  * `chmod` has no effect and scripts run by extension).
  *
- * Files whose first path segment is a repository folder, or that collide
- * with a generated root index file, are skipped as a defence-in-depth
- * counterpart to the save-time validation (a repository may have been added
- * to the project after the file was defined).
+ * Inside a repository folder only files Paralizer created are overwritten; an
+ * existing file it did not create is left alone and reported in neither
+ * `written` nor `skipped`.
+ * Files that collide with a generated root index file are skipped as a
+ * defence-in-depth counterpart to the save-time validation.
  */
 export function writeCustomFiles(
     projectsFolder: string,
@@ -58,15 +108,15 @@ export function writeCustomFiles(
 
     if (!fs.existsSync(workspaceFolder)) return result;
 
-    const repoNames = new Set(repositoryIds.map((id) => id.toLowerCase()));
+    const managed = loadManaged(workspaceFolder);
+    let managedChanged = false;
 
     for (const file of files) {
         const rel = customFileRelativePath(file);
-        const first = rel.split('/')[0].toLowerCase();
 
         const reserved = file.Directory === ''
             && RESERVED_ROOT_FILE_NAMES.some((n) => n.toLowerCase() === file.FileName.toLowerCase());
-        if (reserved || repoNames.has(first)) {
+        if (reserved) {
             result.skipped.push(rel);
             continue;
         }
@@ -77,6 +127,11 @@ export function writeCustomFiles(
             continue;
         }
 
+        const inRepository = isInRepositoryFolder(rel, repositoryIds);
+        // Exclusive create unless the file is recorded as ours — never clobber a repository's file.
+        const createOnly = inRepository && !managed.has(rel);
+        if (createOnly && pathExists(target)) continue;
+
         try {
             fs.mkdirSync(path.dirname(target), { recursive: true });
             // Re-check after mkdir: a directory component may have been a symlink created in between.
@@ -84,9 +139,14 @@ export function writeCustomFiles(
                 result.skipped.push(rel);
                 continue;
             }
-            fs.writeFileSync(target, applyLineEndingPolicy(file.FileName, file.Content), 'utf8');
+            // 'wx' fails if the file appeared since the check above — never overwrite a repository's file.
+            fs.writeFileSync(target, applyLineEndingPolicy(file.FileName, file.Content), { encoding: 'utf8', flag: createOnly ? 'wx' : 'w' });
             if (process.platform !== 'win32') {
                 fs.chmodSync(target, isExecutableFile(file.FileName, file.Content) ? 0o755 : 0o644);
+            }
+            if (createOnly) {
+                managed.add(rel);
+                managedChanged = true;
             }
             result.written.push(rel);
         } catch {
@@ -94,6 +154,7 @@ export function writeCustomFiles(
         }
     }
 
+    if (managedChanged) saveManaged(workspaceFolder, managed);
     return result;
 }
 
@@ -102,6 +163,10 @@ export function writeCustomFiles(
  * that became empty (stopping at the workspace root, which is never removed).
  * Tolerates a missing file or workspace as a silent no-op.
  *
+ * A file inside a repository folder (`repositoryIds`) is deleted only when
+ * Paralizer created it (it is in the managed-files record), and pruning stops
+ * at the repository folder — a file the repository owns is never removed.
+ *
  * @returns `true` when a file was deleted.
  */
 export function removeCustomFileCopy(
@@ -109,12 +174,15 @@ export function removeCustomFileCopy(
     projectId: string,
     workspaceId: string,
     file: CustomFile,
+    repositoryIds: readonly string[] = [],
 ): boolean {
     const workspaceFolder = workspaceFolderOf(projectsFolder, projectId, workspaceId);
     if (!fs.existsSync(workspaceFolder)) return false;
 
-    const target = guardedFileTarget(workspaceFolder, customFileRelativePath(file));
+    const rel = customFileRelativePath(file);
+    const target = guardedFileTarget(workspaceFolder, rel);
     if (target === null) return false;
+    const inRepository = isInRepositoryFolder(rel, repositoryIds);
 
     let stat: fs.Stats;
     try {
@@ -122,11 +190,21 @@ export function removeCustomFileCopy(
     } catch {
         return false;
     }
-    if (!stat.isFile() && !stat.isSymbolicLink()) return false;
+    const managed = inRepository ? loadManaged(workspaceFolder) : null;
+    if (managed !== null) {
+        if (!stat.isFile() || !managed.has(rel)) return false;
+    } else if (!stat.isFile() && !stat.isSymbolicLink()) {
+        return false;
+    }
 
     fs.rmSync(target);
+    if (managed !== null) {
+        managed.delete(rel);
+        saveManaged(workspaceFolder, managed);
+    }
 
-    // Prune empty parents up to (not including) the workspace root.
-    pruneEmptyParents(path.dirname(target), workspaceFolder);
+    // Prune empty parents up to (not including) the workspace root — or, inside a repository, its folder.
+    const pruneRoot = inRepository ? path.join(workspaceFolder, rel.split('/')[0]) : workspaceFolder;
+    pruneEmptyParents(path.dirname(target), pruneRoot);
     return true;
 }

@@ -44,7 +44,6 @@ import { ensureDirectory, writeFileAtomic } from '../../storage/json-storage.js'
 import { hasOwnKey } from '../../utils/own-property.js';
 import { pathsOverlap, pruneEmptyParents } from '../../utils/path-guard.js';
 import { isValidKebabCase } from '../../utils/slug.js';
-import { customFileRelativePath } from '../project/custom-file.js';
 import type { ProjectData, ProjectIndexEntry } from '../project/project.types.js';
 import type { ProjectStoreBackend, ProjectStoreListResult } from './project-store-backend.js';
 import { RepositoryAliasMap } from './repository-alias.js';
@@ -398,22 +397,6 @@ export class FolderProjectStore implements ProjectStoreBackend {
             if (!check.ok) fail(`The alias "${storeId}" is invalid: ${check.message}`);
         }
 
-        // Custom-file directories were validated against store IDs; re-check against local IDs.
-        const lowerLocal = localIds.map((localId) => localId.toLowerCase());
-        for (const file of parsed.project.CustomFiles ?? []) {
-            const first = customFileRelativePath(file).split('/')[0].toLowerCase();
-            if (lowerLocal.includes(first)) {
-                fail(`Custom file "${customFileRelativePath(file)}" points into the folder of repository "${first}".`);
-            }
-        }
-        for (const [workspaceId, workspace] of Object.entries(parsed.project.Workspaces)) {
-            for (const file of workspace.CustomFiles ?? []) {
-                const first = customFileRelativePath(file).split('/')[0].toLowerCase();
-                if (lowerLocal.includes(first)) {
-                    fail(`Custom file "${customFileRelativePath(file)}" of workspace "${workspaceId}" points into the folder of repository "${first}".`);
-                }
-            }
-        }
         if (problems.length > 0) return { ok: false, problems };
 
         const data: ProjectData = { ...parsed.project, Repositories: localIds };

@@ -362,7 +362,7 @@ Triggers: POST/PUT/DELETE /api/projects/:id/custom-files[/:fileId]
          └→ per workspace: guard chain → rm file → prune empty dirs up to the workspace root
   └→ workspaceArtifacts.regenerateProject(projectId)
        └→ per workspace: writeWorkspaceIndexFiles() (AGENTS.md "Custom Files" = ListInAgents rows)
-                         writeCustomFiles()            (mkdir -p, overwrite, chmod 755 for scripts)
+                         writeCustomFiles()            (mkdir -p, overwrite — in repo folders only files Paralizer created, chmod 755 for scripts)
 ```
 
 **Workspace-level files** (`POST/PUT/DELETE /api/projects/:id/workspaces/:wid/custom-files[/:fileId]`) follow the same chain scoped to one workspace: `projectManager.*WorkspaceCustomFile()` persists into `Workspaces[wid].CustomFiles`, a moved/renamed/deleted file's old copy is removed with `workspaceArtifacts.removeWorkspaceCustomFileCopy(projectId, wid, previous)`, then `regenerateWorkspace(projectId, wid)` writes the project files followed by the workspace's files (and lists `ListInAgents` rows of both in that workspace's `AGENTS.md`). In a folder store the content lives under `workspace-files/{WS}/{id}/{FileName}` next to `project.json`.

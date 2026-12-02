@@ -99,18 +99,17 @@ export function customFileRelativePath(file: Pick<CustomFile, 'Directory' | 'Fil
  * Containment rules (the target must stay inside the workspace root):
  * absolute paths, drive letters, empty/`.`/`..` segments and separators in
  * the file name are all rejected. Collision rules: the path must not be a
- * generated index file, sit inside a repository folder, or equal another
- * custom file's path (case-insensitive, for cross-OS safety).
+ * generated index file or equal another custom file's path (case-insensitive,
+ * for cross-OS safety). A path inside a repository folder is allowed: the
+ * writer only ever creates such a file when absent and never overwrites one.
  *
  * @param input        Raw input.
- * @param repositoryIds Repository folder names of the project.
  * @param others       The project's other custom files (exclude the one being edited).
  * @returns The normalised input.
  * @throws {Error} With a user-presentable message on the first violation.
  */
 export function validateCustomFileInput(
     input: CustomFileInput,
-    repositoryIds: readonly string[],
     others: readonly CustomFile[],
 ): CustomFileInput {
     const label = validateLabel(input.Label, CUSTOM_FILE_MAX_LABEL_LENGTH);
@@ -141,12 +140,6 @@ export function validateCustomFileInput(
 
     if (directory === '' && RESERVED_ROOT_FILE_NAMES.some((n) => n.toLowerCase() === fileName.toLowerCase())) {
         throw new Error(`"${fileName}" is generated for every workspace and cannot be used as a custom file.`);
-    }
-
-    const firstSegment = relPath.split('/')[0].toLowerCase();
-    const clash = repositoryIds.find((id) => id.toLowerCase() === firstSegment);
-    if (clash !== undefined) {
-        throw new Error(`The path points into the folder of repository "${clash}" — choose a location outside repository folders.`);
     }
 
     if (others.some((o) => customFileRelativePath(o).toLowerCase() === lowerPath)) {

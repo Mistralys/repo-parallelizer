@@ -582,7 +582,7 @@ export class ProjectManager {
         }
 
         const files = project.CustomFiles ?? [];
-        const valid = validateCustomFileInput(input, project.Repositories, [...files, ...this.allWorkspaceFiles(project)]);
+        const valid = validateCustomFileInput(input, [...files, ...this.allWorkspaceFiles(project)]);
         const now = this.now();
         const file: CustomFile = { Id: randomUUID(), ...valid, DateModified: now };
 
@@ -618,7 +618,6 @@ export class ProjectManager {
 
         const valid = validateCustomFileInput(
             input,
-            project.Repositories,
             [...files.filter((f) => f.Id !== fileId), ...this.allWorkspaceFiles(project)],
         );
         const now = this.now();
@@ -705,7 +704,7 @@ export class ProjectManager {
     addWorkspaceCustomFile(projectId: string, workspaceId: string, input: CustomFileInput): CustomFile {
         const { project, workspace } = this.requireWorkspaceForFiles(projectId, workspaceId, 'add workspace custom file');
         const files = workspace.CustomFiles ?? [];
-        const valid = validateCustomFileInput(input, project.Repositories, [...files, ...(project.CustomFiles ?? [])]);
+        const valid = validateCustomFileInput(input, [...files, ...(project.CustomFiles ?? [])]);
         const now = this.now();
         const file: CustomFile = { Id: randomUUID(), ...valid, DateModified: now };
 
@@ -739,7 +738,6 @@ export class ProjectManager {
 
         const valid = validateCustomFileInput(
             input,
-            project.Repositories,
             [...files.filter((f) => f.Id !== fileId), ...(project.CustomFiles ?? [])],
         );
         const now = this.now();

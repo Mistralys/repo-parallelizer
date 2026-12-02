@@ -10,7 +10,7 @@ import {
     type CustomFile,
     type CustomFileInput,
 } from '../models/project/custom-file.js';
-import { writeCustomFiles, removeCustomFileCopy } from '../orchestration/custom-files.js';
+import { writeCustomFiles, removeCustomFileCopy, MANAGED_REPO_FILES_NAME } from '../orchestration/custom-files.js';
 import { renderWorkspaceAgents, renderWorkspaceReadme, type WorkspaceIndexContext } from '../orchestration/workspace-index.js';
 import { createTempDirTracker } from './test-helpers.js';
 
@@ -37,47 +37,47 @@ function file(overrides?: Partial<CustomFile>): CustomFile {
 // ---------------------------------------------------------------------------
 
 test('validate: normalises directory separators and trims', () => {
-    const v = validateCustomFileInput(input({ Directory: ' .\\docs\\notes\\ ', FileName: ' a.md ' }), [], []);
+    const v = validateCustomFileInput(input({ Directory: ' .\\docs\\notes\\ ', FileName: ' a.md ' }), []);
     assert.equal(v.Directory, 'docs/notes');
     assert.equal(v.FileName, 'a.md');
 });
 
 test('validate: empty directory targets the workspace root', () => {
-    assert.equal(validateCustomFileInput(input({ Directory: '' }), [], []).Directory, '');
+    assert.equal(validateCustomFileInput(input({ Directory: '' }), []).Directory, '');
 });
 
 for (const bad of ['../x', 'a/../../x', '/etc', 'C:/x', 'a//b', 'a/./b', 'a/b.', 'con', 'a/b:c']) {
     test(`validate: rejects directory "${bad}"`, () => {
-        assert.throws(() => validateCustomFileInput(input({ Directory: bad }), [], []));
+        assert.throws(() => validateCustomFileInput(input({ Directory: bad }), []));
     });
 }
 
 for (const bad of ['a/b.sh', 'a\\b.sh', '..', '.', 'x?.sh', '']) {
     test(`validate: rejects file name "${bad}"`, () => {
-        assert.throws(() => validateCustomFileInput(input({ FileName: bad }), [], []));
+        assert.throws(() => validateCustomFileInput(input({ FileName: bad }), []));
     });
 }
 
 test('validate: rejects reserved generated root files, case-insensitively', () => {
-    assert.throws(() => validateCustomFileInput(input({ Directory: '', FileName: 'agents.md' }), [], []), /generated/);
+    assert.throws(() => validateCustomFileInput(input({ Directory: '', FileName: 'agents.md' }), []), /generated/);
     // …but the same name in a sub-folder is fine.
-    validateCustomFileInput(input({ Directory: 'docs', FileName: 'AGENTS.md' }), [], []);
+    validateCustomFileInput(input({ Directory: 'docs', FileName: 'AGENTS.md' }), []);
 });
 
-test('validate: rejects a path inside a repository folder', () => {
-    assert.throws(() => validateCustomFileInput(input({ Directory: 'Repo-A/scripts' }), ['repo-a'], []), /repository/);
-    assert.throws(() => validateCustomFileInput(input({ Directory: '' }), ['run.sh'], []), /repository/);
+test('validate: allows a path inside a repository folder', () => {
+    const v = validateCustomFileInput(input({ Directory: 'Repo-A/scripts' }), []);
+    assert.equal(v.Directory, 'Repo-A/scripts');
 });
 
 test('validate: rejects duplicate path case-insensitively, allows the same name elsewhere', () => {
-    assert.throws(() => validateCustomFileInput(input({ FileName: 'RUN.SH' }), [], [file()]), /already uses/);
-    validateCustomFileInput(input({ Directory: 'other' }), [], [file()]);
+    assert.throws(() => validateCustomFileInput(input({ FileName: 'RUN.SH' }), [file()]), /already uses/);
+    validateCustomFileInput(input({ Directory: 'other' }), [file()]);
 });
 
 test('validate: rejects oversized and NUL-containing content, requires a label', () => {
-    assert.throws(() => validateCustomFileInput(input({ Content: 'x'.repeat(300 * 1024) }), [], []), /size/);
-    assert.throws(() => validateCustomFileInput(input({ Content: 'a\u0000b' }), [], []), /plain text/);
-    assert.throws(() => validateCustomFileInput(input({ Label: '  ' }), [], []), /Label/);
+    assert.throws(() => validateCustomFileInput(input({ Content: 'x'.repeat(300 * 1024) }), []), /size/);
+    assert.throws(() => validateCustomFileInput(input({ Content: 'a\u0000b' }), []), /plain text/);
+    assert.throws(() => validateCustomFileInput(input({ Label: '  ' }), []), /Label/);
 });
 
 // ---------------------------------------------------------------------------
@@ -134,15 +134,57 @@ test('write: no-op when the workspace folder does not exist', () => {
     assert.equal(fs.existsSync(path.join(root, 'proj')), false);
 });
 
-test('write: skips repository-folder and reserved targets', () => {
+test('write: skips reserved root targets', () => {
     const { root, ws } = makeWorkspace();
-    const res = writeCustomFiles(root, 'proj', 'DEV', [
-        file({ Id: 'a', Directory: 'repo-a' }),
-        file({ Id: 'b', Directory: '', FileName: 'AGENTS.md' }),
-    ], ['repo-a']);
-    assert.equal(res.written.length, 0);
-    assert.equal(res.skipped.length, 2);
-    assert.equal(fs.existsSync(path.join(ws, 'repo-a')), false);
+    const res = writeCustomFiles(root, 'proj', 'DEV', [file({ Id: 'b', Directory: '', FileName: 'AGENTS.md' })], ['repo-a']);
+    assert.deepEqual(res, { written: [], skipped: ['AGENTS.md'] });
+    assert.equal(fs.existsSync(path.join(ws, 'AGENTS.md')), false);
+});
+
+test('write: a repository-folder file Paralizer created stays overwritable; one it did not create is never overwritten', () => {
+    const { root, ws } = makeWorkspace();
+    fs.mkdirSync(path.join(ws, 'repo-a'));
+    const marker = file({ Id: 'm', Directory: 'repo-a', FileName: '.dev-marker', Content: 'dev\n' });
+    const target = path.join(ws, 'repo-a', '.dev-marker');
+
+    const first = writeCustomFiles(root, 'proj', 'DEV', [marker], ['Repo-A']);
+    assert.deepEqual(first.written, ['repo-a/.dev-marker']);
+    assert.equal(fs.readFileSync(target, 'utf8'), 'dev\n');
+
+    // Ours: updated content and local edits are overwritten like any other copy.
+    writeCustomFiles(root, 'proj', 'DEV', [{ ...marker, Content: 'dev v2\n' }], ['repo-a']);
+    assert.equal(fs.readFileSync(target, 'utf8'), 'dev v2\n');
+
+    // Not ours: a file that pre-existed is left alone and not claimed.
+    fs.writeFileSync(path.join(ws, 'repo-a', 'owned.txt'), 'repo owned');
+    const owned = file({ Id: 'o', Directory: 'repo-a', FileName: 'owned.txt', Content: 'ours' });
+    assert.deepEqual(writeCustomFiles(root, 'proj', 'DEV', [owned], ['repo-a']), { written: [], skipped: [] });
+    assert.equal(fs.readFileSync(path.join(ws, 'repo-a', 'owned.txt'), 'utf8'), 'repo owned');
+    assert.equal(removeCustomFileCopy(root, 'proj', 'DEV', owned, ['repo-a']), false);
+    assert.equal(fs.existsSync(path.join(ws, 'repo-a', 'owned.txt')), true);
+});
+
+test('write: an unreadable managed-files record is treated as empty (nothing overwritten)', () => {
+    const { root, ws } = makeWorkspace();
+    fs.mkdirSync(path.join(ws, 'repo-a'));
+    fs.writeFileSync(path.join(ws, MANAGED_REPO_FILES_NAME), '{ not json');
+    fs.writeFileSync(path.join(ws, 'repo-a', 'x.txt'), 'repo owned');
+    writeCustomFiles(root, 'proj', 'DEV', [file({ Directory: 'repo-a', FileName: 'x.txt', Content: 'ours' })], ['repo-a']);
+    assert.equal(fs.readFileSync(path.join(ws, 'repo-a', 'x.txt'), 'utf8'), 'repo owned');
+});
+
+test('remove: a Paralizer-created repository-folder file is deleted with its definition; the repository folder is never pruned', () => {
+    const { root, ws } = makeWorkspace();
+    fs.mkdirSync(path.join(ws, 'repo-a'));
+    const marker = file({ Id: 'm', Directory: 'repo-a/conf', FileName: 'dev.flag', Content: 'dev\n' });
+    const target = path.join(ws, 'repo-a', 'conf', 'dev.flag');
+
+    writeCustomFiles(root, 'proj', 'DEV', [marker], ['repo-a']);
+    assert.equal(removeCustomFileCopy(root, 'proj', 'DEV', marker, ['repo-a']), true);
+    assert.equal(fs.existsSync(target), false);
+    assert.equal(fs.existsSync(path.join(ws, 'repo-a', 'conf')), false, 'emptied sub-folder is pruned');
+    assert.equal(fs.existsSync(path.join(ws, 'repo-a')), true, 'the repository folder itself is never pruned');
+    assert.equal(fs.existsSync(path.join(ws, MANAGED_REPO_FILES_NAME)), false, 'record is dropped when empty');
 });
 
 test('write: a traversal that bypassed validation is still skipped', () => {
