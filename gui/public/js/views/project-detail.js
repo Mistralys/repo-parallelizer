@@ -966,14 +966,13 @@ export async function renderProjectDetail(container, params) {
     // ---- Metadata section ----
     container.appendChild(buildMetaSection(normProject));
 
-    // ---- Storage section (hidden when only the default store exists) ----
+    // ---- Storage section (rendered in the Storage tab; null when only the default store exists) ----
     const storeList = Array.isArray(stores) ? stores : [];
     const storageSection = buildProjectStorageSection({
         project: normProject,
         stores: storeList,
         onMoved: refresh,
     });
-    if (storageSection) container.appendChild(storageSection);
 
     // ---- Tab navigation ----
     const tabs = [
@@ -981,6 +980,7 @@ export async function renderProjectDetail(container, params) {
         { id: 'repositories', label: 'Repositories' },
         { id: 'custom-files', label: 'Custom Files' },
         { id: 'directives', label: 'Directives' },
+        ...(storageSection ? [{ id: 'storage', label: 'Storage' }] : []),
         { id: 'danger', label: 'Danger Zone' },
     ];
 
@@ -1014,6 +1014,12 @@ export async function renderProjectDetail(container, params) {
     // ---- Directives panel ----
     panels.directives.appendChild(buildProjectDirectivesSection(normProject.id));
     container.appendChild(panels.directives);
+
+    // ---- Storage panel (only present when a non-default store exists) ----
+    if (storageSection) {
+        panels.storage.appendChild(storageSection);
+        container.appendChild(panels.storage);
+    }
 
     // ---- Workspaces panel ----
     panels.workspaces.appendChild(

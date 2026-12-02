@@ -32,7 +32,7 @@ A **project store** holds project definitions: name, description, repositories, 
 - **Create or connect** a folder store in **Settings > Storage**, or with `paralizer storage create` / `paralizer storage connect`.
 - **Trust:** connecting a store that others wrote is trust-gated. Its content ends up in generated workspace files read by agents, so review the preview and acknowledge it before connecting; a changed store asks for a new review. Re-pointing a store to a different folder (`paralizer storage edit --path`) needs the same trust acknowledgement (`--trust`), and the preview flags custom files that auto-run (`[AUTO-RUN CONFIG]`).
 - **Materialize and aliases:** repositories in a store are referenced by URL. Materialize registers the store's repositories locally; an alias maps a store repository to one you already have registered under another ID.
-- **Move** a project between stores from its **Storage** section, or with `paralizer storage move`.
+- **Move** a project between stores from its **Storage** tab, or with `paralizer storage move`.
 - **Disconnect and reconnect** a store at any time. Disconnecting only unregisters the folder; its content is never deleted, and project IDs stay unique across all connected stores.
 - **No built-in sync:** Paralizer does not sync stores. Keep a store folder under git, in a sync tool of your choice, or local only.
 - **Notes stay local:** workspace and repository notes are machine-local and never written into a store.

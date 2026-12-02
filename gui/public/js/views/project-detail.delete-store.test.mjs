@@ -130,12 +130,14 @@ test('a rejecting api.stores.list still renders the page', async () => {
 test('Storage section is mounted only when a folder store exists', async () => {
     let container = await renderAndWait();
     try {
-        assert.ok(container.querySelector('.project-storage-section'));
+        assert.ok(container.querySelector('#tab-panel-storage .project-storage-section'));
+        assert.ok(container.querySelector('.tab-btn[data-tab="storage"]'));
     } finally { cleanup(); }
     mockStores = [DEFAULT_STORE];
     container = await renderAndWait();
     try {
         assert.equal(container.querySelector('.project-storage-section'), null);
+        assert.equal(container.querySelector('.tab-btn[data-tab="storage"]'), null);
     } finally { cleanup(); }
 });
 
