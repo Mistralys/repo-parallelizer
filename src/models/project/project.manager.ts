@@ -368,9 +368,9 @@ export class ProjectManager {
             throw new NotFoundError(`Cannot update: project with ID "${id}" does not exist.`);
         }
 
-        if (changes.Name !== undefined) assertProjectName(changes.Name);
         if (changes.Description !== undefined) assertProjectDescription(changes.Description);
         if (changes.Name !== undefined) {
+            assertProjectName(changes.Name);
             project.Name = changes.Name;
         }
         if (changes.Description !== undefined) {
@@ -1021,16 +1021,13 @@ export class ProjectManager {
         if (target === undefined) {
             throw new NotFoundError(`Store "${targetStoreId}" does not exist.`);
         }
-        const location = this.registry.locate(projectId);
-        if (location === undefined) {
-            throw new NotFoundError(`Cannot move: project with ID "${projectId}" does not exist.`);
-        }
-        if (location.kind === 'unavailable') {
-            throw this.unavailableError(projectId, location.storeId, location.rootPath, location.status);
-        }
+        const located = this.requireLocatedBackend(
+            projectId,
+            `Cannot move: project with ID "${projectId}" does not exist.`,
+        );
 
         // An interrupted earlier move leaves the project in the source and the target.
-        let source = location.backend;
+        let source = located;
         if (source.storeId === targetStoreId) {
             const other = this.registry.holdersOf(projectId).find((b) => b.storeId !== targetStoreId);
             if (other === undefined) {

@@ -22,6 +22,7 @@ import {
     UsageError,
     parseCommandArgs,
 } from './file-command-helpers.js';
+import { terminalSafeWriters, type SafeCliWriters } from './terminal-safe-io.js';
 
 // ---------------------------------------------------------------------------
 // Public API
@@ -39,6 +40,9 @@ export interface RepoRolesCliDeps {
     /** Writes to standard error (no newline is appended). */
     err: (text: string) => void;
 }
+
+/** The deps as handlers see them: `out`/`err` are terminal-safe, plus the JSON channel. */
+type SafeDeps = RepoRolesCliDeps & SafeCliWriters;
 
 /** Help text for the `repo-roles` command group. */
 export const REPO_ROLES_HELP = `Repository roles — an owner-defined "Role / relations" text per repository, stored \
@@ -77,7 +81,10 @@ Examples:
  * @param args - Arguments after `repo-roles` (subcommand first).
  * @returns The process exit code; this function never throws for user errors.
  */
-export async function runRepoRolesCommand(args: string[], deps: RepoRolesCliDeps): Promise<number> {
+export async function runRepoRolesCommand(args: string[], rawDeps: RepoRolesCliDeps): Promise<number> {
+    // Every line leaves through these wrapped writers, so store-sourced text
+    // can never reach the terminal with a raw control character.
+    const deps: SafeDeps = { ...rawDeps, ...terminalSafeWriters(rawDeps) };
     const [subcommand, ...rest] = args;
 
     if (subcommand === undefined || subcommand === 'help' || subcommand === '--help' || subcommand === '-h') {
@@ -128,7 +135,7 @@ const OPTIONS = {
     json: { type: 'boolean' },
 } as const;
 
-function handleList(args: string[], deps: RepoRolesCliDeps): number {
+function handleList(args: string[], deps: SafeDeps): number {
     const { values, positionals } = parseCommandArgs(args, OPTIONS);
     if (positionals.length < 1 || positionals.length > 2) {
         throw new UsageError('Usage: paralizer repo-roles list <project-id> [repo-id] [--json]');
@@ -142,7 +149,7 @@ function handleList(args: string[], deps: RepoRolesCliDeps): number {
     const entries = shown.map((id) => ({ repositoryId: id, role: roles[id] ?? '' }));
 
     if (values.json === true) {
-        deps.out(`${JSON.stringify(entries, null, 2)}\n`);
+        deps.writeJson(entries);
         return EXIT_OK;
     }
     if (entries.length === 0) {
@@ -155,7 +162,7 @@ function handleList(args: string[], deps: RepoRolesCliDeps): number {
     return EXIT_OK;
 }
 
-function handleSet(args: string[], deps: RepoRolesCliDeps): number {
+function handleSet(args: string[], deps: SafeDeps): number {
     const { values, positionals } = parseCommandArgs(args, OPTIONS);
     if (positionals.length !== 2) {
         throw new UsageError('Usage: paralizer repo-roles set <project-id> <repo-id> --text <text>');
@@ -170,7 +177,7 @@ function handleSet(args: string[], deps: RepoRolesCliDeps): number {
     return report(deps, `Set the role of repository "${repoId}".`, syncProject(deps, projectId));
 }
 
-function handleClear(args: string[], deps: RepoRolesCliDeps): number {
+function handleClear(args: string[], deps: SafeDeps): number {
     const { positionals } = parseCommandArgs(args, OPTIONS);
     if (positionals.length !== 2) {
         throw new UsageError('Usage: paralizer repo-roles clear <project-id> <repo-id>');
@@ -190,7 +197,7 @@ function handleClear(args: string[], deps: RepoRolesCliDeps): number {
  * @returns The project's repository IDs.
  * @throws {Error} The project does not exist.
  */
-function requireProject(deps: RepoRolesCliDeps, projectId: string): string[] {
+function requireProject(deps: SafeDeps, projectId: string): string[] {
     const project = deps.projectManager.getById(projectId);
     if (!project) {
         throw new Error(`Project "${projectId}" does not exist.`);
@@ -210,7 +217,7 @@ function requireListed(repositories: readonly string[], projectId: string, repoI
  *
  * @returns A failure message, or `undefined` on success.
  */
-function syncProject(deps: RepoRolesCliDeps, projectId: string): string | undefined {
+function syncProject(deps: SafeDeps, projectId: string): string | undefined {
     try {
         const result = deps.artifacts.refreshProjectIndexes(projectId);
         if (result.failed.length > 0) {
@@ -222,7 +229,7 @@ function syncProject(deps: RepoRolesCliDeps, projectId: string): string | undefi
     }
 }
 
-function report(deps: RepoRolesCliDeps, message: string, syncFailure: string | undefined): number {
+function report(deps: SafeDeps, message: string, syncFailure: string | undefined): number {
     if (syncFailure === undefined) {
         deps.out(`${message} Generated files are in sync.\n`);
         return EXIT_OK;

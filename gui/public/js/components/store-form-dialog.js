@@ -6,9 +6,10 @@
  * Built on the shared `modal-shell.js` primitive.
  *
  * The description is sent trimmed; an empty description clears it on edit and
- * is omitted on create. Duplicate display names are legal, so nothing is
- * checked client-side beyond required fields; server validation messages are
- * shown inside the dialog.
+ * is omitted on create. Duplicate display names are legal, so the only
+ * client-side checks are the required fields and, on create, the kebab-case
+ * format of the ID (fast feedback only; the server stays authoritative and its
+ * validation messages are shown inside the dialog).
  *
  * Usage:
  *   const summary = await showStoreFormDialog({ mode: 'create' });
@@ -18,8 +19,11 @@
  */
 
 import { createModalShell } from './modal-shell.js';
-import { createFormField, validateRequired } from './form-helpers.js';
+import { createFormField, validateRequired, showFieldError } from './form-helpers.js';
 import { api } from '../api.js';
+import { KEBAB_CASE_PATTERN } from '../utils/constants.js';
+
+const INVALID_ID_TEXT = 'Use lowercase letters, digits and single hyphens (for example "team-a").';
 
 /**
  * @param {Object} config
@@ -112,6 +116,15 @@ export function showStoreFormDialog({ mode, store }) {
 
             const required = isEdit ? ['name'] : ['path', 'id', 'name'];
             if (!validateRequired(form, required)) return;
+
+            if (!isEdit) {
+                const idInput = form.querySelector('[name="id"]');
+                if (!KEBAB_CASE_PATTERN.test(idInput.value.trim())) {
+                    showFieldError(idInput.closest('.form-group'), INVALID_ID_TEXT);
+                    idInput.focus();
+                    return;
+                }
+            }
 
             const name = form.querySelector('[name="name"]').value.trim();
             const description = form.querySelector('[name="description"]').value.trim();

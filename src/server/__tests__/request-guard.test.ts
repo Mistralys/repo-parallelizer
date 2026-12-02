@@ -57,3 +57,33 @@ test('checkLocalRequest: non-JSON or missing Content-Type on a state-changing re
 test('checkLocalRequest: a foreign Origin on GET does not block (reads are protected by Host and CORS)', () => {
     assert.equal(checkLocalRequest(req('GET', { host: `127.0.0.1:${PORT}`, origin: 'https://evil.example' }), PORT), null);
 });
+
+test('checkLocalRequest: Host and Origin are compared case-insensitively', () => {
+    assert.equal(checkLocalRequest(req('GET', { host: `LOCALHOST:${PORT}` }), PORT), null);
+    assert.equal(checkLocalRequest(req('GET', { host: `127.0.0.1:${PORT}`.toUpperCase() }), PORT), null);
+    assert.equal(
+        checkLocalRequest(req('POST', { ...JSON_HEADERS, host: `LocalHost:${PORT}`, origin: `HTTP://LOCALHOST:${PORT}` }), PORT),
+        null,
+    );
+});
+
+test('checkLocalRequest: the media type is compared case-insensitively', () => {
+    assert.equal(
+        checkLocalRequest(req('POST', { ...JSON_HEADERS, 'content-type': 'Application/JSON; charset=utf-8' }), PORT),
+        null,
+    );
+});
+
+test('checkLocalRequest: with a duplicate Origin in array form the first element decides', () => {
+    const withOrigin = (origin: string[]) =>
+        ({ method: 'POST', headers: { ...JSON_HEADERS, origin } }) as unknown as IncomingMessage;
+    assert.equal(checkLocalRequest(withOrigin(['https://evil.example', `http://localhost:${PORT}`]), PORT)?.status, 403);
+    assert.equal(checkLocalRequest(withOrigin([`http://localhost:${PORT}`, 'https://evil.example']), PORT), null);
+});
+
+test('checkLocalRequest: text/plain on PUT, DELETE and PATCH gives 415', () => {
+    for (const method of ['PUT', 'DELETE', 'PATCH']) {
+        const r = checkLocalRequest(req(method, { host: `127.0.0.1:${PORT}`, 'content-type': 'text/plain' }), PORT);
+        assert.equal(r?.status, 415, method);
+    }
+});

@@ -5,7 +5,7 @@ import * as path from 'node:path';
 import { initializeStorage } from '../storage/json-storage.js';
 import { RepositoryManager } from '../models/repository/repository.manager.js';
 import { ProjectManager } from '../models/project/project.manager.js';
-import { NotFoundError } from '../errors.js';
+import { NotFoundError, StoreUnavailableError } from '../errors.js';
 import { MAX_PROJECT_DESCRIPTION_LENGTH, MAX_PROJECT_NAME_LENGTH } from '../config/config.constants.js';
 import { createTempDirTracker, makeTestConfig } from './test-helpers.js';
 
@@ -754,4 +754,42 @@ test('update rejects over-cap Name and Description and leaves the project unchan
     const atCap = 'd'.repeat(MAX_PROJECT_DESCRIPTION_LENGTH);
     assert.strictEqual(projectManager.update('fine', { Description: atCap }).Description, atCap);
     assert.strictEqual(projectManager.getById('fine')?.Name, 'Fine');
+});
+
+// ─── moveToStore: source resolution ──────────────────────────────────────────
+
+test('moveToStore on an unknown project throws NotFoundError with the unchanged message', () => {
+    const base = makeTempDir();
+    const { config, repoManager } = makeManagers(base);
+    config.stores = [{ id: 'team', path: path.join(base, 'team-store') }];
+    fs.mkdirSync(path.join(base, 'team-store', '.workspace', 'projects'), { recursive: true });
+    fs.writeFileSync(
+        path.join(base, 'team-store', '.workspace', 'store.json'),
+        JSON.stringify({ Kind: 'paralizer-store', Id: 'team', Name: 'Team', SchemaVersion: 1 }),
+    );
+    const projectManager = new ProjectManager(config, repoManager);
+    assert.throws(
+        () => projectManager.moveToStore('ghost', 'team'),
+        (err: unknown) =>
+            err instanceof NotFoundError && err.message === 'Cannot move: project with ID "ghost" does not exist.',
+    );
+});
+
+test('moveToStore on a project in an unavailable store throws StoreUnavailableError', () => {
+    const base = makeTempDir();
+    const { config, repoManager } = makeManagers(base);
+    const root = path.join(base, 'team-store');
+    fs.mkdirSync(path.join(root, '.workspace', 'projects'), { recursive: true });
+    fs.writeFileSync(
+        path.join(root, '.workspace', 'store.json'),
+        JSON.stringify({ Kind: 'paralizer-store', Id: 'team', Name: 'Team', SchemaVersion: 1 }),
+    );
+    config.stores = [{ id: 'team', path: root }];
+    const projectManager = new ProjectManager(config, repoManager);
+    repoManager.add({ url: 'https://github.com/user/repo.git' });
+    projectManager.create('Team One', ['repo'], undefined, 'team-one', 'team');
+
+    fs.rmSync(root, { recursive: true, force: true });
+    const reopened = new ProjectManager(config, repoManager);
+    assert.throws(() => reopened.moveToStore('team-one', 'default'), StoreUnavailableError);
 });

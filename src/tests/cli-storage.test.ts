@@ -595,3 +595,21 @@ test('preview omits [AUTO-RUN CONFIG] for ordinary files', async () => {
     await runStorageCommand(['connect', '/tmp/x'], h.deps);
     assert.ok(!h.out().includes('[AUTO-RUN CONFIG]'));
 });
+
+test('edit: a non-trust Error from editStore prints "Error: ..." and exits 1 without a trust preview', async () => {
+    let out = '';
+    let err = '';
+    const deps = {
+        stores: {
+            editStore: () => { throw new Error('disk exploded'); },
+        },
+        out: (t: string) => { out += t; },
+        err: (t: string) => { err += t; },
+    } as unknown as StorageCliDeps;
+
+    assert.strictEqual(await runStorageCommand(['edit', 'team', '--name', 'X'], deps), EXIT_ERROR);
+    assert.match(err, /Error: disk exploded/);
+    assert.ok(!err.includes('Nothing was changed. Review the preview'));
+    assert.ok(!err.includes(STORE_TRUST_WARNING));
+    assert.strictEqual(out, '');
+});

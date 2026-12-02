@@ -23,11 +23,13 @@ managed from the command line or the GUI, and repository roles from the command 
 - Security: Project Name (200 characters), project Description (2000) and workspace Description (2000) are now length-capped on read, write and project move.
 - Security: A store now lists at most 1000 projects; further entries are reported as a `too-many-projects` problem.
 - Security: Store regenerate is now audit-logged (`regenerate-store`, with project, refreshed and failed counts).
-- Security: Known items, deferred to a follow-up: the per-session token for the local API, and the check-to-use race for local attackers (L-6, accepted risk; see the folder store write funnel constraint).
+- Security: Declined a per-session local API token (the Host/Origin/Content-Type guard covers browser attacks; same-user processes can read any token; shared multi-user machines are unsupported), revisit if the server binds a non-loopback interface. The check-to-use race for local attackers (L-6) stays an accepted risk, revisit given a portable no-follow open in Node or a second writer of the store tree outside `FolderProjectStore`.
 - Stores: Editing a store now accepts `trustAcknowledged`; re-pointing the path without it answers 400 with the trust warning and a preview of the new folder.
 - Stores: Materialize apply now answers 400 with a specific message for malformed `resolutions` entries.
+- Stores: The too-many-projects problem now names the first ignored project.
+- Stores: The unused git setting in store registrations was removed; Paralizer leaves syncing a store folder to the user.
 - Projects: Moving a project through the REST API now goes through the store orchestrator, so the `move-project` audit entry is written.
-- Security: `paralizer storage` output now escapes terminal control characters in store-sourced text (names, paths, IDs, messages); `--json` output keeps its exact values.
+- Security: All CLI command groups now escape terminal control characters, Unicode line separators and bidi controls in store-sourced text; redirected file content stays byte-exact, `--json` values are unchanged.
 - Stores: Materialize preview, apply and regenerate on an unavailable or invalid store now answer 409 instead of returning empty results.
 - Projects: A project Name that is blank after trimming is now rejected on create and update.
 - Stores: A store marker with a whitespace-only Name is now invalid.
@@ -54,6 +56,7 @@ managed from the command line or the GUI, and repository roles from the command 
 - GUI: The materialize dialog now rejects invalid local IDs inline and keeps Apply disabled until they are fixed; the Materialize button shows a busy state.
 - GUI: The alias add form keeps typed values after a rejected add and clears them only after a successful one.
 - GUI: The store connect preview shows an auto-runs badge on custom files that can run code when the folder is opened.
+- GUI: Store and repository IDs are checked for kebab-case before submitting; auto-running files are highlighted in the store preview.
 - GUI: Project page reads repository roles and custom files through the shared project normaliser.
 - Workspaces: Fixed GUI regeneration omitting the Repository Files section; it now matches the CLI.
 - Workspaces: AGENTS.md now has a Workspaces table of sibling workspaces with folder, path, and GUI link.

@@ -129,7 +129,7 @@ export function isSafeStoreRepositoryUrl(url: string): boolean {
     const scp = /^([^@/:]+)@([^:/]+):(.+)$/.exec(url);
     if (!scp) return false;
     const [, user, host] = scp;
-    return !user.startsWith('-') && !host.startsWith('-') && HOST_RE.test(host);
+    return !startsWithDash(user) && !startsWithDash(host) && HOST_RE.test(host);
 }
 
 /** Maximum suffix tried when deriving a free local ID. */

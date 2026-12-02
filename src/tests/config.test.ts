@@ -985,7 +985,7 @@ test('parseStores() returns undefined for absent or null input', () => {
     assert.strictEqual(parseStores(null), undefined);
 });
 
-test('parseStores() accepts valid entries, trims description, drops empty description, keeps git opaque', () => {
+test('parseStores() accepts valid entries, trims description, drops empty description, drops a legacy git key', () => {
     const git = { remote: 'x', nested: { a: 1 } };
     const result = parseStores([
         { id: 'team-a', path: '/tmp/a', description: '  Team A  ', git },
@@ -993,7 +993,7 @@ test('parseStores() accepts valid entries, trims description, drops empty descri
         { id: 'team-c', path: '/tmp/c', description: 'Team A' },
     ]);
     assert.deepStrictEqual(result, [
-        { id: 'team-a', path: '/tmp/a', description: 'Team A', git },
+        { id: 'team-a', path: '/tmp/a', description: 'Team A' },
         { id: 'team-b', path: '/tmp/b' },
         { id: 'team-c', path: '/tmp/c', description: 'Team A' },
     ]);
@@ -1012,7 +1012,6 @@ test('parseStores() rejects invalid entries with Configuration error messages', 
         [{ id: 'a', path: 5 }],
         [{ id: 'a', path: '/tmp/a', description: 5 }],
         [{ id: 'a', path: '/tmp/a', description: 'x'.repeat(MAX_STORE_DESCRIPTION_LENGTH + 1) }],
-        [{ id: 'a', path: '/tmp/a', git: 'str' }],
         [null],
     ];
     for (const input of bad) {
@@ -1030,13 +1029,30 @@ test('loadConfig() returns stores and saveConfigField round-trips them without t
     });
     assert.strictEqual(loadConfig(configPath).stores, undefined);
 
-    const git = { opaque: [1, 2] };
-    saveConfigField('stores', [{ id: 'one', path: '/tmp/one', git }], configPath);
+    saveConfigField('stores', [{ id: 'one', path: '/tmp/one' }], configPath);
     const config = loadConfig(configPath);
-    assert.deepStrictEqual(config.stores, [{ id: 'one', path: '/tmp/one', git }]);
+    assert.deepStrictEqual(config.stores, [{ id: 'one', path: '/tmp/one' }]);
     const onDisk = JSON.parse(fs.readFileSync(configPath, 'utf8'));
     assert.deepStrictEqual(onDisk.customKey, { keep: true });
-    assert.deepStrictEqual(onDisk.stores[0].git, git);
+    assert.deepStrictEqual(onDisk.stores, [{ id: 'one', path: '/tmp/one' }]);
+});
+
+test('loadConfig() ignores a legacy "git" key of a store entry without error', () => {
+    const dir = makeTempDir();
+    const configPath = writeConfig(dir, {
+        projectsFolder: '/tmp/projects',
+        storageFolder: '/tmp/storage',
+        stores: [
+            { id: 'one', path: '/tmp/one', git: { opaque: [1, 2] } },
+            { id: 'two', path: '/tmp/two', git: 'not-an-object' },
+        ],
+    });
+    const config = loadConfig(configPath);
+    assert.deepStrictEqual(config.stores, [
+        { id: 'one', path: '/tmp/one' },
+        { id: 'two', path: '/tmp/two' },
+    ]);
+    assert.ok(config.stores?.every((s) => !Object.prototype.hasOwnProperty.call(s, 'git')));
 });
 
 test('loadConfig() throws a Configuration error for invalid stores', () => {

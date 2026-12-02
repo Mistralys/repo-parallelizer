@@ -384,14 +384,6 @@ export function parseStores(value: unknown): StoreRegistrationConfig[] | undefin
             parsed.description = description;
         }
 
-        const git = rec['git'];
-        if (git !== undefined && git !== null) {
-            if (typeof git !== 'object' || Array.isArray(git)) {
-                throw new Error(`Configuration error: stores[${i}].git must be an object.`);
-            }
-            parsed.git = git as Record<string, unknown>;
-        }
-
         result.push(parsed);
     }
 

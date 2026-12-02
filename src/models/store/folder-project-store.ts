@@ -18,8 +18,8 @@
  *   back to store IDs, so no alias ever leaks into a store file.
  *
  * **Write funnel:** every mutation of the store tree goes through `write`,
- * `remove`, `rename` or `writeMarker`, so a later milestone can observe or
- * wrap those four methods.
+ * `remove`, `rename` or `writeMarker`, so these four methods are the single
+ * place where store-tree writes happen.
  *
  * **Write order:** content files, then `project.json`, then orphan removal;
  * every file is written atomically (temp file + rename), so an interrupted
@@ -48,7 +48,8 @@ import type { ProjectData, ProjectIndexEntry } from '../project/project.types.js
 import type { ProjectStoreBackend, ProjectStoreListResult } from './project-store-backend.js';
 import { RepositoryAliasMap } from './repository-alias.js';
 import { buildReferences, type RepositoryReference } from './repository-reference.js';
-import { parseStoreMarker, readStoreMarkerAt, serialiseStoreMarker } from './store-marker.js';
+import { parseStoreMarker, serialiseStoreMarker } from './store-marker.js';
+import { readStoreMarkerAt } from './store-marker-reader.js';
 import { guardedStorePath } from './store-path.js';
 import { StoreLocalState } from './store-local-state.js';
 import {
@@ -447,20 +448,26 @@ export class FolderProjectStore implements ProjectStoreBackend {
         const { names, problems } = this.projectDirNames();
         const entries: ProjectIndexEntry[] = [];
         for (const name of names) {
-            if (entries.length >= STORE_MAX_PROJECTS) {
-                problems.push({
-                    code: 'too-many-projects',
-                    message: `The store holds more than ${STORE_MAX_PROJECTS} projects; the rest are ignored.`,
-                });
-                break;
-            }
             if (!isValidKebabCase(name)) {
                 problems.push(this.problem(name, 'invalid-project', `"${name}" is not a valid project ID (kebab-case).`));
                 continue;
             }
             const result = this.load(name);
-            if (result.ok) entries.push({ Id: name, Name: result.loaded.data.Name });
-            else problems.push(...result.problems);
+            if (!result.ok) {
+                problems.push(...result.problems);
+                continue;
+            }
+            // The cap counts valid projects only: it trips on the first valid
+            // project beyond it, never on a trailing invalid directory.
+            if (entries.length >= STORE_MAX_PROJECTS) {
+                problems.push({
+                    code: 'too-many-projects',
+                    projectId: name,
+                    message: `The store holds more than ${STORE_MAX_PROJECTS} projects (the cap); "${name}" and the rest are ignored.`,
+                });
+                break;
+            }
+            entries.push({ Id: name, Name: result.loaded.data.Name });
         }
         return { entries, problems };
     }

@@ -145,3 +145,18 @@ test('project scope exits 2 when refreshProjectIndexes reports a failed workspac
     assert.match(h.stderr(), /boom/);
     assert.strictEqual(h.projectManager.listDirectives('demo', { kind: 'project' }).length, 1);
 });
+
+test('list prints a directive text containing ESC escaped; list --json parses back to the identical value', async () => {
+    const h = makeHarness();
+    h.projectManager.addDirective('demo', { kind: 'project' }, { Text: 'Evil\u001b[2J text\u009b' });
+
+    assert.strictEqual(await h.run('list', 'demo'), EXIT_OK, h.stderr());
+    assert.ok(!h.stdout().includes('\u001b') && !h.stdout().includes('\u009b'));
+    assert.match(h.stdout(), /Evil\\x1b\[2J text\\x9b/);
+
+    const json = makeHarness();
+    json.projectManager.addDirective('demo', { kind: 'project' }, { Text: 'Evil\u001b text\u009b\u2028' });
+    assert.strictEqual(await json.run('list', 'demo', '--json'), EXIT_OK, json.stderr());
+    assert.ok(!/[\u007f-\u009f\u2028]/.test(json.stdout()));
+    assert.deepStrictEqual(JSON.parse(json.stdout()), json.projectManager.listDirectives('demo', { kind: 'project' }));
+});

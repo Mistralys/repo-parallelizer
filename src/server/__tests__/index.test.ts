@@ -360,28 +360,38 @@ function writeStoreFolder(root: string, id: string): void {
     );
 }
 
+/**
+ * Issues a request to the live server and returns the status plus the parsed
+ * JSON body (`undefined` when the body is empty or not JSON). `body` is
+ * serialised as JSON; `headers` override the defaults (`Content-Type:
+ * application/json`, a matching `Content-Length`) and may carry array values to
+ * send a header twice.
+ */
 async function httpJson(
     port: number,
     method: string,
     urlPath: string,
     body?: unknown,
+    headers: Record<string, string | string[]> = {},
 ): Promise<{ status: number; json: any }> {
     return new Promise((resolve, reject) => {
         const payload = body === undefined ? undefined : JSON.stringify(body);
+        const defaults: Record<string, string | string[]> = { 'Content-Type': 'application/json' };
+        if (payload !== undefined) defaults['Content-Length'] = String(Buffer.byteLength(payload));
         const req = http.request(
-            {
-                host: '127.0.0.1',
-                port,
-                path: urlPath,
-                method,
-                headers: payload === undefined ? { 'Content-Type': 'application/json' } : { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) },
-            },
+            { host: '127.0.0.1', port, path: urlPath, method, headers: { ...defaults, ...headers } },
             (res) => {
                 const chunks: Buffer[] = [];
                 res.on('data', (c: Buffer) => chunks.push(c));
                 res.on('end', () => {
                     const text = Buffer.concat(chunks).toString('utf8');
-                    resolve({ status: res.statusCode ?? 0, json: text === '' ? undefined : JSON.parse(text) });
+                    let json: any;
+                    try {
+                        json = text === '' ? undefined : JSON.parse(text);
+                    } catch {
+                        json = undefined;
+                    }
+                    resolve({ status: res.statusCode ?? 0, json });
                 });
             },
         );
@@ -474,26 +484,7 @@ test('GET /api/projects/..%2Frepositories answers 404 on a running server', asyn
 // T-30: request guard against a live server
 // ---------------------------------------------------------------------------
 
-/** Issues a request with fully caller-controlled headers and returns the status code. */
-function rawStatus(
-    port: number,
-    method: string,
-    urlPath: string,
-    headers: Record<string, string>,
-    payload?: string,
-): Promise<number> {
-    return new Promise((resolve, reject) => {
-        const req = http.request({ host: '127.0.0.1', port, path: urlPath, method, headers }, (res) => {
-            res.resume();
-            res.on('end', () => resolve(res.statusCode ?? 0));
-        });
-        req.on('error', reject);
-        if (payload !== undefined) req.write(payload);
-        req.end();
-    });
-}
-
-test('T-30: request guard on a live server (foreign Host, text/plain, Origin null, same-origin JSON)', async () => {
+test('T-30: request guard on a live server (foreign Host, text/plain, Origin null, same-origin JSON, duplicate Origin)', async () => {
     const { storageDir, projectsDir, staticDir, cleanup } = makeTempDirs();
     try {
         const configPath = path.join(path.dirname(storageDir), 'config.json');
@@ -506,28 +497,27 @@ test('T-30: request guard on a live server (foreign Host, text/plain, Origin nul
             appConfig: makeAppConfig(storageDir, projectsDir),
             configPath,
         });
-        const body = JSON.stringify({});
-        const json = { 'Content-Type': 'application/json', 'Content-Length': String(Buffer.byteLength(body)) };
+        const self = { Host: `127.0.0.1:${freePort}` };
+        const sameOrigin = `http://127.0.0.1:${freePort}`;
 
-        assert.strictEqual(await rawStatus(freePort, 'GET', '/api/stores', { Host: 'evil.example' }), 403, 'foreign Host');
+        assert.strictEqual((await httpJson(freePort, 'GET', '/api/stores', undefined, { Host: 'evil.example' })).status, 403, 'foreign Host');
         assert.strictEqual(
-            await rawStatus(freePort, 'POST', '/api/stores/connect', { Host: `127.0.0.1:${freePort}`, 'Content-Type': 'text/plain', 'Content-Length': String(Buffer.byteLength(body)) }, body),
+            (await httpJson(freePort, 'POST', '/api/stores/connect', {}, { ...self, 'Content-Type': 'text/plain' })).status,
             415,
             'text/plain POST',
         );
         assert.strictEqual(
-            await rawStatus(freePort, 'POST', '/api/stores/connect', { ...json, Host: `127.0.0.1:${freePort}`, Origin: 'null' }, body),
+            (await httpJson(freePort, 'POST', '/api/stores/connect', {}, { ...self, Origin: 'null' })).status,
             403,
             'Origin: null POST',
         );
-        const same = await rawStatus(
-            freePort,
-            'POST',
-            '/api/stores/connect',
-            { ...json, Host: `127.0.0.1:${freePort}`, Origin: `http://127.0.0.1:${freePort}` },
-            body,
+        const same = await httpJson(freePort, 'POST', '/api/stores/connect', {}, { ...self, Origin: sameOrigin });
+        assert.strictEqual(same.status, 400, 'same-origin JSON POST passes the guard and the route rejects the empty body');
+        assert.strictEqual(
+            (await httpJson(freePort, 'POST', '/api/stores/connect', {}, { ...self, Origin: [sameOrigin, 'https://evil.example'] })).status,
+            403,
+            'two Origin headers, one foreign',
         );
-        assert.ok(same !== 403 && same !== 415, `same-origin JSON POST passes the guard (got ${same})`);
     } finally {
         cleanup();
     }

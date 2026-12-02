@@ -615,3 +615,32 @@ test('create and update reject an over-cap Description and store the cap untrimm
     assert.throws(() => workspaceManager.update(projectId, 'DEV', { Description: tooLong }), /Workspace description exceeds/);
     assert.strictEqual(workspaceManager.getById(projectId, 'DEV')?.Description, padded);
 });
+
+test('create and update reject a non-string Description and persist nothing', () => {
+    const base = makeTempDir();
+    const { repoManager, projectManager, workspaceManager } = makeManagers(base);
+    const projectId = makeProject(projectManager, repoManager);
+    const bad = 42 as unknown as string;
+
+    assert.throws(() => workspaceManager.create(projectId, 'DEV', bad), /Workspace description must be a string\./);
+    assert.strictEqual(workspaceManager.getById(projectId, 'DEV'), undefined);
+
+    workspaceManager.create(projectId, 'DEV', 'fine');
+    assert.throws(
+        () => workspaceManager.update(projectId, 'DEV', { Description: bad }),
+        /Workspace description must be a string\./,
+    );
+    assert.strictEqual(workspaceManager.getById(projectId, 'DEV')?.Description, 'fine');
+});
+
+test('create and update still throw the length message for an over-length string', () => {
+    const base = makeTempDir();
+    const { repoManager, projectManager, workspaceManager } = makeManagers(base);
+    const projectId = makeProject(projectManager, repoManager);
+    const tooLong = 'w'.repeat(MAX_WORKSPACE_DESCRIPTION_LENGTH + 1);
+
+    assert.throws(() => workspaceManager.create(projectId, 'DEV', tooLong), /Workspace description/);
+    assert.throws(() => workspaceManager.create(projectId, 'DEV', tooLong), (e: unknown) => !/must be a string/.test((e as Error).message));
+    workspaceManager.create(projectId, 'DEV');
+    assert.throws(() => workspaceManager.update(projectId, 'DEV', { Description: tooLong }), /Workspace description/);
+});

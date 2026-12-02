@@ -334,6 +334,21 @@ test('materialize/regenerate answer 409 for an unavailable store (T-17)', async 
     }
 });
 
+test('materialize/regenerate answer 409 for a registered store whose marker became invalid (T-17)', async () => {
+    const s = setup();
+    const root = await createTeam(s);
+    fs.writeFileSync(path.join(root, '.workspace', 'store.json'), '{ not json');
+    s.registry.listStores();
+    for (const [method, url] of [
+        ['GET', '/api/stores/team/materialize'],
+        ['POST', '/api/stores/team/materialize'],
+        ['POST', '/api/stores/team/regenerate'],
+    ] as const) {
+        const res = await call(s, method, url, method === 'POST' ? {} : undefined);
+        assert.equal(res.status, 409, `${method} ${url}`);
+    }
+});
+
 test('edit: re-point needs trust acknowledgement; same path and other fields do not (T-17)', async () => {
     const s = setup();
     const root = await createTeam(s);

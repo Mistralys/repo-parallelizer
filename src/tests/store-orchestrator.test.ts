@@ -121,6 +121,24 @@ test('previewStore reports no local state for a fresh store and rejects a folder
     assert.throws(() => s.orchestrator.previewStore(empty), /not a project store/);
 });
 
+test('previewStore gives the unchanged messages for a missing and an unparsable marker', () => {
+    const s = setup();
+    const empty = path.join(s.base, 'no-marker');
+    fs.mkdirSync(empty);
+    assert.throws(
+        () => s.orchestrator.previewStore(empty),
+        (err: unknown) => err instanceof Error && err.message.startsWith(`"${path.resolve(empty)}" is not a project store: `),
+    );
+
+    const broken = path.join(s.base, 'broken-marker');
+    fs.mkdirSync(path.join(broken, '.workspace'), { recursive: true });
+    fs.writeFileSync(path.join(broken, '.workspace', 'store.json'), '{ nope');
+    assert.throws(
+        () => s.orchestrator.previewStore(broken),
+        (err: unknown) => err instanceof Error && err.message.startsWith(`"${path.resolve(broken)}" is not a usable project store: `),
+    );
+});
+
 test('previewStore refuses a store whose .workspace folder is a symlink', () => {
     const s = setup();
     const real = path.join(s.base, 'real-store');
@@ -660,4 +678,22 @@ test('moveProject writes exactly one move-project audit entry with source and ta
 
     assert.throws(() => s.orchestrator.moveProject('alpha', 'team'), /already/);
     assert.strictEqual(auditEntries(s, 'move-project').length, 1);
+});
+
+test('editStore treats a symlinked spelling of the current store folder as a re-point and requires trust', (t) => {
+    const s = setup();
+    const root = newStore(s, 'team', 'Team');
+    const link = path.join(s.base, 'link-to-team');
+    try {
+        fs.symlinkSync(root, link, 'dir');
+    } catch (error) {
+        t.skip(`symlinks are not permitted here: ${(error as Error).message}`);
+        return;
+    }
+    const configBefore = fs.readFileSync(s.configPath, 'utf8');
+
+    assert.throws(() => s.orchestrator.editStore('team', { path: link }), StoreTrustRequiredError);
+    assert.strictEqual(fs.readFileSync(s.configPath, 'utf8'), configBefore);
+    assert.strictEqual(readConfigStores(s)[0].path, root);
+    assert.strictEqual(auditEntries(s, 'edit-store').length, 0);
 });

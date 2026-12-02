@@ -10,6 +10,18 @@ import { STABLE_WORKSPACE_ID } from './workspace.types.js';
 import type { WorkspaceInfo } from './workspace.types.js';
 
 /**
+ * Rejects a non-string workspace description (untyped REST input can reach the
+ * manager despite its `string` parameter type) or one over the length cap.
+ * The value itself is stored untrimmed.
+ */
+function assertWorkspaceDescription(description: unknown): void {
+    if (typeof description !== 'string') {
+        throw new Error('Workspace description must be a string.');
+    }
+    assertMaxLength(description, MAX_WORKSPACE_DESCRIPTION_LENGTH, 'Workspace description');
+}
+
+/**
  * Provides CRUD operations over the Workspaces collection embedded in each
  * project's storage file.
  *
@@ -103,6 +115,7 @@ export class WorkspaceManager {
      * @throws {Error} If the project does not exist.
      * @throws {Error} If `workspaceId` is not 2–10 uppercase ASCII letters.
      * @throws {Error} If a workspace with `workspaceId` already exists in the project.
+     * @throws {Error} If `description` is not a string (`Workspace description must be a string.`) or exceeds the length cap.
      */
     create(projectId: string, workspaceId: string, description?: string): WorkspaceInfo {
         if (!isValidWorkspaceId(workspaceId)) {
@@ -113,7 +126,7 @@ export class WorkspaceManager {
         }
 
         if (description !== undefined) {
-            assertMaxLength(description, MAX_WORKSPACE_DESCRIPTION_LENGTH, 'Workspace description');
+            assertWorkspaceDescription(description);
         }
 
         const project = this.projectManager.getById(projectId);
@@ -154,10 +167,11 @@ export class WorkspaceManager {
      *
      * @throws {Error} If the project does not exist.
      * @throws {Error} If the workspace does not exist.
+     * @throws {Error} If `Description` is not a string (`Workspace description must be a string.`) or exceeds the length cap.
      */
     update(projectId: string, workspaceId: string, changes: { Description?: string; Notes?: string }): WorkspaceInfo {
         if (changes.Description !== undefined) {
-            assertMaxLength(changes.Description, MAX_WORKSPACE_DESCRIPTION_LENGTH, 'Workspace description');
+            assertWorkspaceDescription(changes.Description);
         }
 
         const project = this.projectManager.getById(projectId);

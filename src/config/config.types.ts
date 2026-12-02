@@ -35,9 +35,6 @@ export interface StoreRegistrationConfig {
 
     /** Optional human-readable description (trimmed, at most `MAX_STORE_DESCRIPTION_LENGTH` characters). */
     description?: string;
-
-    /** Opaque git settings object; preserved untouched by the config parser. */
-    git?: Record<string, unknown>;
 }
 
 /**

@@ -341,6 +341,26 @@ test('list: exactly STORE_MAX_PROJECTS projects pass, one more yields one too-ma
     const over = store.list();
     assert.equal(over.entries.length, STORE_MAX_PROJECTS);
     assert.deepEqual(over.problems.map((p) => p.code), ['too-many-projects']);
+    assert.equal(over.problems[0].projectId, idOf(STORE_MAX_PROJECTS));
+    assert.ok(over.problems[0].message.includes(String(STORE_MAX_PROJECTS)));
     // The fingerprint stops at the same limit, so the extra project does not contribute.
     assert.equal(store.computeContentFingerprint(), fingerprintAtCap);
+});
+
+test('list: a trailing invalid directory after STORE_MAX_PROJECTS valid projects is not a too-many-projects problem', () => {
+    const { store, root } = makeFixture();
+    const idOf = (i: number) => `p-${String(i).padStart(4, '0')}`;
+    for (let i = 0; i < STORE_MAX_PROJECTS; i++) handWriteProject(root, idOf(i), storeProjectJson(idOf(i)));
+    handWriteProject(root, 'zz-Not_Valid', storeProjectJson('zz-Not_Valid'));
+    const result = store.list();
+    assert.equal(result.entries.length, STORE_MAX_PROJECTS);
+    assert.ok(!result.problems.some((p) => p.code === 'too-many-projects'));
+    assert.deepEqual(result.problems.map((p) => p.code), ['invalid-project']);
+});
+
+test('FolderProjectStore requires the locations argument (compile-time check)', () => {
+    const base = makeFixture();
+    // @ts-expect-error `locations` is a required constructor argument.
+    const construct = () => new FolderProjectStore({ id: STORE_ID, path: base.root }, base.localState, base.lookup);
+    assert.equal(typeof construct, 'function');
 });

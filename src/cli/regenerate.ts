@@ -22,6 +22,7 @@ import {
     UsageError,
     parseCommandArgs,
 } from './file-command-helpers.js';
+import { terminalSafeWriters, type SafeCliWriters } from './terminal-safe-io.js';
 
 // ---------------------------------------------------------------------------
 // Public API
@@ -38,6 +39,9 @@ export interface RegenerateCliDeps {
     /** Writes to standard error (no newline is appended). */
     err: (text: string) => void;
 }
+
+/** The deps as handlers see them: `out`/`err` are terminal-safe, plus the JSON channel. */
+type SafeDeps = RegenerateCliDeps & SafeCliWriters;
 
 /** Help text for the `regenerate` command. */
 export const REGENERATE_HELP = `Regenerate — re-render the generated workspace files without changing any data.
@@ -75,7 +79,10 @@ Examples:
  * @param args - Arguments after `regenerate`.
  * @returns The process exit code; this function never throws for user errors.
  */
-export async function runRegenerateCommand(args: string[], deps: RegenerateCliDeps): Promise<number> {
+export async function runRegenerateCommand(args: string[], rawDeps: RegenerateCliDeps): Promise<number> {
+    // Every line leaves through these wrapped writers, so store-sourced text
+    // can never reach the terminal with a raw control character.
+    const deps: SafeDeps = { ...rawDeps, ...terminalSafeWriters(rawDeps) };
     try {
         if (['help', '--help', '-h'].includes(args[0])) {
             deps.out(`${REGENERATE_HELP}\n`);
@@ -152,7 +159,7 @@ export function createDefaultRegenerateDeps(): RegenerateCliDeps {
  *
  * @throws {Error} The store does not exist or cannot be read.
  */
-function regenerateStore(storeId: string, deps: RegenerateCliDeps): number {
+function regenerateStore(storeId: string, deps: SafeDeps): number {
     const result = deps.storeRegenerator.regenerateStore(storeId);
     if (result.projects.length === 0) {
         deps.out('No workspaces to regenerate.\n');
@@ -184,7 +191,7 @@ interface RegenerateTarget {
 function resolveTargets(
     projectId: string | undefined,
     workspaceId: string | undefined,
-    deps: RegenerateCliDeps,
+    deps: SafeDeps,
 ): RegenerateTarget[] {
     const projectIds = projectId !== undefined ? [projectId] : deps.projectManager.list().map((p) => p.Id);
     const targets: RegenerateTarget[] = [];

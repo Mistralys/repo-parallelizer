@@ -197,18 +197,18 @@ test('mutations with configPath persist to that file (other keys kept) and updat
     const holder = config.stores;
     const newRoot = makeStoreFolder(base, 'root-new', 'new-store');
 
-    registry.registerStore({ id: 'new-store', path: newRoot, description: ' hello ', git: { remote: 'x' } });
+    registry.registerStore({ id: 'new-store', path: newRoot, description: ' hello ' });
     const raw = JSON.parse(fs.readFileSync(configPath, 'utf8'));
     assert.equal(raw._instructions, 'keep me');
     assert.deepEqual(raw.stores.map((s: StoreRegistrationConfig) => s.id), ['alpha-store', 'new-store']);
     assert.equal(raw.stores[1].description, 'hello');
-    assert.deepEqual(raw.stores[1].git, { remote: 'x' });
+    assert.equal(raw.stores[1].git, undefined);
     assert.deepEqual(config.stores?.map((s) => s.id), ['alpha-store', 'new-store']);
     assert.notEqual(holder, undefined);
 
     registry.updateRegistration('new-store', { description: undefined, path: newRoot });
     assert.equal(JSON.parse(fs.readFileSync(configPath, 'utf8')).stores[1].description, undefined);
-    assert.deepEqual(JSON.parse(fs.readFileSync(configPath, 'utf8')).stores[1].git, { remote: 'x' });
+    assert.equal(JSON.parse(fs.readFileSync(configPath, 'utf8')).stores[1].git, undefined);
 
     const removed = registry.unregisterStore('alpha-store');
     assert.equal(removed.id, 'alpha-store');
@@ -395,4 +395,24 @@ test('review state: external change raises the flag, own write advances it only 
     registry.acknowledge('alpha-store');
     assert.equal(registry.describe('alpha-store').contentChangedSinceReview, false);
     assert.throws(() => registry.acknowledge('default'), NotFoundError);
+});
+
+test('a legacy "git" key on a registration is dropped from config.json on the next registerStore/updateRegistration', () => {
+    const { registry, configPath, config, base } = setup(['alpha-store']);
+    const legacy = [{ ...config.stores![0], git: { remote: 'x' } }];
+    fs.writeFileSync(configPath, JSON.stringify({ stores: legacy, _instructions: 'keep me' }, null, 2));
+    config.stores = legacy as StoreRegistrationConfig[];
+
+    const newRoot = makeStoreFolder(base, 'root-new', 'new-store');
+    registry.registerStore({ id: 'new-store', path: newRoot });
+    for (const entry of JSON.parse(fs.readFileSync(configPath, 'utf8')).stores) {
+        assert.equal(Object.prototype.hasOwnProperty.call(entry, 'git'), false);
+    }
+
+    fs.writeFileSync(configPath, JSON.stringify({ stores: legacy, _instructions: 'keep me' }, null, 2));
+    config.stores = legacy as StoreRegistrationConfig[];
+    registry.updateRegistration('alpha-store', { description: 'changed' });
+    const [entry] = JSON.parse(fs.readFileSync(configPath, 'utf8')).stores;
+    assert.equal(entry.description, 'changed');
+    assert.equal(Object.prototype.hasOwnProperty.call(entry, 'git'), false);
 });

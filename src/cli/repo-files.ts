@@ -39,6 +39,7 @@ import {
     resolveFileReference,
     readStdin,
 } from './file-command-helpers.js';
+import { terminalSafeWriters, type SafeCliWriters } from './terminal-safe-io.js';
 
 // ---------------------------------------------------------------------------
 // Public API
@@ -58,7 +59,12 @@ export interface RepoFilesCliDeps {
     out: (text: string) => void;
     /** Writes to standard error (no newline is appended). */
     err: (text: string) => void;
+    /** Whether standard output is a terminal; piped `show` content stays byte-exact, terminal output is escaped. */
+    stdoutIsTerminal: boolean;
 }
+
+/** The deps as handlers see them: `out`/`err` are terminal-safe, plus the JSON and content channels. */
+type SafeDeps = RepoFilesCliDeps & SafeCliWriters;
 
 /** Help text for the `repo-files` command group. */
 export const REPO_FILES_HELP = `Repository files — small per-repository files (e.g. wrapper scripts) that \
@@ -103,6 +109,7 @@ Notes:
     GUI to publish the change.
   - Content is UTF-8 text, max 256 KB.
   - Exit codes: 0 success, 1 error (nothing changed), 2 saved but updating the managed clone failed.
+  - On a terminal, control characters in the content are shown as escapes; redirected output is byte-exact.
 
 Examples:
   paralizer repo-files list --repo my-repo
@@ -118,7 +125,10 @@ Examples:
  * @param args - Arguments after `repo-files` (subcommand first).
  * @returns The process exit code; this function never throws for user errors.
  */
-export async function runRepoFilesCommand(args: string[], deps: RepoFilesCliDeps): Promise<number> {
+export async function runRepoFilesCommand(args: string[], rawDeps: RepoFilesCliDeps): Promise<number> {
+    // Every line leaves through these wrapped writers, so store-sourced text
+    // can never reach the terminal with a raw control character.
+    const deps: SafeDeps = { ...rawDeps, ...terminalSafeWriters(rawDeps, { stdoutIsTerminal: rawDeps.stdoutIsTerminal }) };
     const [subcommand, ...rest] = args;
 
     if (subcommand === undefined || subcommand === 'help' || subcommand === '--help' || subcommand === '-h') {
@@ -163,6 +173,7 @@ export function createDefaultRepoFilesDeps(): RepoFilesCliDeps {
         readStdin,
         out: (text) => { process.stdout.write(text); },
         err: (text) => { process.stderr.write(text); },
+        stdoutIsTerminal: process.stdout.isTTY === true,
     };
 }
 
@@ -194,14 +205,14 @@ function resolveRepoFile(files: readonly RepositoryFile[], ref: string): Reposit
     });
 }
 
-function handleList(args: string[], deps: RepoFilesCliDeps): number {
+function handleList(args: string[], deps: SafeDeps): number {
     const { values, positionals } = parseCommandArgs(args, { repo: { type: 'string' }, json: { type: 'boolean' } });
     requirePositionals(positionals, 0, 'list --repo <repo-id> [--json]', 'repo-files');
     const repoId = requireRepoId(values);
 
     const files = deps.fileManager.list(repoId);
     if (values.json === true) {
-        deps.out(`${JSON.stringify(files, null, 2)}\n`);
+        deps.writeJson(files);
         return EXIT_OK;
     }
     if (files.length === 0) {
@@ -219,17 +230,18 @@ function handleList(args: string[], deps: RepoFilesCliDeps): number {
     return EXIT_OK;
 }
 
-function handleShow(args: string[], deps: RepoFilesCliDeps): number {
+function handleShow(args: string[], deps: SafeDeps): number {
     const { values, positionals } = parseCommandArgs(args, { repo: { type: 'string' }, json: { type: 'boolean' } });
     requirePositionals(positionals, 1, 'show --repo <repo-id> <file> [--json]', 'repo-files');
     const repoId = requireRepoId(values);
 
     const file = resolveRepoFile(deps.fileManager.list(repoId), positionals[0]);
-    deps.out(values.json === true ? `${JSON.stringify(file, null, 2)}\n` : file.Content);
+    if (values.json === true) deps.writeJson(file);
+    else deps.writeContent(file.Content);
     return EXIT_OK;
 }
 
-async function handleAdd(args: string[], deps: RepoFilesCliDeps): Promise<number> {
+async function handleAdd(args: string[], deps: SafeDeps): Promise<number> {
     const { values, positionals } = parseCommandArgs(args, { repo: { type: 'string' }, ...REPO_FILE_OPTIONS });
     requirePositionals(
         positionals, 0,
@@ -267,7 +279,7 @@ async function handleAdd(args: string[], deps: RepoFilesCliDeps): Promise<number
     return report(deps, `Created ${describe(created)}.`, syncFailure);
 }
 
-async function handleUpdate(args: string[], deps: RepoFilesCliDeps): Promise<number> {
+async function handleUpdate(args: string[], deps: SafeDeps): Promise<number> {
     const { values, positionals } = parseCommandArgs(args, { repo: { type: 'string' }, ...REPO_FILE_OPTIONS });
     requirePositionals(positionals, 1, 'update --repo <repo-id> <file> [options]', 'repo-files');
     const repoId = requireRepoId(values);
@@ -294,7 +306,7 @@ async function handleUpdate(args: string[], deps: RepoFilesCliDeps): Promise<num
     return report(deps, `Updated ${describe(updated)}.`, syncFailure);
 }
 
-function handleDelete(args: string[], deps: RepoFilesCliDeps): number {
+function handleDelete(args: string[], deps: SafeDeps): number {
     const { values, positionals } = parseCommandArgs(args, { repo: { type: 'string' } });
     requirePositionals(positionals, 1, 'delete --repo <repo-id> <file>', 'repo-files');
     const repoId = requireRepoId(values);
@@ -317,7 +329,7 @@ function handleDelete(args: string[], deps: RepoFilesCliDeps): number {
  *
  * @returns A failure message, or `undefined` on success.
  */
-function regenerate(deps: RepoFilesCliDeps, repositoryId: string): string | undefined {
+function regenerate(deps: SafeDeps, repositoryId: string): string | undefined {
     try {
         deps.artifacts.regenerateForRepository(repositoryId);
         return undefined;
@@ -331,7 +343,7 @@ function describe(file: RepositoryFile): string {
     return `${repositoryFileRelativePath(file)} (id: ${file.Id}${exec})`;
 }
 
-function report(deps: RepoFilesCliDeps, message: string, syncFailure: string | undefined): number {
+function report(deps: SafeDeps, message: string, syncFailure: string | undefined): number {
     if (syncFailure === undefined) {
         deps.out(`${message} Commit & Push in the Paralizer GUI to publish.\n`);
         return EXIT_OK;

@@ -173,8 +173,8 @@ export class StoreRegistry {
     }
 
     /**
-     * Changes the path, description and/or `git` object of a registration. A
-     * `description` or `git` of `undefined` removes the field.
+     * Changes the path and/or description of a registration. A `description`
+     * of `undefined` removes the field.
      *
      * @throws {NotFoundError} If the store is not registered.
      * @throws {Error} On an invalid result (e.g. a duplicate path).
@@ -186,7 +186,7 @@ export class StoreRegistry {
             throw new NotFoundError(`Store "${storeId}" is not registered.`);
         }
         const merged: StoreRegistrationConfig = { ...current[index] };
-        for (const key of ['path', 'description', 'git'] as const) {
+        for (const key of ['path', 'description'] as const) {
             if (!Object.prototype.hasOwnProperty.call(changes, key)) continue;
             const value = changes[key];
             if (value === undefined) delete merged[key];

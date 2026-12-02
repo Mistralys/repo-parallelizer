@@ -32,7 +32,7 @@ import {
     requirePositionals,
 } from './file-command-helpers.js';
 import { createStoreServices } from './store-services.js';
-import { toJsonTerminalSafe, toTerminalSafe } from '../utils/terminal-text.js';
+import { terminalSafeWriters, type SafeCliWriters } from './terminal-safe-io.js';
 
 // ---------------------------------------------------------------------------
 // Public API
@@ -62,10 +62,7 @@ export interface StorageCliDeps {
  * terminal-safe wrappers, and `writeJson` is the lossless JSON channel.
  * Handlers never receive the raw injected writers.
  */
-interface StorageIo extends StorageCliDeps {
-    /** Writes `value` as pretty-printed JSON plus a newline; DEL and C1 characters are escaped. */
-    writeJson: (value: unknown) => void;
-}
+type StorageIo = Omit<StorageCliDeps, 'out' | 'err'> & SafeCliWriters;
 
 /** Help text for the `storage` command group. */
 export const STORAGE_HELP = `Project stores — the built-in default store plus registered folder stores that hold
@@ -126,12 +123,7 @@ Examples:
 export async function runStorageCommand(args: string[], rawDeps: StorageCliDeps): Promise<number> {
     // Every line leaves through these wrapped writers, so store-sourced text
     // can never reach the terminal with a raw control character.
-    const deps: StorageIo = {
-        ...rawDeps,
-        out: (text) => { rawDeps.out(toTerminalSafe(text)); },
-        err: (text) => { rawDeps.err(toTerminalSafe(text)); },
-        writeJson: (value) => { rawDeps.out(`${toJsonTerminalSafe(JSON.stringify(value, null, 2))}\n`); },
-    };
+    const deps: StorageIo = { ...rawDeps, ...terminalSafeWriters(rawDeps) };
     try {
         const [subcommand, ...rest] = args;
         switch (subcommand) {

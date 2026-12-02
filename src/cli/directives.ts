@@ -26,6 +26,7 @@ import {
     resolveFileReference,
     readStdin,
 } from './file-command-helpers.js';
+import { terminalSafeWriters, type SafeCliWriters } from './terminal-safe-io.js';
 
 // ---------------------------------------------------------------------------
 // Public API
@@ -48,6 +49,9 @@ export interface DirectivesCliDeps {
     /** Writes to standard error (no newline is appended). */
     err: (text: string) => void;
 }
+
+/** The deps as handlers see them: `out`/`err` are terminal-safe, plus the JSON channel. */
+type SafeDeps = DirectivesCliDeps & SafeCliWriters;
 
 /** Help text for the `directives` command group. */
 export const DIRECTIVES_HELP = `Directives — owner-defined rules that paralizer renders into the generated AGENTS.md.
@@ -92,7 +96,10 @@ Examples:
  * @param args - Arguments after `directives` (subcommand first).
  * @returns The process exit code; this function never throws for user errors.
  */
-export async function runDirectivesCommand(args: string[], deps: DirectivesCliDeps): Promise<number> {
+export async function runDirectivesCommand(args: string[], rawDeps: DirectivesCliDeps): Promise<number> {
+    // Every line leaves through these wrapped writers, so store-sourced text
+    // can never reach the terminal with a raw control character.
+    const deps: SafeDeps = { ...rawDeps, ...terminalSafeWriters(rawDeps) };
     const [subcommand, ...rest] = args;
 
     if (subcommand === undefined || subcommand === 'help' || subcommand === '--help' || subcommand === '-h') {
@@ -148,14 +155,14 @@ const SCOPE_OPTIONS = {
     json: { type: 'boolean' },
 } as const;
 
-function handleList(args: string[], deps: DirectivesCliDeps): number {
+function handleList(args: string[], deps: SafeDeps): number {
     const { values, positionals } = parseCommandArgs(args, SCOPE_OPTIONS);
     requirePositionals(positionals, 1, 'list <project-id> [--workspace <ID>] [--json]', 'directives');
     const scope = readScope(values.workspace);
 
     const directives = deps.projectManager.listDirectives(positionals[0], scope);
     if (values.json === true) {
-        deps.out(`${JSON.stringify(directives, null, 2)}\n`);
+        deps.writeJson(directives);
         return EXIT_OK;
     }
     if (directives.length === 0) {
@@ -168,7 +175,7 @@ function handleList(args: string[], deps: DirectivesCliDeps): number {
     return EXIT_OK;
 }
 
-async function handleAdd(args: string[], deps: DirectivesCliDeps): Promise<number> {
+async function handleAdd(args: string[], deps: SafeDeps): Promise<number> {
     const { values, positionals } = parseCommandArgs(args, SCOPE_OPTIONS);
     requirePositionals(positionals, 1, 'add <project-id> [--workspace <ID>] (--text <text> | --stdin)', 'directives');
     const projectId = positionals[0];
@@ -183,7 +190,7 @@ async function handleAdd(args: string[], deps: DirectivesCliDeps): Promise<numbe
     return report(deps, `Added ${scopeLabel(scope)} directive ${created.Id}.`, syncScope(deps, projectId, scope));
 }
 
-async function handleUpdate(args: string[], deps: DirectivesCliDeps): Promise<number> {
+async function handleUpdate(args: string[], deps: SafeDeps): Promise<number> {
     const { values, positionals } = parseCommandArgs(args, SCOPE_OPTIONS);
     requirePositionals(positionals, 2, 'update <project-id> <directive> [--workspace <ID>] (--text <text> | --stdin)', 'directives');
     const projectId = positionals[0];
@@ -199,7 +206,7 @@ async function handleUpdate(args: string[], deps: DirectivesCliDeps): Promise<nu
     return report(deps, `Updated ${scopeLabel(scope)} directive ${updated.Id}.`, syncScope(deps, projectId, scope));
 }
 
-function handleDelete(args: string[], deps: DirectivesCliDeps): number {
+function handleDelete(args: string[], deps: SafeDeps): number {
     const { positionals, values } = parseCommandArgs(args, SCOPE_OPTIONS);
     requirePositionals(positionals, 2, 'delete <project-id> <directive> [--workspace <ID>]', 'directives');
     const projectId = positionals[0];
@@ -263,7 +270,7 @@ function resolveDirective(directives: readonly AgentDirective[], ref: string, sc
  *
  * @returns A failure message, or `undefined` on success.
  */
-function syncScope(deps: DirectivesCliDeps, projectId: string, scope: DirectiveScope): string | undefined {
+function syncScope(deps: SafeDeps, projectId: string, scope: DirectiveScope): string | undefined {
     try {
         if (scope.kind === 'workspace') {
             deps.artifacts.regenerateWorkspace(projectId, scope.workspaceId);
@@ -279,7 +286,7 @@ function syncScope(deps: DirectivesCliDeps, projectId: string, scope: DirectiveS
     }
 }
 
-function report(deps: DirectivesCliDeps, message: string, syncFailure: string | undefined): number {
+function report(deps: SafeDeps, message: string, syncFailure: string | undefined): number {
     if (syncFailure === undefined) {
         deps.out(`${message} Generated files are in sync.\n`);
         return EXIT_OK;

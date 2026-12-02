@@ -7,6 +7,7 @@
 import { test, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { JSDOM } from 'jsdom';
+import { readFileSync } from 'node:fs';
 
 const dom = new JSDOM('<!DOCTYPE html><html><body><div id="toast-container"></div></body></html>', { url: 'http://localhost/' });
 const { window } = dom;
@@ -138,4 +139,15 @@ test('an autoExecuting custom file shows the auto-runs badge as a text node (T-2
     assert.ok(!list.textContent.includes('run.sh'));
     btn('Cancel').click();
     await assert.rejects(p, /User cancelled/);
+});
+
+test('styles.css styles the auto-runs badge as a warning and gives the preview list a warning left border', () => {
+    const css = readFileSync(new URL('../../css/styles.css', import.meta.url), 'utf8');
+    const badgeRule = css.match(/([^{}]*\.store-status-badge--auto-runs[^{}]*)\{([^}]*)\}/);
+    assert.ok(badgeRule, 'badge rule exists');
+    assert.ok(badgeRule[2].includes('var(--badge-modified)'));
+    assert.ok(badgeRule[2].includes('var(--badge-modified-bg)'));
+    const listRule = css.match(/\.store-preview-auto-runs\s*\{([^}]*)\}/);
+    assert.ok(listRule, 'list rule exists');
+    assert.match(listRule[1], /border-left:[^;]*var\(--color-warning\)/);
 });

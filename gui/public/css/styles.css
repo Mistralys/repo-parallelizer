@@ -2579,9 +2579,15 @@ input.notes-display-input {
 }
 
 .store-status-badge--read-only,
-.store-status-badge--create {
+.store-status-badge--create,
+.store-status-badge--auto-runs {
     color: var(--badge-modified);
     background: var(--badge-modified-bg);
+}
+
+.store-preview-auto-runs {
+    border-left: 3px solid var(--color-warning);
+    padding-left: 0.75rem;
 }
 
 .store-banner {

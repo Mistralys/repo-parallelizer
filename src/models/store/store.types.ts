@@ -34,9 +34,6 @@ export const STORE_PROJECTS_DIR = 'projects';
 /** Current `store.json` schema version. */
 export const STORE_SCHEMA_VERSION = 1;
 
-/** Git pathspec (relative to the store root) that Milestone 3 stages and commits. */
-export const STORE_TRACKED_PATHSPEC = '.workspace';
-
 /** Folder in the storage folder holding machine-local per-store state files. */
 export const STORE_LOCAL_STATE_DIR = 'stores-state';
 

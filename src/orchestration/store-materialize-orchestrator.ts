@@ -292,7 +292,7 @@ export class StoreMaterializeOrchestrator {
      * @throws {StoreUnavailableError} If the store cannot be read.
      */
     private readReferences(storeId: string): Array<{ projectId: string; references: RepositoryReference[] }> {
-        const backend = this.requireReadableFolderBackend(storeId);
+        const backend = this.requireReadableBackend(storeId);
         if (!(backend instanceof FolderProjectStore)) return [];
 
         const result: Array<{ projectId: string; references: RepositoryReference[] }> = [];
@@ -311,7 +311,7 @@ export class StoreMaterializeOrchestrator {
      * @throws {NotFoundError} If the store does not exist.
      * @throws {StoreUnavailableError} If the store folder is missing or its marker is invalid.
      */
-    private requireReadableFolderBackend(storeId: string): ProjectStoreBackend {
+    private requireReadableBackend(storeId: string): ProjectStoreBackend {
         const backend = this.registry.getBackend(storeId);
         if (backend === undefined) {
             throw new NotFoundError(`Store "${storeId}" does not exist.`);
@@ -595,7 +595,7 @@ export class StoreMaterializeOrchestrator {
      * @throws {StoreUnavailableError} If the store is unavailable. Never throws for a single project or workspace.
      */
     regenerateStore(storeId: string): StoreRegenerateResult {
-        const backend = this.requireReadableFolderBackend(storeId);
+        const backend = this.requireReadableBackend(storeId);
 
         const projects: StoreRegenerateProjectResult[] = [];
         for (const entry of backend.list().entries) {

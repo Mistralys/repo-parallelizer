@@ -36,7 +36,8 @@ import type { ProjectData } from '../models/project/project.types.js';
 import { FolderProjectStore } from '../models/store/folder-project-store.js';
 import type { RepositoryAlias } from '../models/store/repository-alias.js';
 import { StoreLocalState } from '../models/store/store-local-state.js';
-import { MAX_STORE_NAME_LENGTH, readStoreMarkerAt, serialiseStoreMarker } from '../models/store/store-marker.js';
+import { MAX_STORE_NAME_LENGTH, serialiseStoreMarker } from '../models/store/store-marker.js';
+import { readStoreMarkerAt } from '../models/store/store-marker-reader.js';
 import type { StoreRegistry } from '../models/store/store-registry.js';
 import { STORE_DISCONNECT_NOTICE, STORE_TRUST_WARNING, isAutoExecutingConfigPath } from '../models/store/store-trust.js';
 import {
@@ -214,16 +215,6 @@ function errorMessage(error: unknown): string {
     return error instanceof Error ? error.message : String(error);
 }
 
-/** Reads the marker at `root` through the shared strict reader. @throws {Error} When it is unusable. */
-function readMarkerAt(root: string): StoreMarker {
-    const result = readStoreMarkerAt(root);
-    if (result.ok) return result.marker;
-    if (result.stage === 'read') {
-        throw new Error(`"${root}" is not a project store: ${result.message}`);
-    }
-    throw new Error(`"${root}" is not a usable project store: ${result.message}`);
-}
-
 /** Validates a store display name. @returns The trimmed name. */
 function validateName(value: unknown): string {
     if (typeof value !== 'string') {
@@ -356,7 +347,15 @@ export class StoreOrchestrator {
             throw new Error('A store path is required.');
         }
         const root = path.resolve(storePath);
-        const marker = readMarkerAt(root);
+        const read = readStoreMarkerAt(root);
+        if (!read.ok) {
+            throw new Error(
+                read.stage === 'read'
+                    ? `"${root}" is not a project store: ${read.message}`
+                    : `"${root}" is not a usable project store: ${read.message}`,
+            );
+        }
+        const marker = read.marker;
         const backend = this.openFolder({ id: marker.Id, path: root });
         const status = backend.describe();
 

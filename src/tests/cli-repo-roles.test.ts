@@ -111,3 +111,27 @@ test('exit 2 when refreshProjectIndexes reports a failed workspace; role stays s
     assert.match(h.stderr(), /workspace "STABLE": boom/);
     assert.deepStrictEqual(h.projectManager.getRepositoryRoles('demo'), { repo: 'Role.' });
 });
+
+test('list prints repository IDs and role text containing ESC escaped; --json parses back to the identical value', async () => {
+    const h = makeHarness();
+    h.projectManager.setRepositoryRole('demo', 'repo', 'Evil\u001b[2J role\u009b');
+
+    assert.strictEqual(await h.run('list', 'demo'), EXIT_OK, h.stderr());
+    assert.ok(!h.stdout().includes('\u001b') && !h.stdout().includes('\u009b'));
+    assert.match(h.stdout(), /Evil\\x1b\[2J role\\x9b/);
+
+    const json = makeHarness();
+    json.projectManager.setRepositoryRole('demo', 'repo', 'Evil\u001b role\u009b\u2028');
+    assert.strictEqual(await json.run('list', 'demo', '--json'), EXIT_OK, json.stderr());
+    assert.ok(!/[\u007f-\u009f\u2028]/.test(json.stdout()));
+    assert.deepStrictEqual(JSON.parse(json.stdout()), [
+        { repositoryId: 'repo', role: json.projectManager.getRepositoryRoles('demo').repo },
+    ]);
+});
+
+test('an error message containing ESC is printed escaped on stderr', async () => {
+    const h = makeHarness();
+    assert.strictEqual(await h.run('set', 'demo', 'bad\u001b[31m-repo', '--text', 'x'), EXIT_ERROR);
+    assert.ok(!h.stderr().includes('\u001b'));
+    assert.match(h.stderr(), /\\x1b/);
+});

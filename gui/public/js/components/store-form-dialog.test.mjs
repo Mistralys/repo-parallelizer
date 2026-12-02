@@ -94,3 +94,18 @@ test('required fields block submit', async () => {
     document.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape' }));
     await assert.rejects(p, /User cancelled/);
 });
+
+test('create mode blocks a non-kebab-case ID with an inline message and submits team-a', async () => {
+    const p = showStoreFormDialog({ mode: 'create' });
+    set('path', '/tmp/s'); set('id', 'Team_A'); set('name', 'Team A');
+    await submit();
+    assert.deepStrictEqual(createCalls, []);
+    const msg = document.querySelector('[name="id"]').closest('.form-group').querySelector('.field-error');
+    assert.strictEqual(msg.hidden, false);
+    assert.ok(msg.textContent.length > 0);
+    set('id', 'team-a');
+    await submit();
+    assert.strictEqual(createCalls.length, 1);
+    assert.strictEqual(createCalls[0].id, 'team-a');
+    await p;
+});

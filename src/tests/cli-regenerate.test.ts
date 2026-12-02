@@ -191,3 +191,24 @@ test('--store combined with a project ID or --workspace exits 1 without regenera
     assert.deepStrictEqual(h.calls, []);
     assert.match(h.stderr(), /--store cannot be combined/);
 });
+
+test('--store prints project/workspace IDs and error messages containing ESC escaped', async () => {
+    const h = makeHarness([], {
+        projects: [
+            { projectId: 'p\u001b[2J', refreshed: ['D\u009bEV'], failed: [{ workspaceId: 'S\u001bT', error: 'bo\u001b[31mom' }] },
+        ],
+    });
+    assert.strictEqual(await h.run('--store', 'team'), EXIT_SYNC_FAILED);
+    assert.ok(!/[\u001b\u009b]/.test(h.stdout()));
+    assert.deepStrictEqual(h.stdout().trim().split('\n'), [
+        'p\\x1b[2J/D\\x9bEV: ok',
+        'p\\x1b[2J/S\\x1bT: failed: bo\\x1b[31mom',
+    ]);
+});
+
+test('an error message containing ESC is printed escaped on stderr', async () => {
+    const h = makeHarness();
+    assert.strictEqual(await h.run('no\u001b[31m-such-project'), EXIT_ERROR);
+    assert.ok(!h.stderr().includes('\u001b'));
+    assert.match(h.stderr(), /\\x1b/);
+});
