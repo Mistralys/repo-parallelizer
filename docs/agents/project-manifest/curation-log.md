@@ -9,6 +9,9 @@ Written by the manifest curator and reviewer only; no other agent edits this fil
 
 | Date | Decision | Rationale |
 |---|---|---|
+| 2026-12-01 | Paralizer has no built-in store sync. A folder store may be kept under git, a sync tool, or local only; the user runs whatever tool they prefer. The cancelled built-in git sync (former Milestone 3) is not planned. | Owner decision. Keeps the store layer free of git state, credentials and conflict handling. Do not reintroduce sync-related fields (for example a registration `git` object) or "M3" seams. |
+| 2026-12-02 | The local API has no per-session token. The Host/Origin/Content-Type guard plus the `127.0.0.1` binding is the defence. Revisit when the server binds to a non-loopback interface or multi-user machines become supported. | A same-user process can read any token, the CLI does not use HTTP, and the shared-machine case is unsupported; the cost would touch every route test. See `constraints.md` "Local API trust model". |
+| 2026-12-02 | The check-to-use race on store trees (L-6) is an accepted risk. Revisit when Node offers a portable no-follow open, or a second writer of the store tree appears outside `FolderProjectStore`. | An attacker with write access to the store folder already controls its content, and `FolderProjectStore` is the single write funnel where a hardened open would go. See `constraints.md` "Folder Store Write Funnel". |
 
 ## History
 

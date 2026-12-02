@@ -269,3 +269,81 @@ test('Router: method matching is case-insensitive for incoming request', () => {
 
     assert.strictEqual(mock.statusCode, 200);
 });
+
+// ---------------------------------------------------------------------------
+// Safety net: handler failures
+// ---------------------------------------------------------------------------
+
+import { StoreUnavailableError } from '../../errors.js';
+import type { ErrorLogManager } from '../../error-log/error-log.manager.js';
+
+function netRouter(handler: (req: unknown, res: unknown) => void | Promise<void>): { router: Router; logged: Array<{ Message: string }> } {
+    const logged: Array<{ Message: string }> = [];
+    const router = new Router();
+    router.setErrorLogManager({ append: (e: { Message: string }) => { logged.push(e); } } as unknown as ErrorLogManager);
+    router.get('/boom', handler as never);
+    return { router, logged };
+}
+
+const settle = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
+
+test('Router net: async rejection with StoreUnavailableError answers 409 with the message', async () => {
+    const { router, logged } = netRouter(async () => { throw new StoreUnavailableError('Store offline.'); });
+    const mock = mockResponse();
+    router.handle(mockRequest('GET', '/boom'), mock.res);
+    await settle();
+    assert.strictEqual(mock.statusCode, 409);
+    assert.equal(JSON.parse(mock.body).error, 'Store offline.');
+    assert.equal(logged.length, 1);
+});
+
+test('Router net: synchronous throw with StoreUnavailableError answers 409 with the message', async () => {
+    const { router, logged } = netRouter(() => { throw new StoreUnavailableError('Store offline.'); });
+    const mock = mockResponse();
+    router.handle(mockRequest('GET', '/boom'), mock.res);
+    await settle();
+    assert.strictEqual(mock.statusCode, 409);
+    assert.equal(JSON.parse(mock.body).error, 'Store offline.');
+    assert.equal(logged.length, 1);
+});
+
+test('Router net: generic error with a file path answers 500 with the fixed body', async () => {
+    const { router } = netRouter(() => { throw new Error('ENOENT: /secret/path/file.json'); });
+    const mock = mockResponse();
+    router.handle(mockRequest('GET', '/boom'), mock.res);
+    await settle();
+    assert.strictEqual(mock.statusCode, 500);
+    assert.equal(JSON.parse(mock.body).error, 'Internal server error.');
+    assert.ok(!mock.body.includes('/secret/path'));
+});
+
+test('Router net: a response already started or ended is not answered again, but is logged', async () => {
+    const probe = mockResponse();
+    assert.equal(probe.res.headersSent, false);
+    assert.equal(probe.res.writableEnded, false);
+    probe.res.writeHead(200);
+    assert.equal(probe.res.headersSent, true);
+    probe.res.end('');
+    assert.equal(probe.res.writableEnded, true);
+
+    const started = netRouter(async (_req, res) => {
+        (res as { writeHead(s: number): void }).writeHead(200);
+        throw new Error('late');
+    });
+    const m1 = mockResponse();
+    started.router.handle(mockRequest('GET', '/boom'), m1.res);
+    await settle();
+    assert.strictEqual(m1.statusCode, 200);
+    assert.equal(m1.body, '');
+    assert.equal(started.logged.length, 1);
+
+    const ended = netRouter(async (_req, res) => {
+        (res as { end(b: string): void }).end('done');
+        throw new Error('late');
+    });
+    const m2 = mockResponse();
+    ended.router.handle(mockRequest('GET', '/boom'), m2.res);
+    await settle();
+    assert.equal(m2.body, 'done');
+    assert.equal(ended.logged.length, 1);
+});

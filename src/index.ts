@@ -11,7 +11,11 @@
  *   paralizer setup     → Run the setup wizard (no config.json required)
  *   paralizer docs      → Generate CTX documentation (no config.json required)
  *   paralizer custom-files <subcommand> → Manage a project's custom files (non-interactive)
+ *   paralizer directives <subcommand> → Manage agent directives (non-interactive)
  *   paralizer repo-files <subcommand> → Manage a repository's files (non-interactive)
+ *   paralizer repo-roles <subcommand> → Manage per-project repository roles (non-interactive)
+ *   paralizer storage <subcommand> → Manage project stores (non-interactive)
+ *   paralizer regenerate [<project-id>] → Re-render generated workspace files (non-interactive)
  *   paralizer help      → Print the full command documentation and exit with code 0
  *   paralizer <other>   → Print usage help and exit with code 1
  *
@@ -31,10 +35,30 @@ import {
     EXIT_ERROR,
 } from './cli/custom-files.js';
 import {
+    DIRECTIVES_HELP,
+    createDefaultDirectivesDeps,
+    runDirectivesCommand,
+} from './cli/directives.js';
+import {
     REPO_FILES_HELP,
     createDefaultRepoFilesDeps,
     runRepoFilesCommand,
 } from './cli/repo-files.js';
+import {
+    REPO_ROLES_HELP,
+    createDefaultRepoRolesDeps,
+    runRepoRolesCommand,
+} from './cli/repo-roles.js';
+import {
+    STORAGE_HELP,
+    createDefaultStorageDeps,
+    runStorageCommand,
+} from './cli/storage.js';
+import {
+    REGENERATE_HELP,
+    createDefaultRegenerateDeps,
+    runRegenerateCommand,
+} from './cli/regenerate.js';
 import { getToolRoot } from './utils/paths.js';
 
 // ---------------------------------------------------------------------------
@@ -62,11 +86,57 @@ const command = process.argv[2] ?? 'menu';
             break;
 
         case 'custom-files':
-            await runCustomFilesCliCommand();
+            await runCommandGroup({
+                help: CUSTOM_FILES_HELP,
+                createDeps: createDefaultCustomFilesDeps,
+                run: runCustomFilesCommand,
+                emptyArgsShowsHelp: true,
+            });
+            break;
+
+        case 'directives':
+            await runCommandGroup({
+                help: DIRECTIVES_HELP,
+                createDeps: createDefaultDirectivesDeps,
+                run: runDirectivesCommand,
+                emptyArgsShowsHelp: true,
+            });
             break;
 
         case 'repo-files':
-            await runRepoFilesCliCommand();
+            await runCommandGroup({
+                help: REPO_FILES_HELP,
+                createDeps: createDefaultRepoFilesDeps,
+                run: runRepoFilesCommand,
+                emptyArgsShowsHelp: true,
+            });
+            break;
+
+        case 'repo-roles':
+            await runCommandGroup({
+                help: REPO_ROLES_HELP,
+                createDeps: createDefaultRepoRolesDeps,
+                run: runRepoRolesCommand,
+                emptyArgsShowsHelp: true,
+            });
+            break;
+
+        case 'storage':
+            await runCommandGroup({
+                help: STORAGE_HELP,
+                createDeps: createDefaultStorageDeps,
+                run: runStorageCommand,
+                emptyArgsShowsHelp: true,
+            });
+            break;
+
+        case 'regenerate':
+            await runCommandGroup({
+                help: REGENERATE_HELP,
+                createDeps: createDefaultRegenerateDeps,
+                run: runRegenerateCommand,
+                emptyArgsShowsHelp: false,
+            });
             break;
 
         case 'help':
@@ -136,54 +206,39 @@ async function startServerCommand(): Promise<void> {
     }
 }
 
-/**
- * Runs the 'custom-files' command group. The help subcommand needs no config;
- * everything else loads `config.json` first. Sets `process.exitCode` rather
- * than calling `process.exit()` so piped output is flushed.
- */
-async function runCustomFilesCliCommand(): Promise<void> {
-    const args = process.argv.slice(3);
-    const wantsHelp = args.length === 0 || ['help', '--help', '-h'].includes(args[0]);
-
-    if (wantsHelp) {
-        // Help never touches the data layer, so it works without a config file.
-        console.log(CUSTOM_FILES_HELP);
-        process.exitCode = args.length === 0 ? EXIT_ERROR : 0;
-        return;
-    }
-
-    let deps;
-    try {
-        deps = createDefaultCustomFilesDeps();
-    } catch (err) {
-        process.stderr.write(`repo-parallelizer error: ${(err as Error).message}\n`);
-        process.stderr.write(`Run 'paralizer setup' to create a config file.\n`);
-        process.exitCode = EXIT_ERROR;
-        return;
-    }
-
-    process.exitCode = await runCustomFilesCommand(args, deps);
+/** Describes one CLI command group for {@link runCommandGroup}. */
+interface CommandGroupSpec<TDeps> {
+    /** Help text printed for `help`, `--help`, `-h` (and for empty args when `emptyArgsShowsHelp`). */
+    help: string;
+    /** Builds the group's dependencies; throws when `config.json` cannot be loaded. */
+    createDeps: () => TDeps;
+    /** Runs the group's subcommand and resolves with the process exit code. */
+    run: (args: string[], deps: TDeps) => Promise<number>;
+    /** When true, empty args print help and exit 1; otherwise empty args are passed to `run`. */
+    emptyArgsShowsHelp: boolean;
 }
 
 /**
- * Runs the 'repo-files' command group. The help subcommand needs no config;
- * everything else loads `config.json` first. Sets `process.exitCode` rather
- * than calling `process.exit()` so piped output is flushed.
+ * Runs a command group (`custom-files`, `directives`, ...). The help subcommand
+ * needs no config; everything else loads `config.json` first. Sets
+ * `process.exitCode` rather than calling `process.exit()` so piped output is
+ * flushed.
  */
-async function runRepoFilesCliCommand(): Promise<void> {
+async function runCommandGroup<TDeps>(spec: CommandGroupSpec<TDeps>): Promise<void> {
     const args = process.argv.slice(3);
-    const wantsHelp = args.length === 0 || ['help', '--help', '-h'].includes(args[0]);
+    const emptyShowsHelp = spec.emptyArgsShowsHelp && args.length === 0;
+    const wantsHelp = emptyShowsHelp || (args.length > 0 && ['help', '--help', '-h'].includes(args[0]));
 
     if (wantsHelp) {
         // Help never touches the data layer, so it works without a config file.
-        console.log(REPO_FILES_HELP);
-        process.exitCode = args.length === 0 ? EXIT_ERROR : 0;
+        console.log(spec.help);
+        process.exitCode = emptyShowsHelp ? EXIT_ERROR : 0;
         return;
     }
 
-    let deps;
+    let deps: TDeps;
     try {
-        deps = createDefaultRepoFilesDeps();
+        deps = spec.createDeps();
     } catch (err) {
         process.stderr.write(`repo-parallelizer error: ${(err as Error).message}\n`);
         process.stderr.write(`Run 'paralizer setup' to create a config file.\n`);
@@ -191,7 +246,7 @@ async function runRepoFilesCliCommand(): Promise<void> {
         return;
     }
 
-    process.exitCode = await runRepoFilesCommand(args, deps);
+    process.exitCode = await spec.run(args, deps);
 }
 
 /**
@@ -202,7 +257,11 @@ async function runRepoFilesCliCommand(): Promise<void> {
 function printFullHelp(): void {
     printUsage();
     console.log(`\n${CUSTOM_FILES_HELP}`);
+    console.log(`\n${DIRECTIVES_HELP}`);
     console.log(`\n${REPO_FILES_HELP}`);
+    console.log(`\n${REPO_ROLES_HELP}`);
+    console.log(`\n${STORAGE_HELP}`);
+    console.log(`\n${REGENERATE_HELP}`);
 }
 
 /**
@@ -217,7 +276,11 @@ Commands:
   setup   Run the setup wizard
   docs    Generate CTX documentation
   custom-files  Manage a project's custom files (list, show, add, update, delete)
+  directives    Manage agent directives (list, add, update, delete)
   repo-files    Manage a repository's files (list, show, add, update, delete)
+  repo-roles    Manage per-project repository roles (list, set, clear)
+  storage       Manage project stores (list, show, create, connect, edit, disconnect, materialize, ...)
+  regenerate    Re-render the generated workspace files of all or one project/workspace
   help    Show this help including the full command documentation
 
 Options:

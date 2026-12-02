@@ -7,6 +7,7 @@ import { mockRequest, mockResponse, type MockResponse } from '../helpers/mock-ht
 import type { BranchInfo } from '../../../git/git.types.js';
 import type { BranchSwitchResult } from '../../../orchestration/orchestration.types.js';
 import type { WorkspaceInfo } from '../../../models/workspace/workspace.types.js';
+import { StoreUnavailableError, NotFoundError } from '../../../errors.js';
 
 // ---------------------------------------------------------------------------
 // Mock BranchOrchestrator
@@ -323,4 +324,19 @@ test('GET branches: returns 500 when orchestrator.getAvailableBranches throws a 
     assert.strictEqual(mock.statusCode, 500);
     const parsed = JSON.parse(mock.body) as { error: string };
     assert.strictEqual(parsed.error, 'Internal server error.');
+});
+
+// ---------------------------------------------------------------------------
+// Store errors (WP-018)
+// ---------------------------------------------------------------------------
+
+test('branches resolveWorkspace: StoreUnavailableError -> 409 with message, NotFoundError -> 404', () => {
+    for (const [err, status] of [[new StoreUnavailableError('Store offline.'), 409], [new NotFoundError('gone'), 404]] as const) {
+        const { router, wm } = buildSut();
+        wm.setThrowOnGet(err);
+        const mock = mockResponse();
+        router.handle(mockRequest('GET', '/api/projects/p/workspaces/w/branches'), mock.res);
+        assert.strictEqual(mock.statusCode, status);
+        assert.equal(JSON.parse(mock.body).error, err.message);
+    }
 });

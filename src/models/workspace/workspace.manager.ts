@@ -2,9 +2,24 @@
 // and never constructed inside this module, so no runtime import is needed.
 import type { ProjectManager } from '../project/project.manager.js';
 import { isValidWorkspaceId } from '../../utils/slug.js';
+import { hasOwnKey, getOwn } from '../../utils/own-property.js';
 import { NotFoundError } from '../../errors.js';
+import { MAX_WORKSPACE_DESCRIPTION_LENGTH } from '../../config/config.constants.js';
+import { assertMaxLength } from '../../utils/description.js';
 import { STABLE_WORKSPACE_ID } from './workspace.types.js';
 import type { WorkspaceInfo } from './workspace.types.js';
+
+/**
+ * Rejects a non-string workspace description (untyped REST input can reach the
+ * manager despite its `string` parameter type) or one over the length cap.
+ * The value itself is stored untrimmed.
+ */
+function assertWorkspaceDescription(description: unknown): void {
+    if (typeof description !== 'string') {
+        throw new Error('Workspace description must be a string.');
+    }
+    assertMaxLength(description, MAX_WORKSPACE_DESCRIPTION_LENGTH, 'Workspace description');
+}
 
 /**
  * Provides CRUD operations over the Workspaces collection embedded in each
@@ -77,7 +92,7 @@ export class WorkspaceManager {
                 `Cannot get workspace: project with ID "${projectId}" does not exist.`
             );
         }
-        const ws = project.Workspaces[workspaceId];
+        const ws = getOwn(project.Workspaces, workspaceId);
         if (!ws) {
             return undefined;
         }
@@ -100,6 +115,7 @@ export class WorkspaceManager {
      * @throws {Error} If the project does not exist.
      * @throws {Error} If `workspaceId` is not 2–10 uppercase ASCII letters.
      * @throws {Error} If a workspace with `workspaceId` already exists in the project.
+     * @throws {Error} If `description` is not a string (`Workspace description must be a string.`) or exceeds the length cap.
      */
     create(projectId: string, workspaceId: string, description?: string): WorkspaceInfo {
         if (!isValidWorkspaceId(workspaceId)) {
@@ -109,6 +125,10 @@ export class WorkspaceManager {
             );
         }
 
+        if (description !== undefined) {
+            assertWorkspaceDescription(description);
+        }
+
         const project = this.projectManager.getById(projectId);
         if (!project) {
             throw new NotFoundError(
@@ -116,7 +136,7 @@ export class WorkspaceManager {
             );
         }
 
-        if (workspaceId in project.Workspaces) {
+        if (hasOwnKey(project.Workspaces, workspaceId)) {
             throw new Error(
                 `A workspace with ID "${workspaceId}" already exists in project "${projectId}".`
             );
@@ -147,8 +167,13 @@ export class WorkspaceManager {
      *
      * @throws {Error} If the project does not exist.
      * @throws {Error} If the workspace does not exist.
+     * @throws {Error} If `Description` is not a string (`Workspace description must be a string.`) or exceeds the length cap.
      */
     update(projectId: string, workspaceId: string, changes: { Description?: string; Notes?: string }): WorkspaceInfo {
+        if (changes.Description !== undefined) {
+            assertWorkspaceDescription(changes.Description);
+        }
+
         const project = this.projectManager.getById(projectId);
         if (!project) {
             throw new NotFoundError(
@@ -156,18 +181,21 @@ export class WorkspaceManager {
             );
         }
 
-        if (!(workspaceId in project.Workspaces)) {
+        if (!hasOwnKey(project.Workspaces, workspaceId)) {
             throw new NotFoundError(
                 `Cannot update: workspace "${workspaceId}" does not exist in project "${projectId}".`
             );
         }
 
-        const dateModified = this.now();
-        const updated = this.projectManager.updateWorkspace(projectId, workspaceId, {
-            Description: changes.Description,
-            Notes: changes.Notes,
-            DateModified: dateModified,
-        });
+        // A Notes-only change is machine-local for folder-store projects and
+        // must not bump any DateModified: it takes the explicit Notes operation.
+        const updated = changes.Notes !== undefined && changes.Description === undefined
+            ? this.projectManager.setWorkspaceNotes(projectId, workspaceId, changes.Notes)
+            : this.projectManager.updateWorkspace(projectId, workspaceId, {
+                Description: changes.Description,
+                Notes: changes.Notes,
+                DateModified: this.now(),
+            });
 
         const ws = updated.Workspaces[workspaceId];
         return {
@@ -216,13 +244,13 @@ export class WorkspaceManager {
             );
         }
 
-        if (!(oldId in project.Workspaces)) {
+        if (!hasOwnKey(project.Workspaces, oldId)) {
             throw new NotFoundError(
                 `Cannot rename: workspace "${oldId}" does not exist in project "${projectId}".`
             );
         }
 
-        if (newId in project.Workspaces) {
+        if (hasOwnKey(project.Workspaces, newId)) {
             throw new Error(
                 `Cannot rename: a workspace with ID "${newId}" already exists in project "${projectId}".`
             );
@@ -264,7 +292,7 @@ export class WorkspaceManager {
             );
         }
 
-        if (!(workspaceId in project.Workspaces)) {
+        if (!hasOwnKey(project.Workspaces, workspaceId)) {
             throw new NotFoundError(
                 `Cannot remove: workspace "${workspaceId}" does not exist in project "${projectId}".`
             );

@@ -22,11 +22,12 @@
  */
 
 import { createModalShell } from './modal-shell.js';
-import { createFormField, validateRequired } from './form-helpers.js';
+import { createFormField, validateRequired, showFieldError, clearFieldError } from './form-helpers.js';
 import { api } from '../api.js';
 import { showToast } from './toast.js';
 import { normaliseRepo } from '../utils/normalise.js';
 import { clearElement } from '../utils/dom.js';
+import { KEBAB_CASE_PATTERN } from '../utils/constants.js';
 
 // ---------------------------------------------------------------------------
 // Configuration
@@ -34,6 +35,8 @@ import { clearElement } from '../utils/dom.js';
 
 /** Debounce delay (ms) applied to the URL field's credential re-fetch. */
 const URL_CHANGE_DEBOUNCE_MS = 400;
+
+const INVALID_ID_TEXT = 'Use lowercase letters, digits and single hyphens (for example "my-repo").';
 
 // ---------------------------------------------------------------------------
 // Credential select helpers
@@ -295,6 +298,19 @@ export function showRepositoryModal({ mode, repo }) {
             event.preventDefault();
 
             if (!validateRequired(form, ['url'])) return;
+
+            // Create mode only: a non-empty ID must be kebab-case (an empty ID is
+            // inferred from the URL). Fast feedback; the server stays authoritative.
+            if (!isEdit) {
+                const idInput = idField.querySelector('input');
+                const idValue = idInput.value.trim();
+                clearFieldError(idField);
+                if (idValue !== '' && !KEBAB_CASE_PATTERN.test(idValue)) {
+                    showFieldError(idField, INVALID_ID_TEXT);
+                    idInput.focus();
+                    return;
+                }
+            }
 
             const urlValue         = urlInput.value.trim();
             const nameValue        = form.querySelector('[name="name"]').value.trim();

@@ -15,6 +15,7 @@ import { PollingManager } from './pollingManager.js';
 import { Router } from './router.js';
 import { serveStatic } from './staticServer.js';
 import { sendError } from './requestUtils.js';
+import { checkLocalRequest } from './request-guard.js';
 import { registerRepositoryRoutes } from './routes/repositories.js';
 import { registerRepositoryInfoSyncRoutes } from './routes/repository-info-sync.js';
 import { registerRepositoryFileRoutes } from './routes/repository-files.js';
@@ -26,7 +27,12 @@ import { registerConfigRoutes } from './routes/config.js';
 import { registerErrorLogRoutes } from './routes/error-log.js';
 import { registerNotesRoutes } from './routes/notes.js';
 import { registerVersionRoute } from './routes/version.js';
+import { registerStoreRoutes } from './routes/stores.js';
 import { migrateWorkspaceFiles } from '../orchestration/vscode-workspace.js';
+import { StoreRegistry } from '../models/store/store-registry.js';
+import { StoreOrchestrator } from '../orchestration/store-orchestrator.js';
+import { StoreMaterializeOrchestrator } from '../orchestration/store-materialize-orchestrator.js';
+import { getConfigPath } from '../utils/paths.js';
 
 // ---------------------------------------------------------------------------
 // Public configuration type
@@ -48,6 +54,14 @@ export interface ServerConfig {
     pollIntervalSeconds?: number;
     /** Full application config forwarded to managers / orchestrators. */
     appConfig: AppConfig;
+    /**
+     * Absolute path of `config.json`. Defaults to `getConfigPath()` (which
+     * honours `PARALIZER_CONFIG_PATH`). Resolved once in `startServer()` and
+     * shared by the store registry, the store routes and the config routes, so
+     * every configuration write of one server instance lands in the same file.
+     * Tests pass a temporary file to stay off the real `config.json`.
+     */
+    configPath?: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -96,9 +110,11 @@ export function startServer(config: ServerConfig): Promise<void> {
     // ------------------------------------------------------------------
     // Instantiate managers & orchestrators
     // ------------------------------------------------------------------
+    const configPath = config.configPath ?? getConfigPath();
     const repoManager = new RepositoryManager(config.appConfig);
     const repositoryFileManager = new RepositoryFileManager(config.appConfig, repoManager);
-    const projectManager = new ProjectManager(config.appConfig, repoManager);
+    const storeRegistry = new StoreRegistry(config.appConfig, { configPath, repositories: repoManager });
+    const projectManager = new ProjectManager(config.appConfig, repoManager, storeRegistry);
     const workspaceManager = new WorkspaceManager(projectManager);
     const errorLogManager = new ErrorLogManager(config.appConfig);
     const repositoryInfoSyncOrchestrator = new RepositoryInfoSyncOrchestrator(
@@ -113,6 +129,7 @@ export function startServer(config: ServerConfig): Promise<void> {
         repoManager,
         repositoryInfoSyncOrchestrator,
         errorLogManager,
+        repositoryFileManager,
     );
     const workspaceOrchestrator = new WorkspaceOrchestrator(
         config.appConfig,
@@ -131,6 +148,21 @@ export function startServer(config: ServerConfig): Promise<void> {
         repositoryInfoSyncOrchestrator,
         repositoryFileManager,
     );
+    const storeOrchestrator = new StoreOrchestrator({
+        registry: storeRegistry,
+        projectManager,
+        repositories: repoManager,
+        errorLogManager,
+        locations: config.appConfig,
+    });
+    const storeMaterializeOrchestrator = new StoreMaterializeOrchestrator({
+        registry: storeRegistry,
+        projectManager,
+        repositoryManager: repoManager,
+        workspaceArtifacts: workspaceArtifactsOrchestrator,
+        errorLogManager,
+        locations: config.appConfig,
+    });
     const branchOrchestrator = new BranchOrchestrator(
         config.appConfig,
         projectManager,
@@ -149,11 +181,25 @@ export function startServer(config: ServerConfig): Promise<void> {
     // One-time migration: move .code-workspace files from flat layout to
     // per-project subdirectory layout (idempotent, safe to run every startup).
     // ------------------------------------------------------------------
+    // `list()` is the merged, de-duplicated view across all stores (unavailable
+    // stores are absent), so every visible project's workspace files migrate.
     const projectSlugs = projectManager.list().map((p) => p.Id);
     const migratedCount = migrateWorkspaceFiles(config.appConfig.projectsFolder, projectSlugs);
     if (migratedCount > 0) {
         process.stdout.write(
             `[repo-parallelizer] Migrated ${migratedCount} workspace file(s) to per-project subdirectories.\n`,
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // Startup log: store statuses (reads only; never regenerates anything).
+    // ------------------------------------------------------------------
+    try {
+        const statuses = storeRegistry.listStores().map((store) => `${store.storeId} (${store.status})`);
+        process.stdout.write(`[repo-parallelizer] Project stores: ${statuses.join(', ')}.\n`);
+    } catch (err) {
+        process.stderr.write(
+            `[repo-parallelizer] WARNING: could not list the project stores: ${err instanceof Error ? err.message : String(err)}\n`,
         );
     }
 
@@ -165,11 +211,12 @@ export function startServer(config: ServerConfig): Promise<void> {
     registerRepositoryRoutes(router, repoManager, config.appConfig, workspaceArtifactsOrchestrator, repositoryOrchestrator, errorLogManager);
     registerRepositoryInfoSyncRoutes(router, repoManager, repositoryInfoSyncOrchestrator, workspaceArtifactsOrchestrator, errorLogManager);
     registerRepositoryFileRoutes(router, repoManager, repositoryFileManager, repositoryInfoSyncOrchestrator, workspaceArtifactsOrchestrator, errorLogManager);
-    registerProjectRoutes(router, projectManager, workspaceArtifactsOrchestrator, repositoryOrchestrator, errorLogManager);
+    registerProjectRoutes(router, projectManager, workspaceArtifactsOrchestrator, repositoryOrchestrator, errorLogManager, storeOrchestrator);
     registerWorkspaceRoutes(router, workspaceManager, workspaceOrchestrator, config.appConfig, projectManager, errorLogManager, workspaceArtifactsOrchestrator);
     registerBranchRoutes(router, branchOrchestrator, workspaceManager);
     registerStatusRoutes(router, pollingManager, projectManager, workspaceManager, config.appConfig);
-    registerConfigRoutes({ router, appConfig: config.appConfig, pollingManager, errorLogManager });
+    registerStoreRoutes(router, storeOrchestrator, storeMaterializeOrchestrator, storeRegistry);
+    registerConfigRoutes({ router, appConfig: config.appConfig, configPath, pollingManager, errorLogManager });
     registerErrorLogRoutes(router, errorLogManager);
     registerNotesRoutes(router, projectManager, workspaceManager);
     registerVersionRoute(router);
@@ -178,6 +225,15 @@ export function startServer(config: ServerConfig): Promise<void> {
     // Create HTTP server with the static-first request pipeline
     // ------------------------------------------------------------------
     const server = http.createServer((req: IncomingMessage, res: ServerResponse) => {
+        // Cross-site protection runs before anything else (static files included).
+        const address = server.address();
+        const listeningPort = typeof address === 'object' && address !== null ? address.port : port;
+        const rejection = checkLocalRequest(req, listeningPort);
+        if (rejection !== null) {
+            sendError(res, rejection.status, rejection.message);
+            return;
+        }
+
         // Static files are checked first; if the file exists it is served and
         // we return immediately without consulting the router.
         serveStatic(req, res, config.staticDir)

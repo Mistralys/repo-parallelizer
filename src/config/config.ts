@@ -1,8 +1,10 @@
 import { chmodSync } from 'node:fs';
 import { getConfigPath } from '../utils/paths.js';
 import { readJsonFile, writeJsonFile, FileNotFoundError } from '../storage/json-storage.js';
-import type { AppConfig, GitCredentialEntry } from './config.types.js';
-import { toKebabCase } from '../utils/slug.js';
+import * as path from 'node:path';
+import type { AppConfig, GitCredentialEntry, StoreRegistrationConfig } from './config.types.js';
+import { toKebabCase, isValidKebabCase } from '../utils/slug.js';
+import { normalizeDescription } from '../utils/description.js';
 import {
     DEFAULT_NOTES_CARD_HEIGHT,
     DEFAULT_NOTES_COLUMNS,
@@ -20,6 +22,7 @@ import {
     MAX_CREDENTIAL_LABEL_LENGTH,
     MAX_CREDENTIAL_HOST_LENGTH,
     MAX_CREDENTIAL_TOKEN_LENGTH,
+    MAX_STORE_DESCRIPTION_LENGTH,
 } from './config.constants.js';
 
 const REQUIRED_FIELDS: ReadonlyArray<keyof AppConfig> = ['projectsFolder', 'storageFolder'];
@@ -96,6 +99,7 @@ export function loadConfig(configPath?: string): AppConfig {
             MAX_POLLING_INTERVAL_SECONDS,
         ),
         gitCredentials: parseGitCredentials(raw['gitCredentials']),
+        stores: parseStores(raw['stores']),
         webserverUrl: typeof raw['webserverUrl'] === 'string' && raw['webserverUrl'].trim() !== ''
             ? raw['webserverUrl'].trim().replace(/\/+$/, '')
             : undefined,
@@ -305,6 +309,85 @@ function parseGitCredentials(value: unknown): GitCredentialEntry[] | undefined {
     throw new Error(
         'Configuration error: "gitCredentials" must be an array of credential entries or omitted.'
     );
+}
+
+/** Reserved store id of the built-in default store. */
+const RESERVED_STORE_ID = 'default';
+
+/**
+ * Validates and normalises the `stores` value from the raw config.
+ *
+ * - `undefined` / `null` → `undefined`.
+ * - Otherwise an array of `{ id, path, description?, git? }` objects.
+ *
+ * Rules: `id` must be kebab-case, not `default`, and unique; `path` must be a
+ * non-empty string and unique after `path.resolve()` normalisation;
+ * `description` is trimmed, capped at `MAX_STORE_DESCRIPTION_LENGTH`, and
+ * dropped when empty (duplicate descriptions/names are allowed); `git`, when
+ * present, must be a plain object and is passed through untouched.
+ *
+ * @throws {Error} `Configuration error: ...` on any structural or validation failure.
+ */
+export function parseStores(value: unknown): StoreRegistrationConfig[] | undefined {
+    if (value === undefined || value === null) {
+        return undefined;
+    }
+    if (!Array.isArray(value)) {
+        throw new Error('Configuration error: "stores" must be an array of store registrations or omitted.');
+    }
+
+    const seenIds = new Set<string>();
+    const seenPaths = new Set<string>();
+    const result: StoreRegistrationConfig[] = [];
+
+    for (let i = 0; i < value.length; i++) {
+        const entry = value[i] as unknown;
+        if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) {
+            throw new Error(`Configuration error: stores[${i}] must be a store object, got ${Array.isArray(entry) ? 'array' : entry === null ? 'null' : typeof entry}.`);
+        }
+        const rec = entry as Record<string, unknown>;
+
+        if (typeof rec['id'] !== 'string' || rec['id'].trim() === '') {
+            throw new Error(`Configuration error: stores[${i}].id must be a non-empty string.`);
+        }
+        const id = rec['id'].trim();
+        if (id === RESERVED_STORE_ID) {
+            throw new Error(`Configuration error: stores[${i}].id "${RESERVED_STORE_ID}" is reserved for the built-in store.`);
+        }
+        if (!isValidKebabCase(id)) {
+            throw new Error(`Configuration error: stores[${i}].id "${id}" must be kebab-case.`);
+        }
+        if (seenIds.has(id)) {
+            throw new Error(`Configuration error: stores contains duplicate id "${id}".`);
+        }
+        seenIds.add(id);
+
+        if (typeof rec['path'] !== 'string' || rec['path'].trim() === '') {
+            throw new Error(`Configuration error: stores[${i}].path must be a non-empty string.`);
+        }
+        const storePath = rec['path'].trim();
+        const normalizedPath = path.resolve(storePath);
+        if (seenPaths.has(normalizedPath)) {
+            throw new Error(`Configuration error: stores[${i}].path duplicates another store's path "${normalizedPath}".`);
+        }
+        seenPaths.add(normalizedPath);
+
+        const parsed: StoreRegistrationConfig = { id, path: storePath };
+
+        let description: string | undefined;
+        try {
+            description = normalizeDescription(rec['description'], MAX_STORE_DESCRIPTION_LENGTH, 'Store');
+        } catch (err) {
+            throw new Error(`Configuration error: stores[${i}].description: ${(err as Error).message}`);
+        }
+        if (description !== undefined) {
+            parsed.description = description;
+        }
+
+        result.push(parsed);
+    }
+
+    return result;
 }
 
 /**

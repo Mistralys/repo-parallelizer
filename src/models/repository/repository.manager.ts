@@ -5,6 +5,7 @@ import { inferSlugFromUrl, isValidKebabCase } from '../../utils/slug.js';
 import { NotFoundError } from '../../errors.js';
 import { hasEmbeddedCredentials, stripEmbeddedCredentials } from '../../git/git-credentials.js';
 import { MAX_REPOSITORY_DESCRIPTION_LENGTH } from '../../config/config.constants.js';
+import { normalizeDescription } from '../../utils/description.js';
 import type { Repository, RepositoryInfoSyncSettings, RepositoryStore } from './repository.types.js';
 
 const REPOSITORIES_FILE = 'repositories.json';
@@ -23,26 +24,6 @@ const DEFAULT_STORE: RepositoryStore = { Repositories: [], SchemaVersion: 1 };
  */
 function redactUrl(url: string): string {
     return url.replace(/\/\/[^@]+@/, '//***@');
-}
-
-/**
- * Trims a candidate `Description` value and validates it against
- * `MAX_REPOSITORY_DESCRIPTION_LENGTH`.
- *
- * @returns The trimmed value. Returns an empty string when the trimmed
- *          value is empty — callers use this to decide whether to persist
- *          or delete the field.
- *
- * @throws {Error} If the trimmed value exceeds `MAX_REPOSITORY_DESCRIPTION_LENGTH`.
- */
-function normalizeDescription(description: string): string {
-    const trimmed = description.trim();
-    if (trimmed.length > MAX_REPOSITORY_DESCRIPTION_LENGTH) {
-        throw new Error(
-            `Repository description exceeds the maximum length of ${MAX_REPOSITORY_DESCRIPTION_LENGTH} characters.`
-        );
-    }
-    return trimmed;
 }
 
 /**
@@ -164,9 +145,7 @@ export class RepositoryManager {
     add(params: { url: string; name?: string; id?: string; description?: string }): Repository {
         const store = this.load();
 
-        const description = params.description !== undefined
-            ? normalizeDescription(params.description)
-            : undefined;
+        const description = normalizeDescription(params.description, MAX_REPOSITORY_DESCRIPTION_LENGTH, 'Repository');
 
         let id = params.id;
         if (id) {
@@ -248,7 +227,7 @@ export class RepositoryManager {
             let next: Repository = { ...existing, Name: params.name };
 
             if (params.description !== undefined) {
-                const description = normalizeDescription(params.description);
+                const description = normalizeDescription(params.description, MAX_REPOSITORY_DESCRIPTION_LENGTH, 'Repository');
                 if (description) {
                     next = { ...next, Description: description };
                 } else {

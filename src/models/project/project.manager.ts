@@ -1,82 +1,183 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import type { AppConfig } from '../../config/config.types.js';
-import { readJsonFile, writeJsonFile, FileNotFoundError } from '../../storage/json-storage.js';
-import { toKebabCase, isValidKebabCase } from '../../utils/slug.js';
-import { NotFoundError } from '../../errors.js';
+import { toKebabCase, isValidKebabCase, isValidWorkspaceId } from '../../utils/slug.js';
+import { NotFoundError, StoreReadOnlyError, StoreUnavailableError } from '../../errors.js';
+import { hasOwnKey, getOwn } from '../../utils/own-property.js';
 // `import type` used here intentionally: RepositoryManager is injected via the constructor
 // and never constructed inside this module, so no runtime import is needed. TypeScript
 // erases the type import entirely, avoiding any potential circular-reference warning.
 import type { RepositoryManager } from '../repository/repository.manager.js';
-import type { ProjectData, ProjectIndex, ProjectIndexEntry, ProjectWorkspace } from './project.types.js';
+import type { ProjectData, ProjectIndexEntry, ProjectWorkspace } from './project.types.js';
+import { StoreRegistry } from '../store/store-registry.js';
+import type { ProjectStoreBackend } from '../store/project-store-backend.js';
+import type { ProjectLocalStatePatch } from '../store/store.types.js';
+import { DEFAULT_STORE_ID, isUnavailableStoreStatus } from '../store/store.types.js';
 import { STABLE_WORKSPACE_ID } from '../workspace/workspace.types.js';
+import { MAX_PROJECT_DESCRIPTION_LENGTH, MAX_PROJECT_NAME_LENGTH } from '../../config/config.constants.js';
+import { assertMaxLength } from '../../utils/description.js';
 import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
+import { validateDirectiveInput, type AgentDirective, type AgentDirectiveInput, type DirectiveScope } from './directive.js';
+import { validateRepositoryRole } from './repository-role.js';
 import { validateCustomFileInput, type CustomFile, type CustomFileInput } from './custom-file.js';
 
-const INDEX_FILE = 'projects-index.json';
-const PROJECTS_SUBDIR = 'projects';
 const SCHEMA_VERSION = 1;
 
-const DEFAULT_INDEX: ProjectIndex = { Projects: [], SchemaVersion: SCHEMA_VERSION };
 
 /**
- * Provides CRUD operations over the persisted project store.
+ * Rejects a project name that is blank after trimming or over the length cap.
+ * The value itself is stored untrimmed.
+ */
+function assertProjectName(name: unknown): void {
+    if (typeof name !== 'string' || name.trim() === '') {
+        throw new Error('Project name must not be empty.');
+    }
+    assertMaxLength(name, MAX_PROJECT_NAME_LENGTH, 'Project name');
+}
+
+/** Rejects a project description over the length cap; the value is stored untrimmed. */
+function assertProjectDescription(description: unknown): void {
+    if (typeof description !== 'string') {
+        throw new Error('Project description must be a string.');
+    }
+    assertMaxLength(description, MAX_PROJECT_DESCRIPTION_LENGTH, 'Project description');
+}
+
+/**
+ * Provides CRUD operations over the persisted projects of all project stores.
  *
- * Uses a dual-file storage strategy:
- * - A lightweight index (`projects-index.json`) for fast listing.
- * - Individual project files (`projects/{id}.json`) for full project data.
+ * Persistence is delegated to the backend owning each project, resolved
+ * through the {@link StoreRegistry}: the built-in default store (the legacy
+ * `projects-index.json` + `projects/{id}.json` layout, byte-identical) or a
+ * registered folder store. The public API is unchanged; callers never deal
+ * with backends.
  *
  * Every public method is stateless — it re-reads from disk on each call so
  * that concurrent writes from other processes are always reflected.
  */
 export class ProjectManager {
-    private readonly indexPath: string;
-    private readonly projectsDir: string;
+    private readonly registry: StoreRegistry;
 
+    /**
+     * @param registry Optional store registry. Defaults to a registry over the
+     *   in-memory `config.stores` that shares the `repositoryManager` held here.
+     */
     constructor(
         private readonly config: AppConfig,
         private readonly repositoryManager: RepositoryManager,
+        registry?: StoreRegistry,
     ) {
-        this.indexPath = path.join(config.storageFolder, INDEX_FILE);
-        this.projectsDir = path.join(config.storageFolder, PROJECTS_SUBDIR);
+        this.registry = registry ?? new StoreRegistry(config, { repositories: repositoryManager });
     }
 
     // -------------------------------------------------------------------------
     // Private helpers
     // -------------------------------------------------------------------------
 
-    private loadIndex(): ProjectIndex {
-        try {
-            return readJsonFile<ProjectIndex>(this.indexPath);
-        } catch (err) {
-            if (err instanceof FileNotFoundError) {
-                return { ...DEFAULT_INDEX, Projects: [] };
-            }
-            throw err;
-        }
-    }
-
-    private saveIndex(index: ProjectIndex): void {
-        writeJsonFile(this.indexPath, index);
-    }
-
-    private projectFilePath(id: string): string {
-        return path.join(this.projectsDir, `${id}.json`);
-    }
-
+    /**
+     * Reads a project from its owning backend.
+     *
+     * @throws {StoreUnavailableError} If the project lives in an unavailable store.
+     */
     private loadProject(id: string): ProjectData | undefined {
-        try {
-            return readJsonFile<ProjectData>(this.projectFilePath(id));
-        } catch (err) {
-            if (err instanceof FileNotFoundError) {
-                return undefined;
-            }
-            throw err;
-        }
+        const located = this.requireLocatedBackend(id);
+        return located?.read(id);
     }
 
+    /**
+     * Resolves the backend owning a visible project.
+     *
+     * @param notFoundMessage  Message of the `NotFoundError` thrown for an
+     *                         unknown project; when omitted `undefined` is
+     *                         returned instead of throwing.
+     * @throws {StoreUnavailableError} If the project lives in an unavailable store.
+     */
+    private requireLocatedBackend(id: string, notFoundMessage: string): ProjectStoreBackend;
+    private requireLocatedBackend(id: string): ProjectStoreBackend | undefined;
+    private requireLocatedBackend(id: string, notFoundMessage?: string): ProjectStoreBackend | undefined {
+        const location = this.registry.locate(id);
+        if (location === undefined) {
+            if (notFoundMessage !== undefined) {
+                throw new NotFoundError(notFoundMessage);
+            }
+            return undefined;
+        }
+        if (location.kind === 'unavailable') {
+            throw this.unavailableError(id, location.storeId, location.rootPath, location.status);
+        }
+        return location.backend;
+    }
+
+    private unavailableError(projectId: string, storeId: string, rootPath: string, status: string): StoreUnavailableError {
+        return new StoreUnavailableError(
+            `Project "${projectId}" lives in store "${storeId}", which is unavailable at "${rootPath}" (status: ${status}).`,
+        );
+    }
+
+    /** Persists a project through its owning backend (and refreshes a folder store's snapshot). */
     private saveProject(data: ProjectData): void {
-        writeJsonFile(this.projectFilePath(data.Id), data);
+        const backend = this.registry.backendOf(data.Id);
+        if (backend === undefined) {
+            throw new NotFoundError(`Cannot save: project with ID "${data.Id}" does not exist.`);
+        }
+        this.withSnapshot(backend, () => backend.write(data));
+    }
+
+    /** Runs a write on a backend; for a folder store the last-known snapshot is refreshed afterwards. */
+    private withSnapshot(backend: ProjectStoreBackend, action: () => void): void {
+        if (backend.kind !== 'folder') {
+            action();
+            return;
+        }
+        const fingerprintBefore = this.registry.fingerprintOf(backend.storeId);
+        action();
+        this.registry.refreshSnapshot(backend.storeId, fingerprintBefore !== undefined ? { fingerprintBefore } : {});
+    }
+
+    /**
+     * Resolves a store for a write.
+     *
+     * @throws {NotFoundError} If the store does not exist.
+     * @throws {StoreUnavailableError} If the store cannot be read.
+     * @throws {StoreReadOnlyError} If the store is readable but not writable.
+     */
+    private requireWritableStore(storeId: string): ProjectStoreBackend {
+        const backend = this.registry.getBackend(storeId);
+        if (backend === undefined) {
+            throw new NotFoundError(`Store "${storeId}" does not exist.`);
+        }
+        const status = backend.describe();
+        if (status.writable) {
+            return backend;
+        }
+        if (isUnavailableStoreStatus(status.status)) {
+            throw new StoreUnavailableError(
+                `Store "${storeId}" is not available at "${status.rootPath}" (status: ${status.status}).`,
+            );
+        }
+        throw new StoreReadOnlyError(
+            `Store "${storeId}" is read-only (status: ${status.status}); it cannot take a write.`,
+        );
+    }
+
+    /**
+     * Fails when `id` cannot be used for a project, see {@link assertIdFree}.
+     * `lead` lets the callers keep their established message wording
+     * (e.g. `A project`, `Cannot rename: a project`).
+     */
+    private checkIdFree(id: string, lead: string): void {
+        const owner = this.registry.findIdOwner(id);
+        if (owner !== undefined) {
+            throw new Error(`${lead} with ID "${id}" already exists in store "${owner}".`);
+        }
+        const folder = path.join(this.config.projectsFolder, id);
+        if (fs.existsSync(folder)) {
+            throw new Error(
+                `Project ID "${id}" cannot be used: an orphaned workspace folder exists at ${folder}, ` +
+                `possibly from a disconnected store. Remove the folder or reconnect that store.`,
+            );
+        }
     }
 
     private now(): string {
@@ -88,17 +189,91 @@ export class ProjectManager {
     // -------------------------------------------------------------------------
 
     /**
-     * Returns all projects from the index.
+     * Returns all visible projects of all stores, each tagged with the ID of
+     * its owning store (`StoreId`). Projects of unavailable stores are absent.
      */
     list(): ProjectIndexEntry[] {
-        return this.loadIndex().Projects;
+        return this.registry.listAllProjects().entries;
     }
 
     /**
      * Reads and returns the full project data, or `undefined` if not found.
+     *
+     * @throws {StoreUnavailableError} If the project lives in an unavailable store.
      */
     getById(id: string): ProjectData | undefined {
         return this.loadProject(id);
+    }
+
+    /**
+     * Returns the ID of the store owning a project: `default` for a
+     * default-store project, the registered ID for a folder-store project.
+     * Also answers for a project whose store is currently unavailable.
+     *
+     * @throws {NotFoundError} If no store knows the project.
+     */
+    getStoreIdOf(projectId: string): string {
+        const location = this.registry.locate(projectId);
+        if (location === undefined) {
+            throw new NotFoundError(`Project with ID "${projectId}" does not exist.`);
+        }
+        return location.storeId;
+    }
+
+    /**
+     * Pre-check for callers that do irreversible filesystem work before the
+     * project write: verifies the owning store can take a write, without
+     * writing anything.
+     *
+     * @throws {NotFoundError} If the project does not exist.
+     * @throws {StoreUnavailableError} If the owning store is unavailable.
+     * @throws {StoreReadOnlyError} If the owning store is readable but not writable.
+     */
+    assertWritable(projectId: string): void {
+        const backend = this.requireLocatedBackend(projectId, `Project with ID "${projectId}" does not exist.`);
+        const status = backend.describe();
+        if (!status.writable) {
+            throw new StoreReadOnlyError(
+                `Project "${projectId}" lives in store "${backend.storeId}", which is read-only ` +
+                `(status: ${status.status}).`,
+            );
+        }
+    }
+
+    /**
+     * Lists the registered stores whose projects are currently invisible
+     * (status `unavailable` or `invalid-marker`). Lets cascading callers
+     * (e.g. global repository deletion) report which stores they could not
+     * check instead of silently ignoring them.
+     */
+    listUnavailableStores(): Array<{ storeId: string; rootPath: string; status: string }> {
+        return this.registry
+            .listStores()
+            .filter((store) => isUnavailableStoreStatus(store.status))
+            .map((store) => ({ storeId: store.storeId, rootPath: store.rootPath, status: store.status }));
+    }
+
+    /**
+     * Verifies that a project ID can be taken. Writes nothing and never
+     * touches the workspace folder.
+     *
+     * Fails when any store owns the ID (a visible project, or an unavailable
+     * registered store's last-known project), or when `{projectsFolder}/{id}`
+     * exists without a visible owner (an orphaned workspace folder, e.g. left
+     * by a disconnected store). Called by `create` and by `rename` for the
+     * target ID.
+     *
+     * @throws {Error} If the ID is not valid kebab-case, is owned, or its
+     *   workspace folder is orphaned.
+     */
+    assertIdFree(id: string): void {
+        if (!isValidKebabCase(id)) {
+            throw new Error(
+                `Invalid project ID "${id}": must be a valid kebab-case string ` +
+                `(lowercase alphanumeric segments separated by single hyphens).`
+            );
+        }
+        this.checkIdFree(id, 'A project');
     }
 
     /**
@@ -114,14 +289,23 @@ export class ProjectManager {
      * @throws {Error} If the explicit `id` is not valid kebab-case.
      * @throws {Error} If `name` produces an empty slug and no `id` was given.
      * @throws {Error} If any repository ID does not exist.
-     * @throws {Error} If a project with the resolved ID already exists.
+     * @throws {Error} If a project with the resolved ID already exists in any
+     *   store, or an orphaned workspace folder reserves it (see {@link assertIdFree}).
+     * @throws {NotFoundError} If `storeId` names an unknown store.
+     * @throws {StoreUnavailableError|StoreReadOnlyError} If the target store cannot take a write.
+     *
+     * @param storeId Target store; the default store when omitted.
      */
     create(
         name: string,
         repositoryIds: string[],
         description?: string,
         id?: string,
+        storeId?: string,
     ): ProjectData {
+        assertProjectName(name);
+        if (description !== undefined) assertProjectDescription(description);
+
         let resolvedId = id;
         if (resolvedId) {
             resolvedId = resolvedId.trim();
@@ -147,10 +331,8 @@ export class ProjectManager {
             }
         }
 
-        const index = this.loadIndex();
-        if (index.Projects.some((p) => p.Id === resolvedId)) {
-            throw new Error(`A project with ID "${resolvedId}" already exists.`);
-        }
+        const backend = this.requireWritableStore(storeId ?? DEFAULT_STORE_ID);
+        this.checkIdFree(resolvedId, 'A project');
 
         const timestamp = this.now();
         const project: ProjectData = {
@@ -170,15 +352,13 @@ export class ProjectManager {
             SchemaVersion: SCHEMA_VERSION,
         };
 
-        this.saveProject(project);
-        index.Projects.push({ Id: resolvedId, Name: name });
-        this.saveIndex(index);
+        this.withSnapshot(backend, () => backend.write(project));
         return project;
     }
 
     /**
      * Updates mutable project fields (`Name` and/or `Description`).
-     * Always updates `DateModified`. Keeps the index in sync when `Name` changes.
+     * Always updates `DateModified`. The backend keeps its index in sync when `Name` changes.
      *
      * @throws {Error} If no project with the given ID exists.
      */
@@ -188,7 +368,9 @@ export class ProjectManager {
             throw new NotFoundError(`Cannot update: project with ID "${id}" does not exist.`);
         }
 
+        if (changes.Description !== undefined) assertProjectDescription(changes.Description);
         if (changes.Name !== undefined) {
+            assertProjectName(changes.Name);
             project.Name = changes.Name;
         }
         if (changes.Description !== undefined) {
@@ -196,16 +378,6 @@ export class ProjectManager {
         }
         project.DateModified = this.now();
         this.saveProject(project);
-
-        if (changes.Name !== undefined) {
-            const index = this.loadIndex();
-            const entry = index.Projects.find((p) => p.Id === id);
-            if (entry) {
-                entry.Name = changes.Name;
-                this.saveIndex(index);
-            }
-        }
-
         return project;
     }
 
@@ -213,10 +385,10 @@ export class ProjectManager {
      * Renames a project by changing its ID.
      *
      * - Validates `newId` via `isValidKebabCase()` after trimming.
-     * - Updates the `Id` field inside the project data file.
-     * - Renames the project JSON file on disk (old file is deleted).
-     * - Updates the project index entry.
-     * - Updates `DateModified`.
+     * - Updates the `Id` field inside the project data and updates `DateModified`.
+     * - Re-keys the project in its owning store (the store never changes).
+     * - Rejects an ID owned by another store or reserved by an orphaned
+     *   workspace folder (see {@link assertIdFree}).
      *
      * @throws {Error} If `newId` is not valid kebab-case.
      * @throws {Error} If no project with `oldId` exists.
@@ -231,55 +403,34 @@ export class ProjectManager {
             );
         }
 
-        const project = this.loadProject(oldId);
+        const notFound = `Cannot rename: project with ID "${oldId}" does not exist.`;
+        const backend = this.requireLocatedBackend(oldId, notFound);
+        const project = backend.read(oldId);
         if (!project) {
-            throw new NotFoundError(`Cannot rename: project with ID "${oldId}" does not exist.`);
+            throw new NotFoundError(notFound);
         }
-
-        const index = this.loadIndex();
-        if (index.Projects.some((p) => p.Id === newId)) {
-            throw new Error(`Cannot rename: a project with ID "${newId}" already exists.`);
-        }
-
-        const oldFilePath = this.projectFilePath(oldId);
-        const newFilePath = this.projectFilePath(newId);
+        this.checkIdFree(newId, 'Cannot rename: a project');
 
         project.Id = newId;
         project.DateModified = this.now();
 
-        // Write the new file first so no data is lost if the subsequent
-        // delete or index write fails.
-        writeJsonFile(newFilePath, project);
-        fs.unlinkSync(oldFilePath);
-
-        const entry = index.Projects.find((p) => p.Id === oldId);
-        if (entry) {
-            entry.Id = newId;
-        }
-        this.saveIndex(index);
+        // The backend writes the new copy first so no data is lost if a later
+        // step fails, and carries the machine-local state to the new ID.
+        this.withSnapshot(backend, () => backend.rename(oldId, project));
 
         return project;
     }
 
     /**
-     * Removes a project from the index and deletes the project JSON file.
+     * Removes a project (and its machine-local state) from its owning store.
      *
-     * @throws {Error} If no project with the given ID exists in the index.
+     * @throws {NotFoundError} If no project with the given ID exists.
+     * @throws {StoreUnavailableError} If the project lives in an unavailable store.
+     * @throws {StoreReadOnlyError} If the owning store is not writable.
      */
     remove(id: string): void {
-        const index = this.loadIndex();
-        const entryIndex = index.Projects.findIndex((p) => p.Id === id);
-        if (entryIndex === -1) {
-            throw new NotFoundError(`Cannot remove: project with ID "${id}" does not exist.`);
-        }
-
-        const filePath = this.projectFilePath(id);
-        if (fs.existsSync(filePath)) {
-            fs.unlinkSync(filePath);
-        }
-
-        index.Projects.splice(entryIndex, 1);
-        this.saveIndex(index);
+        const backend = this.requireLocatedBackend(id, `Cannot remove: project with ID "${id}" does not exist.`);
+        this.withSnapshot(backend, () => backend.remove(id));
     }
 
     /**
@@ -333,9 +484,71 @@ export class ProjectManager {
         }
 
         project.Repositories.splice(idx, 1);
+        if (project.RepositoryRoles && hasOwnKey(project.RepositoryRoles, repositoryId)) {
+            delete project.RepositoryRoles[repositoryId];
+            this.pruneRoles(project);
+        }
         project.DateModified = this.now();
         this.saveProject(project);
         return project;
+    }
+
+    // -------------------------------------------------------------------------
+    // Repository roles
+    // -------------------------------------------------------------------------
+
+    /**
+     * Returns the project's repository roles as a map of repository ID to
+     * role text (empty object when none).
+     *
+     * @throws {NotFoundError} If the project does not exist.
+     */
+    getRepositoryRoles(projectId: string): Record<string, string> {
+        const project = this.loadProject(projectId);
+        if (!project) {
+            throw new NotFoundError(`Cannot get repository roles: project with ID "${projectId}" does not exist.`);
+        }
+        return { ...(project.RepositoryRoles ?? {}) };
+    }
+
+    /**
+     * Sets, replaces or (with empty text) clears the role of a repository.
+     * Text is validated via `validateRepositoryRole()`. Updates `DateModified`.
+     *
+     * @returns The stored role text, or `''` when the role was cleared.
+     * @throws {NotFoundError} If the project does not exist.
+     * @throws {Error} If the repository is not listed in the project, or the
+     *   text is invalid.
+     */
+    setRepositoryRole(projectId: string, repositoryId: string, text: string): string {
+        const project = this.loadProject(projectId);
+        if (!project) {
+            throw new NotFoundError(`Cannot set repository role: project with ID "${projectId}" does not exist.`);
+        }
+        if (!project.Repositories.includes(repositoryId)) {
+            throw new NotFoundError(`Repository "${repositoryId}" is not listed in project "${projectId}".`);
+        }
+
+        const role = validateRepositoryRole(text);
+        const roles: Record<string, string> = { ...(project.RepositoryRoles ?? {}) };
+        if (role === '') {
+            delete roles[repositoryId];
+        } else {
+            roles[repositoryId] = role;
+        }
+
+        project.RepositoryRoles = roles;
+        this.pruneRoles(project);
+        project.DateModified = this.now();
+        this.saveProject(project);
+        return role;
+    }
+
+    /** Drops an empty `RepositoryRoles` map so it is never persisted as `{}`. */
+    private pruneRoles(project: ProjectData): void {
+        if (project.RepositoryRoles && Object.keys(project.RepositoryRoles).length === 0) {
+            delete project.RepositoryRoles;
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -438,13 +651,140 @@ export class ProjectManager {
         return removed;
     }
 
+    // -------------------------------------------------------------------------
+    // Agent directives
+    // -------------------------------------------------------------------------
+
+    /**
+     * Resolves the directive list and its owner for a scope. Returns the
+     * project plus accessors so callers share one scope-resolution path.
+     *
+     * @throws {NotFoundError} If the project or workspace does not exist.
+     * @throws {Error} If a workspace scope has a blank `workspaceId`, or the
+     *   scope kind is unknown.
+     */
+    private resolveDirectiveScope(projectId: string, scope: DirectiveScope, action: string): {
+        project: ProjectData;
+        get: () => AgentDirective[];
+        set: (list: AgentDirective[], now: string) => void;
+    } {
+        const project = this.loadProject(projectId);
+        if (!project) {
+            throw new NotFoundError(`Cannot ${action}: project with ID "${projectId}" does not exist.`);
+        }
+        const kind = (scope as { kind?: unknown } | undefined)?.kind;
+        if (kind === 'project') {
+            return {
+                project,
+                get: () => project.Directives ?? [],
+                set: (list) => { project.Directives = list; },
+            };
+        }
+        if (kind === 'workspace') {
+            const workspaceId = (scope as { workspaceId?: unknown }).workspaceId;
+            if (typeof workspaceId !== 'string' || workspaceId.trim() === '') {
+                throw new Error('A workspace ID is required for a workspace-scoped directive.');
+            }
+            const ws = getOwn(project.Workspaces, workspaceId);
+            if (!ws) {
+                throw new NotFoundError(`Cannot ${action}: workspace "${workspaceId}" does not exist in project "${projectId}".`);
+            }
+            return {
+                project,
+                get: () => ws.Directives ?? [],
+                set: (list, now) => { ws.Directives = list; ws.DateModified = now; },
+            };
+        }
+        throw new Error('A directive scope is required: "project" or "workspace".');
+    }
+
+    /**
+     * Returns the directives of a scope (empty array when none).
+     *
+     * @throws {NotFoundError} If the project or workspace does not exist.
+     * @throws {Error} If the scope is invalid (e.g. blank workspace ID).
+     */
+    listDirectives(projectId: string, scope: DirectiveScope): AgentDirective[] {
+        return this.resolveDirectiveScope(projectId, scope, 'list directives').get();
+    }
+
+    /**
+     * Adds a directive to a scope. Input is validated via `validateDirectiveInput()`.
+     *
+     * @throws {NotFoundError} If the project or workspace does not exist.
+     * @throws {Error} If the scope or the input is invalid.
+     */
+    addDirective(projectId: string, scope: DirectiveScope, input: AgentDirectiveInput): AgentDirective {
+        const ctx = this.resolveDirectiveScope(projectId, scope, 'add directive');
+        const list = ctx.get();
+        const valid = validateDirectiveInput(input, list);
+        const now = this.now();
+        const directive: AgentDirective = { Id: randomUUID(), ...valid, DateModified: now };
+
+        ctx.set([...list, directive], now);
+        ctx.project.DateModified = now;
+        this.saveProject(ctx.project);
+        return directive;
+    }
+
+    /**
+     * Replaces the text of a directive.
+     *
+     * @throws {NotFoundError} If the project, workspace or directive does not exist.
+     * @throws {Error} If the scope or the input is invalid.
+     */
+    updateDirective(
+        projectId: string,
+        scope: DirectiveScope,
+        directiveId: string,
+        input: AgentDirectiveInput,
+    ): AgentDirective {
+        const ctx = this.resolveDirectiveScope(projectId, scope, 'update directive');
+        const list = ctx.get();
+        const idx = list.findIndex((d) => d.Id === directiveId);
+        if (idx === -1) {
+            throw new NotFoundError(`Directive "${directiveId}" does not exist in project "${projectId}".`);
+        }
+
+        const valid = validateDirectiveInput(input, list.filter((d) => d.Id !== directiveId));
+        const now = this.now();
+        const updated: AgentDirective = { Id: directiveId, ...valid, DateModified: now };
+
+        ctx.set(list.map((d, i) => (i === idx ? updated : d)), now);
+        ctx.project.DateModified = now;
+        this.saveProject(ctx.project);
+        return updated;
+    }
+
+    /**
+     * Removes a directive and returns it.
+     *
+     * @throws {NotFoundError} If the project, workspace or directive does not exist.
+     * @throws {Error} If the scope is invalid.
+     */
+    removeDirective(projectId: string, scope: DirectiveScope, directiveId: string): AgentDirective {
+        const ctx = this.resolveDirectiveScope(projectId, scope, 'remove directive');
+        const list = ctx.get();
+        const removed = list.find((d) => d.Id === directiveId);
+        if (!removed) {
+            throw new NotFoundError(`Directive "${directiveId}" does not exist in project "${projectId}".`);
+        }
+
+        const now = this.now();
+        ctx.set(list.filter((d) => d.Id !== directiveId), now);
+        ctx.project.DateModified = now;
+        this.saveProject(ctx.project);
+        return removed;
+    }
+
     /**
      * Updates the `LastActivity` timestamp on a project without touching
      * `DateModified`.
      *
-     * - Short-circuits (no disk write) when `value` already equals the stored
-     *   `LastActivity`.
-     * - Silently returns when the project ID does not exist (no error thrown).
+     * - Delegates to the owning backend's `writeLocalState`, which writes
+     *   nothing when `value` already equals the stored `LastActivity`.
+     * - Silently returns when the project ID does not exist or its store is
+     *   unavailable (polling must not fail).
      *
      * @param id    The project ID to update.
      * @param value An ISO 8601 timestamp string (e.g. `"2024-03-15T12:34:56.000Z"`).
@@ -456,15 +796,18 @@ export class ProjectManager {
      *   Use `getById()` if you need the full project data after the update.
      */
     updateLastActivity(id: string, value: string): void {
-        const project = this.loadProject(id);
-        if (!project) {
-            return;
+        try {
+            const backend = this.registry.backendOf(id);
+            if (backend === undefined) {
+                return;
+            }
+            backend.writeLocalState(id, { LastActivity: value });
+        } catch (err) {
+            if (err instanceof StoreUnavailableError) {
+                return;
+            }
+            throw err;
         }
-        if (project.LastActivity === value) {
-            return;
-        }
-        project.LastActivity = value;
-        this.saveProject(project);
     }
 
     // -------------------------------------------------------------------------
@@ -482,6 +825,9 @@ export class ProjectManager {
         const project = this.loadProject(projectId);
         if (!project) {
             throw new NotFoundError(`Cannot addWorkspace: project with ID "${projectId}" does not exist.`);
+        }
+        if (!isValidWorkspaceId(workspaceId)) {
+            throw new Error(`Cannot addWorkspace: invalid workspace ID "${workspaceId}".`);
         }
         project.Workspaces[workspaceId] = workspace;
         project.DateModified = this.now();
@@ -514,7 +860,7 @@ export class ProjectManager {
         if (!project) {
             throw new NotFoundError(`Cannot updateWorkspace: project with ID "${projectId}" does not exist.`);
         }
-        const ws = project.Workspaces[workspaceId];
+        const ws = getOwn(project.Workspaces, workspaceId);
         if (!ws) {
             throw new NotFoundError(`Cannot updateWorkspace: workspace "${workspaceId}" does not exist in project "${projectId}".`);
         }
@@ -529,7 +875,63 @@ export class ProjectManager {
         }
         project.DateModified = this.now();
         this.saveProject(project);
+        if (changes.Notes !== undefined) {
+            // A folder store keeps Notes machine-local: the shared write above
+            // ignored them, so they go to the overlay.
+            this.applyLocalNotes(projectId, { [workspaceId]: changes.Notes });
+        }
         return project;
+    }
+
+    /**
+     * Sets a workspace's Notes, the explicit Notes-only operation.
+     *
+     * - Folder-store project: writes only the machine-local overlay
+     *   (`writeLocalState`); no `DateModified` is bumped and `project.json`
+     *   stays byte-identical.
+     * - Default-store project: today's load-modify-save, bumping the workspace
+     *   and project `DateModified`.
+     *
+     * @returns The project including the new note.
+     * @throws {NotFoundError} If the project or the workspace does not exist.
+     * @throws {StoreUnavailableError} If the project lives in an unavailable store.
+     */
+    setWorkspaceNotes(projectId: string, workspaceId: string, notes: string): ProjectData {
+        const project = this.loadProject(projectId);
+        if (!project) {
+            throw new NotFoundError(`Cannot setWorkspaceNotes: project with ID "${projectId}" does not exist.`);
+        }
+        const ws = getOwn(project.Workspaces, workspaceId);
+        if (!ws) {
+            throw new NotFoundError(`Cannot setWorkspaceNotes: workspace "${workspaceId}" does not exist in project "${projectId}".`);
+        }
+        const backend = this.registry.backendOf(projectId);
+        if (backend === undefined) {
+            throw new NotFoundError(`Cannot setWorkspaceNotes: project with ID "${projectId}" does not exist.`);
+        }
+        ws.Notes = notes;
+        if (backend.kind === 'folder') {
+            backend.writeLocalState(projectId, { Notes: { [workspaceId]: notes } });
+            return project;
+        }
+        const now = this.now();
+        ws.DateModified = now;
+        project.DateModified = now;
+        this.saveProject(project);
+        return project;
+    }
+
+    /**
+     * Applies a Notes patch to the machine-local overlay when the project
+     * lives in a folder store; a default-store project keeps Notes inline in
+     * the record, so nothing extra is needed there.
+     */
+    private applyLocalNotes(projectId: string, notes: Record<string, string | null>): void {
+        const backend = this.registry.backendOf(projectId);
+        if (backend === undefined || backend.kind !== 'folder') {
+            return;
+        }
+        backend.writeLocalState(projectId, { Notes: notes });
     }
 
     /**
@@ -543,19 +945,24 @@ export class ProjectManager {
         if (!project) {
             throw new NotFoundError(`Cannot removeWorkspace: project with ID "${projectId}" does not exist.`);
         }
+        if (!hasOwnKey(project.Workspaces, workspaceId)) {
+            throw new NotFoundError(`Cannot removeWorkspace: workspace "${workspaceId}" does not exist in project "${projectId}".`);
+        }
         // eslint-disable-next-line @typescript-eslint/no-dynamic-delete
         delete project.Workspaces[workspaceId];
         project.DateModified = this.now();
         this.saveProject(project);
+        this.applyLocalNotes(projectId, { [workspaceId]: null });
         return project;
     }
 
     /**
      * Renames a workspace key in the Workspaces map, updates the entry's
      * `DateModified` to the supplied timestamp, and persists the project.
-     * No format or uniqueness validation is performed — WorkspaceManager is
-     * responsible for all business-rule checks before calling this method.
+     * Uniqueness checks stay with WorkspaceManager; the new ID's format is
+     * re-validated here so a direct caller cannot write an invalid key.
      *
+     * @throws {Error} If `newId` is not a valid workspace ID.
      * @throws {Error} If the project does not exist.
      */
     renameWorkspace(
@@ -564,11 +971,14 @@ export class ProjectManager {
         newId: string,
         dateModified: string,
     ): ProjectData {
+        if (!isValidWorkspaceId(newId)) {
+            throw new Error(`Cannot renameWorkspace: invalid workspace ID "${newId}".`);
+        }
         const project = this.loadProject(projectId);
         if (!project) {
             throw new NotFoundError(`Cannot renameWorkspace: project with ID "${projectId}" does not exist.`);
         }
-        const ws = project.Workspaces[oldId];
+        const ws = getOwn(project.Workspaces, oldId);
         if (!ws) {
             throw new NotFoundError(`Cannot renameWorkspace: workspace "${oldId}" does not exist in project "${projectId}".`);
         }
@@ -578,6 +988,117 @@ export class ProjectManager {
         delete project.Workspaces[oldId];
         project.DateModified = this.now();
         this.saveProject(project);
+        // Shared record first, then the overlay re-key in one patch. A failing
+        // overlay write propagates and leaves the note under the old key.
+        const rekey: Record<string, string | null> = { [oldId]: null };
+        if (typeof ws.Notes === 'string') {
+            rekey[newId] = ws.Notes;
+        }
+        this.applyLocalNotes(projectId, rekey);
         return project;
+    }
+
+    // -------------------------------------------------------------------------
+    // Moving between stores
+    // -------------------------------------------------------------------------
+
+    /**
+     * Moves a project to another store: copy, verify, then delete the source.
+     * Workspace folders and generated files are untouched; Notes and
+     * `LastActivity` follow the project.
+     *
+     * A failure after the copy leaves the project in both stores; calling
+     * `moveToStore` again with the same target resumes idempotently. A
+     * verification failure removes the partial target copy.
+     *
+     * @throws {NotFoundError} If the project or the target store does not exist.
+     * @throws {Error} If the project already lives in the target store.
+     * @throws {StoreUnavailableError|StoreReadOnlyError} If the target is not `ready`, or the source cannot be deleted from.
+     * @throws {StoreConflictError} If the target's alias map collides with a repository of the project.
+     */
+    moveToStore(projectId: string, targetStoreId: string): ProjectData {
+        const target = this.registry.getBackend(targetStoreId);
+        if (target === undefined) {
+            throw new NotFoundError(`Store "${targetStoreId}" does not exist.`);
+        }
+        const located = this.requireLocatedBackend(
+            projectId,
+            `Cannot move: project with ID "${projectId}" does not exist.`,
+        );
+
+        // An interrupted earlier move leaves the project in the source and the target.
+        let source = located;
+        if (source.storeId === targetStoreId) {
+            const other = this.registry.holdersOf(projectId).find((b) => b.storeId !== targetStoreId);
+            if (other === undefined) {
+                throw new Error(`Project "${projectId}" already lives in store "${targetStoreId}".`);
+            }
+            source = other;
+        }
+
+        const targetStatus = target.describe();
+        if (targetStatus.status !== 'ready') {
+            if (isUnavailableStoreStatus(targetStatus.status)) {
+                throw new StoreUnavailableError(
+                    `Store "${targetStoreId}" is not available at "${targetStatus.rootPath}" (status: ${targetStatus.status}).`,
+                );
+            }
+            throw new StoreReadOnlyError(
+                `Store "${targetStoreId}" is not ready (status: ${targetStatus.status}); it cannot receive a project.`,
+            );
+        }
+        if (!source.describe().writable) {
+            throw new StoreReadOnlyError(
+                `Project "${projectId}" lives in store "${source.storeId}", which is read-only; it cannot be moved out.`,
+            );
+        }
+
+        const data = source.read(projectId);
+        if (data === undefined) {
+            throw new NotFoundError(`Cannot move: project with ID "${projectId}" does not exist.`);
+        }
+        const localState = source.readLocalState(projectId);
+
+        // Copy. A folder target ignores machine-local fields in `write`, so the
+        // local state is applied explicitly; the default store keeps it inline.
+        // A collision throws from `write` before anything is written or deleted.
+        this.withSnapshot(target, () => {
+            target.write(data);
+            const patch: ProjectLocalStatePatch = { Notes: { ...localState.Notes } };
+            if (localState.LastActivity !== undefined) {
+                patch.LastActivity = localState.LastActivity;
+            }
+            target.writeLocalState(projectId, patch);
+        });
+
+        // Verify.
+        const copy = target.read(projectId);
+        const copyState = target.readLocalState(projectId);
+        const verified =
+            copy !== undefined &&
+            isDeepStrictEqual(ProjectManager.sharedView(copy), ProjectManager.sharedView(data)) &&
+            isDeepStrictEqual({ ...copyState.Notes }, { ...localState.Notes }) &&
+            copyState.LastActivity === localState.LastActivity;
+        if (!verified) {
+            this.withSnapshot(target, () => target.remove(projectId));
+            throw new Error(
+                `Cannot move project "${projectId}" to store "${targetStoreId}": the copy did not match the original. ` +
+                `The partial copy was removed and the project is unchanged.`,
+            );
+        }
+
+        // Delete the source.
+        this.withSnapshot(source, () => source.remove(projectId));
+        return copy;
+    }
+
+    /** A project without its machine-local fields, for comparing shared content. */
+    private static sharedView(project: ProjectData): unknown {
+        const view = JSON.parse(JSON.stringify(project)) as ProjectData;
+        delete view.LastActivity;
+        for (const ws of Object.values(view.Workspaces)) {
+            delete ws.Notes;
+        }
+        return view;
     }
 }

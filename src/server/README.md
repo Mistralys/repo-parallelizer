@@ -19,6 +19,7 @@ Built-in HTTP server providing a REST API and static file serving for the GUI. U
 | `router.ts` | HTTP request router with parameter extraction |
 | `staticServer.ts` | Static file serving for GUI assets |
 | `pollingManager.ts` | Periodic git status polling and caching |
+| `request-guard.ts` | `checkLocalRequest()` — Host/Origin/Content-Type cross-site protection applied before routing |
 | `requestUtils.ts` | JSON body parsing, response helpers |
 | `routes/` | REST API endpoint handlers (one file per resource domain) |
 | `routes/error-log.ts` | `GET /api/error-log`, `GET /api/error-log/:id`, `DELETE /api/error-log` |

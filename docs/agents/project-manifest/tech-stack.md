@@ -7,7 +7,7 @@
 | Runtime | Node.js >= 18 |
 | Language | TypeScript 5.4+ (strict mode) |
 | Target | ES2022 |
-| Module system | Node16 (ESM with `.js` extensions in imports) |
+| Module system | Node16 (emits CommonJS; `.js` extensions in relative imports) |
 | Module resolution | Node16 |
 
 ## Dependencies
@@ -57,12 +57,12 @@ The web GUI uses `color-mix()` (CSS Color Level 5) in `gui/public/css/styles.css
 The backend follows a strict layered architecture, bottom to top:
 
 1. **Storage** (`src/storage/`) — JSON file I/O primitives.
-2. **Models** (`src/models/`) — Stateless CRUD managers (Repository, Project, Workspace). Each re-reads from disk on every call.
+2. **Models** (`src/models/`) — Stateless CRUD managers (Repository, Project, Workspace). Each re-reads from disk on every call. Project store backends live in `src/models/store/` (store registry, default and folder backends, marker/project-file parser, local state).
 3. **Error Log** (`src/error-log/`) — Stateless, bounded error log manager (`ErrorLogManager`). Persists runtime faults and warnings to `error-log.json` with FIFO eviction at 500 entries.
 4. **Git** (`src/git/`) — Stateless functions wrapping Git CLI subprocess calls.
 5. **Orchestration** (`src/orchestration/`) — Composes models + git for high-level multi-step operations (clone, branch switch, workspace creation).
 6. **Server** (`src/server/`) — HTTP server with a custom `Router`, REST API route handlers, static file serving, and a `PollingManager` for periodic git status polling.
-7. **CLI** (`src/index.ts`, `src/cli/`) — Interactive menu plus non-interactive command groups (`custom-files`, `help`).
+7. **CLI** (`src/index.ts`, `src/cli/`) — Interactive menu plus non-interactive command groups (`custom-files`, `help`). The `custom-files`, `directives`, `repo-files`, `repo-roles`, `regenerate` and `storage` groups all run through one module-private `runCommandGroup({ help, createDeps, run, emptyArgsShowsHelp })` helper in `src/index.ts`, which owns the help-flag, empty-args, config-failure (two stderr lines, exit 1) and `process.exitCode` handling (never `process.exit()`); `regenerate` sets `emptyArgsShowsHelp` off because empty args mean "regenerate everything".
 
 ### Stateless Managers
 

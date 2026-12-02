@@ -1,4 +1,5 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { ConflictError, NotFoundError } from '../errors.js';
 
 const BODY_LIMIT = 1 * 1024 * 1024; // 1 MB
 
@@ -124,4 +125,54 @@ export function extractParams(
  */
 export function isPlainObject(value: unknown): value is Record<string, unknown> {
     return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Maps an error to an HTTP status: `NotFoundError` -> 404, any
+ * `ConflictError` -> 409, everything else -> `fallback`.
+ */
+export function errorStatus(err: unknown, fallback: number): number {
+    if (err instanceof NotFoundError) return 404;
+    if (err instanceof ConflictError) return 409;
+    return fallback;
+}
+
+/**
+ * Parses the JSON request body as an object. Sends a 400 and returns
+ * `undefined` when the body is missing, malformed or not a JSON object
+ * (array, scalar, `null`); callers return immediately on `undefined` and
+ * validate their own fields afterwards.
+ */
+export async function readObjectBody(
+    req: IncomingMessage,
+    res: ServerResponse,
+): Promise<Record<string, unknown> | undefined> {
+    let body: unknown;
+    try {
+        body = await parseJsonBody(req);
+    } catch (err) {
+        sendError(res, 400, err instanceof Error ? err.message : 'Invalid request body.');
+        return undefined;
+    }
+    if (!isPlainObject(body)) {
+        sendError(res, 400, 'Request body must be a JSON object.');
+        return undefined;
+    }
+    return body;
+}
+
+/** Reads a JSON object body with one required string field; sends a 400 and returns `undefined` otherwise. */
+export async function readStringField(
+    req: IncomingMessage,
+    res: ServerResponse,
+    field: string,
+): Promise<string | undefined> {
+    const body = await readObjectBody(req, res);
+    if (body === undefined) return undefined;
+    const value = body[field];
+    if (typeof value !== 'string') {
+        sendError(res, 400, `Missing required field: ${field} (string).`);
+        return undefined;
+    }
+    return value;
 }

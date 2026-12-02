@@ -4,6 +4,20 @@ All endpoints are served by the built-in HTTP server on `serverPort` (default `4
 
 ---
 
+## Request Guard (all endpoints)
+
+Every request, including static files, passes `checkLocalRequest()` (`src/server/request-guard.ts`) before routing:
+
+| Status | Condition |
+|---|---|
+| 403 | `Host` is not `127.0.0.1:{port}` or `localhost:{port}`. |
+| 403 | POST/PUT/DELETE/PATCH carries a foreign or `null` `Origin` header. |
+| 415 | POST/PUT/DELETE/PATCH without `Content-Type: application/json` (even without a body). |
+
+The GUI client always sends JSON, so it is unaffected; scripts calling the API must send the JSON content type.
+
+---
+
 ## Repositories
 
 | Method | Path | Success | Error Codes | Description |
@@ -161,9 +175,11 @@ Every handler maps errors thrown by the orchestrator onto HTTP status codes thro
 |---|---|
 | Body validation failure (checked before calling the orchestrator) | 400 |
 | `NotFoundError` (unknown repository ID) | 404 |
-| `PendingChangesError` / `SyncPreconditionError` / `MainFolderPreconditionError` | 409 |
+| `PendingChangesError` / `SyncPreconditionError` / `MainFolderPreconditionError` (all extend `ConflictError`; any `ConflictError` maps to 409 via `errorStatus()`) | 409 |
 | `RemoteOperationError` / `MainFolderGitError` | 502 — message is always credential-stripped |
 | anything else | 500 (generic message) |
+
+> **Store errors:** `StoreUnavailableError` and `StoreReadOnlyError` (both `ConflictError`) surface as 409 with the message as body, from any route. `Router.handle()` also answers an otherwise-unanswered handler failure: 404/409 carry the message, anything else gets the fixed `Internal server error.` body. `DELETE /api/projects/:id` maps `getById` and `remove` failures through `errorStatus()` (unknown ID stays 404); `DELETE /api/repositories/:id` maps a `StoreReadOnlyError` from the project cascade to 409.
 
 ### Request Body Validation
 
@@ -275,15 +291,41 @@ Repository-level custom files (Milestone 2) — small per-repository files such 
 
 ---
 
+## Project Stores (`/api/stores`)
+
+Project store lifecycle, review, repository aliases, materialize and store-wide regeneration (Milestone 2). Routes are thin adapters over `StoreOrchestrator` and `StoreMaterializeOrchestrator`; configuration persistence happens in the shared `StoreRegistry`, which holds the server's single resolved `configPath`. Error body is `{ error }`. Validation errors are 400, an unknown store 404, and any `Store*Error` (`ConflictError` family) 409 via `errorStatus()`.
+
+| Method | Path | Success | Error Codes | Description |
+|---|---|---|---|---|
+| `GET` | `/api/stores` | 200 | — | List all stores (built-in default store first) with status. |
+| `POST` | `/api/stores/preview` | 200 | 400 | Preview a folder as a store without registering it. Body: `{ path }`. |
+| `POST` | `/api/stores/create` | 201 | 400, 409 | Create and register a new folder store. Body: `{ path, id, name, description? }`. A duplicate `name` is accepted. |
+| `POST` | `/api/stores/connect` | 201 | 400, 409 | Connect an existing folder store. Body: `{ path, trustAcknowledged }`. Trust-gated, see below. |
+| `PUT` | `/api/stores/:id` | 200 | 400, 404, 409 | Edit a store. Body: any of `{ name?, description?, path?, trustAcknowledged? }` (at least one of name/description/path; empty `description` clears it; length/type validated, 400; `trustAcknowledged` must be a boolean, else 400). Re-pointing `path` to a different folder is trust-gated, see below and [data-flows.md 11b-bis. Store Re-point Trust Flow](data-flows.md#11b-bis-store-re-point-trust-flow-editstore). |
+| `DELETE` | `/api/stores/:id` | 200 | 404, 409 | Disconnect a store (registration only; the folder is left untouched). Response carries the vanished project IDs and the left-untouched notice. |
+| `GET` | `/api/stores/:id/aliases` | 200 | 404 | List repository aliases of the store. |
+| `PUT` | `/api/stores/:id/aliases/:storeRepositoryId` | 200 | 400, 404 | Map a store repository ID to a local repository. Body: `{ localId }` (string, else 400). |
+| `DELETE` | `/api/stores/:id/aliases/:storeRepositoryId` | 200 | 404 | Remove an alias. |
+| `POST` | `/api/stores/:id/refresh` | 200 | 404, 409 | Re-read the store from disk and report changes. |
+| `POST` | `/api/stores/:id/acknowledge` | 200 | 404, 409 | Acknowledge the store's current content as reviewed. |
+| `GET` | `/api/stores/:id/materialize` | 200 | 404, 409 | Materialize preview: classify each store project's repository references against local repositories. |
+| `POST` | `/api/stores/:id/materialize` | 200 | 400, 404, 409 | Apply materialize. Body: `{ resolutions? }`. The list is validated by `parseMaterializeResolutions`: an array whose every element is an object with string `storeRepositoryId`, `action` of `alias` or `create-as`, and string `localId`; otherwise 400 with the parser message (for example `resolutions[0].action must be one of: alias, create-as.`). Values are judged later by the orchestrator. |
+| `POST` | `/api/stores/:id/regenerate` | 200 | 404, 409 | Regenerate workspace artefacts of every project in the store. |
+
+**Trust gate:** the server has no authentication and binds to `127.0.0.1`, so `POST /api/stores/connect` enforces trust from request content. Without `trustAcknowledged: true` it answers 400 with `{ error, trustWarning, preview }` (`trustWarning` is `STORE_TRUST_WARNING`; `preview` is `null` when the folder cannot be previewed) and registers nothing. **Edit trust gate** (flow: [data-flows.md, 11b-bis. Store Re-point Trust Flow](data-flows.md#11b-bis-store-re-point-trust-flow-editstore)): `PUT /api/stores/:id` passes `trustAcknowledged` unchanged to `editStore` with no route pre-check. When the orchestrator throws `StoreTrustRequiredError` (a `path` that resolves to a different folder without `trustAcknowledged: true`), the route answers 400 with the same `{ error, trustWarning, preview }` shape as connect, where `preview` describes the new folder and is non-null; a `path` equal to the current one, or an edit of name/description only, needs no acknowledgement. Every other error keeps its `errorStatus` mapping. Success statuses: create and connect 201, everything else 200.
+
+> Materialize preview/apply and regenerate answer 409 (`StoreUnavailableError`) for an unavailable store (folder removed, invalid marker) and 404 for an unknown one, so a client can tell "nothing to do" from "store missing". The default store still answers empty rows. Malformed `resolutions` elements answer 400. The store preview (`POST /api/stores/preview`, and the `preview` in a trust-gate 400) lists custom files with an `autoExecuting` flag marking paths that can run code when a folder is opened (advisory, never a gate). Like every state-changing API route, these answer 403 for a foreign `Host` or `Origin` and 415 without `Content-Type: application/json` (see the request guard at the top of this document).
+
 ## Projects
 
 | Method | Path | Success | Error Codes | Description |
 |---|---|---|---|---|
-| `GET` | `/api/projects` | 200 | — | List all projects (index entries). |
-| `GET` | `/api/projects/:id` | 200 | 404 | Get full project data by ID. Response includes an optional `LastActivity?: string` field (ISO 8601) when the project has recorded git activity via the polling layer; absent on projects that have never been polled. |
-| `POST` | `/api/projects` | 201 | 400 | Create a new project. Body: `{ name, repositoryIds, description?, id? }`. |
+| `GET` | `/api/projects` | 200 | — | List all projects (index entries, each carrying `StoreId`). |
+| `GET` | `/api/projects/:id` | 200 | 404 | Get full project data by ID. Response includes a `StoreId` field (owning store, from `getStoreIdOf()`; not part of `ProjectData`) and includes an optional `LastActivity?: string` field (ISO 8601) when the project has recorded git activity via the polling layer; absent on projects that have never been polled. |
+| `POST` | `/api/projects` | 201 | 400 | Create a new project. Body: `{ name, repositoryIds, description?, id?, storeId? }`; `storeId` (non-empty string, else 400) selects the target store, default store otherwise. An orphaned workspace folder for the ID is rejected with 400 (also on rename). |
 | `PUT` | `/api/projects/:id` | 200 | 400, 404 | Update project metadata. Body: `{ Name?, Description? }`. 400 when body is not a valid JSON object or contains no recognized updatable fields. Best-effort regenerates every workspace's artefact set (see **Artefact Reconciliation** above). |
 | `PUT` | `/api/projects/:id/rename` | 200 | 400, 404 | Rename project (change ID). Body: `{ newId }`. Regenerates every workspace's `.code-workspace`/index-file artefact set under the new project ID and removes it under the old one (best-effort — see **Artefact reconciliation** below). |
+| `PUT` | `/api/projects/:id/store` | 200 | 400, 404, 409 | Move the project to another store without regenerating artefacts, via `StoreOrchestrator.moveProject` (writes the `move-project` audit entry). Body: `{ storeId }` (non-empty string). Response: project data plus `StoreId`. |
 | `DELETE` | `/api/projects/:id` | 204 | 404 | Delete project data record. Does not remove workspace folders or clone directories from disk. Best-effort removes each workspace's `.code-workspace`/index-file artefact set (see **Artefact reconciliation** below). |
 | `POST` | `/api/projects/:id/repositories` | 200 | 400, 404 | Add repository to project. Body: `{ repositoryId }`. Best-effort regenerates every workspace's artefact set so the new repository appears in each generated index (see **Artefact reconciliation** below). |
 | `DELETE` | `/api/projects/:id/repositories/:repoId` | 204 | 404, 500 | Unlink a repository from one project via `RepositoryOrchestrator.removeRepositoryFromProject()` (see **Repository unlink delegation** below) — deletes the repository's clone folder from every workspace under a two-layer path-traversal guard, updates the project's data record, and emits an `unlink-repository` audit entry, before best-effort regenerating every workspace's artefact set so the removed repository disappears from each generated index (see **Artefact reconciliation** below). 404 for an unknown project or a repository not listed on the project (checked before the orchestrator is called, no mutation in either case); 500 if the orchestrator's path guard rejects a clone path. |
@@ -291,6 +333,13 @@ Repository-level custom files (Milestone 2) — small per-repository files such 
 | `POST` | `/api/projects/:id/custom-files` | 201 | 400, 404 | Create a custom file. Body (camelCase): `{ label, fileName, content, directory?, description?, listInAgents? }`. Returns the created `CustomFile`. |
 | `PUT` | `/api/projects/:id/custom-files/:fileId` | 200 | 400, 404 | Replace a custom file's editable fields (same body as `POST`). If `directory` or `fileName` changed, the old on-disk copies are removed from every workspace first. |
 | `DELETE` | `/api/projects/:id/custom-files/:fileId` | 204 | 404 | Delete the definition and its copies in every workspace (empty directories are pruned). |
+| `GET` | `/api/projects/:id/directives` | 200 | 404 | List the project-wide agent directives (array of stored directive records, PascalCase; empty when none). |
+| `POST` | `/api/projects/:id/directives` | 201 | 400, 404 | Add a project-wide directive. Body (camelCase): `{ text }`. Returns the created directive. Best-effort `refreshProjectIndexes(projectId)`. |
+| `PUT` | `/api/projects/:id/directives/:directiveId` | 200 | 400, 404 | Replace a directive's text. Body: `{ text }`. Returns the updated directive. Best-effort `refreshProjectIndexes(projectId)`. |
+| `DELETE` | `/api/projects/:id/directives/:directiveId` | 204 | 400, 404 | Delete a directive. 404 for an unknown project or directive. Best-effort `refreshProjectIndexes(projectId)` after a successful delete only. |
+| `PUT` | `/api/projects/:id/repositories/:repoId/role` | 200 | 400, 404 | Set or clear the repository's "Role / relations" text for this project. Body: `{ role }` (empty string clears). Response: `{ role }` (the stored text, empty when cleared). 404 for an unknown project or a repository not listed on it. Best-effort `refreshProjectIndexes(projectId)`. |
+
+**Directives and roles (validation and regeneration):** directive routes call `ProjectManager` with project scope (`{ kind: 'project' }`); validation is the manager's (single paragraph, length and count limits, case-insensitive uniqueness, no generated-marker text — see `constraints.md`), so a violation is a 400, and a `NotFoundError` is a 404. A missing or non-string `text`/`role` field is a 400. Project-scope mutations refresh every workspace's index files via `refreshProjectIndexes()` (index-only; no `.code-workspace`, custom files or repository-info sync) because project directives and roles appear in every workspace's `AGENTS.md`/`README.md`. The refresh is best-effort: a failure is logged as a `warning` (Source: `'workspace-index'`) and never changes the response. `GET /api/projects/:id` returns `Directives` and `RepositoryRoles` as part of `ProjectData` (absent on legacy records).
 
 **Custom-file validation (400):** `label` and `fileName` required; `fileName` has no path separators; `directory` is relative to the workspace root (no leading `/`, drive letter, `.`/`..`/empty segments, characters `< > : " | ? *`, Windows-reserved names); the path must not be `README.md`/`AGENTS.md`/`CLAUDE.md` at the root, must not sit in a repository folder, and must be unique (case-insensitive) among the project's custom files; content is UTF-8 text without NUL, max 256 KB. Every mutation then syncs all workspaces through the artefact choke-point (best-effort: a failure is logged as a `warning` and does not change the response).
 
@@ -302,6 +351,8 @@ Unlike the other lifecycle routes in this table, this route does not call `Works
 
 The project/workspace lifecycle routes above (rename/delete a project, link a repository, and the workspace rename/delete routes below), the three metadata-edit `PUT` routes (`PUT /api/repositories/:id`, `PUT /api/projects/:id`, `PUT /api/projects/:id/workspaces/:wid`), and `PUT /api/repositories/:id`'s repository-level fan-out each call the `WorkspaceArtifactsOrchestrator` choke-point (see `api-surface.md`) once their primary data-layer mutation succeeds, so the `.code-workspace` file and the three generated index files stay consistent with what the API just did — an edited description or note is reflected without a manual regenerate step. This call is **best-effort and never changes the route's response**: on failure it appends an `ErrorLogManager` entry with `Severity: 'warning'`, `Source: 'workspace-index'`, and the handler still returns its normal success status/body. None of these routes gain clone-folder deletion, on-disk folder renaming, or cloning — only `.code-workspace`/index-file reconciliation. (The repository-unlink route above is the one exception: it delegates to `RepositoryOrchestrator`, which does perform clone-folder deletion — see **Repository Unlink Delegation** above.) A stale or missing artefact left behind by a failed reconciliation call surfaces later as a `workspace-file-missing`/`workspace-index-missing` health issue (see **Health Issue Types** below), fixable via `POST .../regenerate-workspace-file`.
 
+**Sibling Refresh:** the workspace create, rename and delete routes additionally call `WorkspaceArtifactsOrchestrator.refreshProjectIndexes(projectId)` once, after their artefact calls (even if those threw) and before responding, so the `## Workspaces` table in every sibling's `AGENTS.md` stays current. Like reconciliation it is best-effort and never changes the 201/200/204 response: a thrown error or a `failed` entry is appended to `ErrorLogManager` as a `warning` with `Source: 'workspace-index'` and `Operation: 'refresh-siblings'`. See `data-flows.md` §5.
+
 ---
 
 ## Workspaces
@@ -310,13 +361,19 @@ The project/workspace lifecycle routes above (rename/delete a project, link a re
 |---|---|---|---|---|
 | `GET` | `/api/projects/:id/workspaces` | 200 | 404 | List workspaces in a project. Response includes `Initialized` boolean and `FolderPath` string. |
 | `GET` | `/api/projects/:id/workspaces/:wid` | 200 | 404 | Get a single workspace. Response includes `Initialized` boolean and `FolderPath` string. |
-| `POST` | `/api/projects/:id/workspaces` | 201 | 400, 404 | Create workspace. Body: `{ workspaceId, description? }`. |
+| `POST` | `/api/projects/:id/workspaces` | 201 | 400, 404 | Create workspace. Body: `{ workspaceId, description? }`. After the record is created, best-effort refreshes the sibling workspaces' index files (see **Sibling Refresh** below). |
 | `PUT` | `/api/projects/:id/workspaces/:wid` | 200 | 400, 404 | Update workspace description and/or notes. Body: `{ description?, notes? }` — at least one field required. 400 if neither field is present or body is not a valid JSON object. Response includes a `Notes` field on the returned `WorkspaceInfo`. Best-effort regenerates the workspace's artefact set (see **Artefact Reconciliation** above). |
-| `PUT` | `/api/projects/:id/workspaces/:wid/rename` | 200 | 400, 404 | Rename workspace. Body: `{ newId }`. Regenerates the artefact set under the new workspace ID and removes it under the old one (best-effort — see **Artefact Reconciliation** above). |
-| `DELETE` | `/api/projects/:id/workspaces/:wid` | 204 | 400, 404 | Delete workspace. 400 when attempting to delete the STABLE workspace (checked before any artefact reconciliation runs). 404 when the project or workspace is not found. Best-effort removes the workspace's `.code-workspace`/index-file artefact set (see **Artefact Reconciliation** above); does not remove clone directories. |
+| `PUT` | `/api/projects/:id/workspaces/:wid/rename` | 200 | 400, 404 | Rename workspace. Body: `{ newId }`. Regenerates the artefact set under the new workspace ID and removes it under the old one (best-effort — see **Artefact Reconciliation** above), then best-effort refreshes the other workspaces' index files so their sibling tables list the new ID and not the old (see **Sibling Refresh** below). |
+| `DELETE` | `/api/projects/:id/workspaces/:wid` | 204 | 400, 404 | Delete workspace. 400 when attempting to delete the STABLE workspace (checked before any artefact reconciliation runs). 404 when the project or workspace is not found. Best-effort removes the workspace's `.code-workspace`/index-file artefact set (see **Artefact Reconciliation** above); does not remove clone directories. After a successful removal, best-effort refreshes the remaining workspaces' index files (see **Sibling Refresh** below); a 404 triggers no refresh. |
+| `GET` | `/api/projects/:id/workspaces/:wid/directives` | 200 | 400, 404 | List the directives of this workspace only (array, PascalCase; empty when none). |
+| `POST` | `/api/projects/:id/workspaces/:wid/directives` | 201 | 400, 404 | Add a workspace directive. Body: `{ text }`. Returns the created directive. Best-effort `regenerateWorkspace(projectId, wid)`. |
+| `PUT` | `/api/projects/:id/workspaces/:wid/directives/:directiveId` | 200 | 400, 404 | Replace a workspace directive's text. Body: `{ text }`. Best-effort `regenerateWorkspace(projectId, wid)`. |
+| `DELETE` | `/api/projects/:id/workspaces/:wid/directives/:directiveId` | 204 | 400, 404 | Delete a workspace directive. Best-effort `regenerateWorkspace(projectId, wid)` after a successful delete only. |
 | `POST` | `/api/projects/:id/workspaces/:wid/setup` | 200 | 404, 500 | Initialize workspace on disk (clone repos, generate .code-workspace file). 404 when the project or workspace is not found. 500 on orchestrator failure. |
 | `POST` | `/api/projects/:id/workspaces/:wid/regenerate-workspace-file` | 200 | 400, 404, 500 | Regenerate the workspace's full artefact set — the `.code-workspace` file and the three generated index files (`README.md`, `AGENTS.md`, `CLAUDE.md`) — from the current repository list, without cloning. Calls `WorkspaceArtifactsOrchestrator.regenerateWorkspace()` (see `api-surface.md`). Workspace folder must already exist on disk (400 if absent). Body: none. Response: `{ success: true }`. The path is unchanged from its original `.code-workspace`-only behaviour, to preserve the existing `api.js` client method and health `fixAction` contract. |
 | `GET` | `/api/projects/:id/workspaces/:wid/health` | 200 | 404 | Fetch the health report for a workspace. Returns `{ healthy: boolean, issues: Array<{ type: string, severity: string, message: string, fixAction: string, repositoryId?: string }> }`. Uninitialized workspaces return `{ healthy: true, issues: [] }`. 404 if project or workspace ID is unknown. See **Health Issue Types** below. |
+
+**Workspace directives:** the manager is called with workspace scope carrying the route's `:wid` (`{ kind: 'workspace', workspaceId }`), and an unknown workspace is a 404. Unlike project directives, a mutation regenerates only that workspace (`regenerateWorkspace()`), since the rules render only in its own `AGENTS.md`. Regeneration is best-effort (logged `warning`, Source `'workspace-index'`; never changes the response).
 
 ### Health Issue Types
 

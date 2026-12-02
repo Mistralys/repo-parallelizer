@@ -51,6 +51,38 @@ These limits are enforced both at the API boundary (`PUT /api/config/credentials
 
 The in-memory `GitCredentialEntry[]` returned by `parseGitCredentials()` therefore always contains normalized (trimmed) values for all fields in both formats. The API route handler also produces and stores clean (trimmed) values, ensuring consistency between programmatically created credentials and those loaded from a manually edited `config.json`.
 
+### Description Rule (repositories and stores)
+
+Repository and store descriptions share one rule, `normalizeDescription()` in `src/utils/description.ts`: trimmed, capped at 500 characters (`MAX_REPOSITORY_DESCRIPTION_LENGTH` / `MAX_STORE_DESCRIPTION_LENGTH`), empty means absent, non-string rejected. Do not re-implement it per entity. Duplicate descriptions/store names are allowed.
+
+### Project and Workspace Length Caps
+
+Project and workspace free text is capped in `src/config/config.constants.ts`: `MAX_PROJECT_NAME_LENGTH` (200), `MAX_PROJECT_DESCRIPTION_LENGTH` (2000), `MAX_WORKSPACE_DESCRIPTION_LENGTH` (2000); a store holds at most `STORE_MAX_PROJECTS` (1000, `store-project-file.ts`) projects. Caps are enforced at every write entry (`ProjectManager.create/update`, `WorkspaceManager.create/update`), in `serialiseProject()` and in the store parser, so a project cannot be created locally and then vanish after a move into a store. Writes use `assertMaxLength()` (length only, **no trimming**) rather than `normalizeDescription()`, because trimming would change persisted bytes; accepted values are stored untrimmed. A project `Name` blank after trimming is rejected. Default-store data is not re-validated on read. A store marker `Name` whose trimmed length is 0 is invalid.
+
+### Folder Store Write Funnel
+
+All mutations of a folder store tree go through `FolderProjectStore`'s `write()`, `remove()`, `rename()` and `writeMarker()` — never write under `.workspace/` directly. The funnel is the single place where store-tree writes happen. The `locations` (`storageFolder`/`projectsFolder`) constructor argument is required, so the store-root overlap (`path-conflict`) check cannot be skipped; every construction (registry, orchestrator, tests) passes it. Hostile-content tests build store directories by hand, not through the serialiser.
+
+**Accepted risk (L-6) — check-to-use race.** Symlink and path checks on a store tree (for example the `.workspace` folder and marker file checks) run before the read or write that uses the path, so a local attacker could swap a path component in between. This is accepted: an attacker with write access to the store folder already controls its content, and Node has no portable `openat`/`O_NOFOLLOW` per path component to close the window. Revisit this when Node offers a portable no-follow open, or a second writer of the store tree is added outside `FolderProjectStore`: the write funnel above is the single place a hardened open could be added.
+
+### Store Registrations (`config.json` `stores`)
+
+`parseStores()` validates the machine-local `stores` list: kebab-case `id` that is not the reserved `default` and unique; non-empty `path` unique after `path.resolve()` only (no realpath or case-folding, so symlinked or case-variant duplicates are not detected at parse time; connect-time code should add a realpath check); a legacy `git` key on an entry is ignored on load (unknown keys are dropped, not rejected, so an existing `config.json` still loads) and disappears from `config.json` on the next write.
+
+### Store Connect Flow and Path Input
+
+`StoreOrchestrator.connectStore()` is the server-side trust gate: without `trustAcknowledged === true` it throws a plain `Error` (map to HTTP 400); ID/path conflicts throw `StoreConflictError` (409); default-store edit/disconnect throws `StoreReadOnlyError`. The orchestrator does not check that store paths are absolute — the route layer (WP-019) must reject relative paths and non-boolean `trustAcknowledged` values before calling it. Audit entries use `Source: 'store-audit'`.
+
+**Re-point requires trust.** `editStore({ path })` that resolves to a different folder throws `StoreTrustRequiredError` unless `trustAcknowledged === true` (strict), enforced in the orchestrator before any write, because a re-point imports content like a connect. Callers that do not forward the flag fail closed. **Refusals are signalled only by `StoreTrustRequiredError` and never pre-checked:** REST (`PUT /api/stores/:id`) and the CLI (`storage edit --path`, which needs `--trust`) pass `trustAcknowledged` through unchanged and translate the typed error into their own output; neither compares paths itself, because only the orchestrator knows whether a path is a real re-point (an unchanged `path` succeeds without trust). **Auto-executing paths are flagged, not rejected:** `isAutoExecutingConfigPath()` / `AUTO_EXECUTING_CONFIG_PATHS` (`store-trust.ts`) mark preview custom files such as `.vscode/tasks.json` or `.mcp.json` with `autoExecuting`; the list is a heuristic aid, not a security boundary, and the trust warning plus acknowledgement remain the gate. `moveProject` is audited as `move-project`, keyed to the target store with the source store in the details.
+
+### CLI Store Registries and `PARALIZER_CONFIG_PATH`
+
+Every CLI group obtains its collaborators from the shared graph in `src/cli/store-services.ts`: `createCoreServices()` (config loaded once; `StoreRegistry` built with `configPath: getConfigPath()`, so `PARALIZER_CONFIG_PATH` is honoured; managers, error log, artefact orchestrator) for all groups, and `createStoreServices()` (the core graph plus the two store orchestrators) for `storage` and `regenerate`. Do not construct a `ProjectManager` or `StoreRegistry` separately in a CLI group; take it from `createCoreServices()`. Constructors in this graph must stay side-effect free (the only I/O is `loadConfig()`). `storage connect`/`review` (`--trust`) and `disconnect` (`--yes`) print the preview/notice and exit `1` without the flag; the preview echoes untrusted store content, which reaches the terminal only through the escaping sink described in "Storage CLI Output Sink (terminal-safe)" below. `storage materialize` and `regenerate --store` exit non-zero with the same message when the store is unavailable.
+
+### Storage CLI Output Sink (terminal-safe)
+
+**Every CLI group that prints store-sourced text must wrap its injected writers with `terminalSafeWriters()` (`src/cli/terminal-safe-io.ts`) once before dispatch; do not copy the sanitising closures into the group.** `runStorageCommand` is the reference use: `out` and `err` go through `toTerminalSafe()` (`src/utils/terminal-text.ts`, which also escapes the Unicode line/paragraph separators U+2028/U+2029 and the strong bidi controls U+202A-202E and U+2066-2069 as `\uNNNN`; LRM/RLM/ALM are left alone), and `writeJson` goes through `toJsonTerminalSafe()`. `writeContent` is verbatim only when the options carry an explicit `stdoutIsTerminal: false` (absent means terminal, the safe default). Handlers receive that wrapped `StorageIo` (a type alias over the remaining deps plus `SafeCliWriters`), never the raw `StorageCliDeps`, and the top-level `catch` writes through the wrapped `err`. New output lines in `src/cli/storage.ts` must write through `deps.out`/`deps.err`, and JSON output through `deps.writeJson` (lossless: it parses to the identical value). Formatters stay pure. LF is kept on purpose, as an accepted limit: the sink receives joined multi-line text, and an unescaped LF can only split a line because CR and ESC are escaped. `runCustomFilesCommand` and `runRepoFilesCommand` follow the same pattern (handlers typed as the deps plus `SafeCliWriters`). Their deps carry a required `stdoutIsTerminal: boolean` (default factories: `process.stdout.isTTY === true`), which they pass to `terminalSafeWriters()`: `show` content goes through `writeContent` (byte-exact when redirected, so `show ... > /tmp/deploy.sh` stays a faithful export; escaped on a terminal), `show --json` and `list --json` through `writeJson`, and every other line through the escaping `out`/`err`. `directives`, `repo-roles` and `regenerate` wrap their deps the same way (no `stdoutIsTerminal`, since they print no raw content): store-sourced text (directive text, repository and project/workspace IDs, role text, error messages) is escaped and their `--json` output goes through `writeJson`. `src/cli/docs.ts` and the interactive TUI do not use deps-based writers and are out of scope.
+
 ### Host/Credential Coherence (`PUT /api/repositories/:id/credential`)
 
 When assigning a credential to a repository, the API validates that `credential.host` matches the hostname extracted from the repository's URL via `extractHost()`. If they do not match, the request is rejected with HTTP 400 and a descriptive error message indicating both the credential's host and the repository URL's host. This guard prevents silent credential misrouting. The check is skipped when:
@@ -114,6 +146,38 @@ The `SchemaVersion` field on `BaseStore` tracks structural changes to persisted 
 - **Agent pointer, not docs:** the generated workspace `AGENTS.md` carries a short "Paralizer CLI" section (installation path + `paralizer help`). Command documentation lives only in `CUSTOM_FILES_HELP` / `printUsage()`; do not duplicate it into generated files.
 - Adding `CustomFiles` was an optional-field addition: no `SCHEMA_VERSION` bump.
 
+## Generated-Marker Safety
+
+- Any user-supplied text embedded in a generated file (`README.md` / `AGENTS.md` / `CLAUDE.md`) must pass through `neutraliseGeneratedMarkers()` (`src/utils/single-paragraph-text.ts`). `mergeGeneratedContent()` truncates at the first end marker, so marker text inside a value would corrupt the regenerated region and hand-written text after it.
+- Table cells go through `escapeMarkdownCell()`, which applies the neutraliser plus `collapseToSingleLine()`. Do not re-implement the marker rule in a model or validator; import the shared utility (models must not import from the orchestration layer).
+- `GENERATED_BEGIN_MARKER` and `GENERATED_END_MARKER` must both contain `GENERATED_MARKER_TOKEN`.
+- Free text that must render as one list item (e.g. agent directives) is validated with `normaliseSingleParagraph()`, which rejects marker text instead of neutralising it.
+
+## Agent Directives
+
+- Directives live in the data model (`ProjectData.Directives` project-wide, `ProjectWorkspace.Directives` per workspace) and are accessed only through `ProjectManager`'s `listDirectives`/`addDirective`/`updateDirective`/`removeDirective` — never edit them in the generated region, which is overwritten.
+- **Explicit scope, no default.** Every directive method requires a `DirectiveScope`; a missing/unknown kind or blank `workspaceId` is a validation error, so an undefined route parameter can never silently edit project-wide rules.
+- A directive is one paragraph: newlines collapse to spaces, max `DIRECTIVE_MAX_LENGTH` (1000) characters, at most `DIRECTIVES_MAX_COUNT` (50) per scope, unique case-insensitively within its scope, and free of generated-marker text (rejected via `normaliseSingleParagraph()`, not neutralised).
+- Workspace lookups must use `hasOwnKey()`/`getOwn()` from `src/utils/own-property.ts`; a bare `project.Workspaces[id]` or an `in` check resolves inherited keys (`__proto__`, `constructor`, `toString`) and allows `Object.prototype` pollution.
+
+> **Resolved:** every workspace-map lookup in `ProjectManager` and `WorkspaceManager` now goes through the own-property helpers (previously only `resolveDirectiveScope()` was guarded). Inherited IDs throw `NotFoundError` (`getById` returns `undefined`), and `addWorkspace()` rejects IDs failing `isValidWorkspaceId()` with a plain `Error` before assignment. New code that looks up a record by an untrusted string key must use the helpers, not an inline expression.
+- Renderers must escape directive text on output (it is user-controlled). `workspace-index.ts` does this with `sanitiseListText()` (marker neutralisation + single-line collapse); user rules render as bullets in the one flat `## Agent Directives` list (project rules, then workspace rules, after the fixed bullets) — never under separate scope headings. A directive that sanitises to empty is treated as absent.
+- Adding `Directives` was an optional-field addition: no `SCHEMA_VERSION` bump.
+
+## Repository Roles
+
+- A repository's "Role / relations" text lives per project (`ProjectData.RepositoryRoles`, keyed by repository ID), never on the global `Repository` or in `.workspace/info.json` — that would leak one project's relations into every project and change the sync payload/hash contract.
+- Access only through `ProjectManager.setRepositoryRole()`/`getRepositoryRoles()`. The text is one paragraph, max `REPOSITORY_ROLE_MAX_LENGTH` (500) characters, free of generated-marker text (`validateRepositoryRole()`); empty text clears the role. The repository must be listed on the project.
+- Optional and removed with the repository (`removeRepository()`). Repository IDs are immutable keys. Adding `RepositoryRoles` was an optional-field addition: no `SCHEMA_VERSION` bump.
+- Renderers must escape role text on output (it is user-controlled). The `Role / relations` column goes through `escapeMarkdownCell()` (pipes escaped, newlines collapsed, markers neutralised) and is rendered only when at least one repository has a non-empty role. `buildIndexContext()` reads roles with an own-property check.
+
+## Store Local State (Milestone 2)
+
+- Machine-local folder-store data (Activity, Notes, aliases, snapshot, reviewed fingerprint) lives only in `{storageFolder}/stores-state/{storeId}.json`, one file per store, never inside the store tree. Access it only through `StoreLocalState`.
+- Every write is an atomic read-modify-write (`writeJsonFileAtomic`); no-op mutations write nothing.
+- Reads never write. An unreadable file (parse failure, non-object, wrong/missing `SchemaVersion`) is quarantined to `{storeId}.json.corrupt-{timestamp}` by the next write, never overwritten or migrated, so routine Activity writes cannot destroy the only copy of Notes.
+- Never delete a store's state file on disconnect/unregister. Use `hasOwnKey`/`getOwn` for map access (prototype-free dicts).
+
 ## Repository Custom Files (Milestone 2)
 
 Conventions for the repository-level counterpart to project custom files (`src/models/repository/repository-file.ts`, `repository-file.manager.ts`, `src/orchestration/repository-files.ts`). See `data-flows.md` §11 for the storage layout and `api-surface.md` for the model/manager/orchestration signatures.
@@ -174,6 +238,10 @@ The `gui/public/css/vendor/` directory contains CSS files copied from `node_modu
 
 `parseJsonBody()` enforces a **1 MB** request body size limit.
 
+### Object Body Parsing Convention
+
+A route that reads a JSON object body must call `readObjectBody(req, res)` from `src/server/requestUtils.ts` and return immediately when it yields `undefined` (the helper has already sent the 400). Do not write an inline `parseJsonBody()` + `isPlainObject()` pair. Validate individual fields after the helper returns, keeping the route's own 400 messages; use `readStringField()` for the one-required-string-field case. `isPlainObject()` remains for validating nested values, not the body itself.
+
 ## Timeout Constants
 
 | Constant | Value | Used By |
@@ -219,3 +287,18 @@ QA work packages that follow implementation WPs should cross-check type signatur
 > **Resolved:** `repository-main-folder.ts`'s `createManagedClone()` destination guard previously used only `fs.existsSync()`, not the two-layer lexical+realpath guard its own `removeManagedClone()` used. Both functions now share one private `guardedManagedFolderDestination()` helper (the strict-descendant lexical check plus `escapesRootViaRealpath()`, moved out of `removeManagedClone()` unchanged); `createManagedClone()` throws `MainFolderPreconditionError` on refusal before ever reaching git, and `removeManagedClone()` keeps its pre-existing `false`-on-refusal behaviour. See `api-surface.md` and `data-flows.md` §16 for the `ensureRootExists` mechanism this extraction also required.
 
 > **Resolved:** `RepositoryOrchestrator.removeRepositoryFromProject()`'s clone-path containment check now uses a two-layer guard — a strict-descendant lexical check (rejecting equality with `projectsFolder` itself, unlike the equality-permitting `isLexicallyContained()` used by the writer path) followed by a realpath symlink-escape check (`escapesRootViaRealpath()`, from the shared `src/utils/path-guard.ts` module) that catches a planted symlink a lexical check alone cannot see through. Both `removeRepositoryFromProject()` and `deleteRepositoryGlobally()` now also emit `Severity: 'audit'` entries via the injected `errorLogManager` (`Operation: 'unlink-repository'` per affected project, `Operation: 'delete-repository-global'` as a cascade summary carrying every affected project ID in `Details`), closing the OWASP A09 audit-trail gap on the system's most destructive operation. See `api-surface.md` for signatures.
+
+### Local API cross-site guard
+
+`src/server/request-guard.ts` (`checkLocalRequest`) runs for every request before static serving and routing: `Host` must be `127.0.0.1:{port}`/`localhost:{port}` (403), state-changing methods with a foreign/`null` `Origin` are rejected (403) and must send `Content-Type: application/json` (415). Test clients that hit the real server must send the JSON content type on POST/PUT/DELETE, even without a body.
+
+### Local API trust model
+
+Decision (2026-12-02): the local API has **no per-session token**; the cross-site guard above is the whole defence. Reasons:
+
+1. The server binds to `127.0.0.1` only, so it is not reachable from other machines.
+2. The Host/Origin/Content-Type guard blocks browser-borne requests (DNS rebinding, cross-site form posts and `fetch`).
+3. A process running as the same OS user can read any token (config, process memory, the SPA itself), so a token adds no protection against it.
+4. The CLI does not use HTTP: it calls the services in-process, so a token would protect nothing it does.
+
+The remaining case, other OS users on a shared machine reaching the loopback port, is an unsupported deployment. **Revisit trigger:** binding to a non-loopback interface, or supporting multi-user machines. See `curation-log.md` for the standing decision.

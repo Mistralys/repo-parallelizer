@@ -11,12 +11,9 @@
  * The command logic is dependency-injected ({@link CustomFilesCliDeps}) so it
  * can be tested without a config file, a TTY, or the real process streams.
  */
-import { loadConfig } from '../config/config.js';
-import { RepositoryManager } from '../models/repository/repository.manager.js';
-import { RepositoryFileManager } from '../models/repository/repository-file.manager.js';
-import { ProjectManager } from '../models/project/project.manager.js';
-import { WorkspaceArtifactsOrchestrator } from '../orchestration/workspace-artifacts.js';
-import { RepositoryInfoSyncOrchestrator } from '../orchestration/repository-info-sync.js';
+import { createCoreServices } from './store-services.js';
+import type { ProjectManager } from '../models/project/project.manager.js';
+import type { WorkspaceArtifactsOrchestrator } from '../orchestration/workspace-artifacts.js';
 import {
     customFileRelativePath,
     isExecutableFile,
@@ -36,6 +33,7 @@ import {
     resolveFileReference,
     readStdin,
 } from './file-command-helpers.js';
+import { terminalSafeWriters, type SafeCliWriters } from './terminal-safe-io.js';
 
 // ---------------------------------------------------------------------------
 // Public API
@@ -57,7 +55,12 @@ export interface CustomFilesCliDeps {
     out: (text: string) => void;
     /** Writes to standard error (no newline is appended). */
     err: (text: string) => void;
+    /** Whether standard output is a terminal; piped `show` content stays byte-exact, terminal output is escaped. */
+    stdoutIsTerminal: boolean;
 }
+
+/** The deps as handlers see them: `out`/`err` are terminal-safe, plus the JSON and content channels. */
+type SafeDeps = CustomFilesCliDeps & SafeCliWriters;
 
 /** Help text for the `custom-files` command group. */
 export const CUSTOM_FILES_HELP = `Custom files — project files that paralizer copies into every workspace.
@@ -98,6 +101,7 @@ Notes:
   - Moving or renaming a file (update --directory / --file-name) removes the old copies.
   - Content is UTF-8 text, max 256 KB. Shell scripts become executable automatically.
   - Exit codes: 0 success, 1 error (nothing changed), 2 saved but workspace sync failed.
+  - On a terminal, control characters in the content are shown as escapes; redirected output is byte-exact.
 
 Examples:
   paralizer custom-files list my-project
@@ -113,7 +117,10 @@ Examples:
  * @param args - Arguments after `custom-files` (subcommand first).
  * @returns The process exit code; this function never throws for user errors.
  */
-export async function runCustomFilesCommand(args: string[], deps: CustomFilesCliDeps): Promise<number> {
+export async function runCustomFilesCommand(args: string[], rawDeps: CustomFilesCliDeps): Promise<number> {
+    // Every line leaves through these wrapped writers, so store-sourced text
+    // can never reach the terminal with a raw control character.
+    const deps: SafeDeps = { ...rawDeps, ...terminalSafeWriters(rawDeps, { stdoutIsTerminal: rawDeps.stdoutIsTerminal }) };
     const [subcommand, ...rest] = args;
 
     if (subcommand === undefined || subcommand === 'help' || subcommand === '--help' || subcommand === '-h') {
@@ -144,26 +151,20 @@ export async function runCustomFilesCommand(args: string[], deps: CustomFilesCli
 }
 
 /**
- * Builds the real dependencies: loads `config.json`, instantiates the
- * managers and the artefact orchestrator, and wires the process streams.
+ * Builds the real dependencies from the shared core service graph
+ * (`createCoreServices()`) and wires the process streams.
  *
  * @throws {Error} If the config cannot be loaded.
  */
 export function createDefaultCustomFilesDeps(): CustomFilesCliDeps {
-    const config = loadConfig();
-    const repoManager = new RepositoryManager(config);
-    const repositoryFileManager = new RepositoryFileManager(config, repoManager);
-    const projectManager = new ProjectManager(config, repoManager);
-    const repositoryInfoSync = new RepositoryInfoSyncOrchestrator(config, repoManager, repositoryFileManager);
-    const artifacts = new WorkspaceArtifactsOrchestrator(
-        config, projectManager, repoManager, repositoryInfoSync, undefined, repositoryFileManager,
-    );
+    const { projectManager, artifacts } = createCoreServices();
     return {
         projectManager,
         artifacts,
         readStdin,
         out: (text) => { process.stdout.write(text); },
         err: (text) => { process.stderr.write(text); },
+        stdoutIsTerminal: process.stdout.isTTY === true,
     };
 }
 
@@ -171,13 +172,13 @@ export function createDefaultCustomFilesDeps(): CustomFilesCliDeps {
 // Subcommand handlers
 // ---------------------------------------------------------------------------
 
-function handleList(args: string[], deps: CustomFilesCliDeps): number {
+function handleList(args: string[], deps: SafeDeps): number {
     const { values, positionals } = parseCommandArgs(args, { json: { type: 'boolean' } });
     requirePositionals(positionals, 1, 'list <project-id> [--json]', 'custom-files');
 
     const files = deps.projectManager.listCustomFiles(positionals[0]);
     if (values.json === true) {
-        deps.out(`${JSON.stringify(files, null, 2)}\n`);
+        deps.writeJson(files);
         return EXIT_OK;
     }
     if (files.length === 0) {
@@ -201,16 +202,17 @@ function resolveCustomFile(files: readonly CustomFile[], ref: string): CustomFil
     });
 }
 
-function handleShow(args: string[], deps: CustomFilesCliDeps): number {
+function handleShow(args: string[], deps: SafeDeps): number {
     const { values, positionals } = parseCommandArgs(args, { json: { type: 'boolean' } });
     requirePositionals(positionals, 2, 'show <project-id> <file> [--json]', 'custom-files');
 
     const file = resolveCustomFile(deps.projectManager.listCustomFiles(positionals[0]), positionals[1]);
-    deps.out(values.json === true ? `${JSON.stringify(file, null, 2)}\n` : file.Content);
+    if (values.json === true) deps.writeJson(file);
+    else deps.writeContent(file.Content);
     return EXIT_OK;
 }
 
-async function handleAdd(args: string[], deps: CustomFilesCliDeps): Promise<number> {
+async function handleAdd(args: string[], deps: SafeDeps): Promise<number> {
     const { values, positionals } = parseCommandArgs(args, FILE_FIELD_OPTIONS);
     requirePositionals(
         positionals, 1,
@@ -241,7 +243,7 @@ async function handleAdd(args: string[], deps: CustomFilesCliDeps): Promise<numb
     return report(deps, `Created ${describe(created)}.`, syncFailure);
 }
 
-async function handleUpdate(args: string[], deps: CustomFilesCliDeps): Promise<number> {
+async function handleUpdate(args: string[], deps: SafeDeps): Promise<number> {
     const { values, positionals } = parseCommandArgs(args, FILE_FIELD_OPTIONS);
     requirePositionals(positionals, 2, 'update <project-id> <file> [options]', 'custom-files');
     const projectId = positionals[0];
@@ -266,7 +268,7 @@ async function handleUpdate(args: string[], deps: CustomFilesCliDeps): Promise<n
     return report(deps, `Updated ${describe(updated)}.`, syncFailure);
 }
 
-function handleDelete(args: string[], deps: CustomFilesCliDeps): number {
+function handleDelete(args: string[], deps: SafeDeps): number {
     const { positionals } = parseCommandArgs(args, {});
     requirePositionals(positionals, 2, 'delete <project-id> <file>', 'custom-files');
     const projectId = positionals[0];
@@ -294,7 +296,7 @@ function handleDelete(args: string[], deps: CustomFilesCliDeps): number {
  * @param previous - Previous definition to purge first, when the file moved.
  * @returns A failure message, or `undefined` on success.
  */
-function syncProject(deps: CustomFilesCliDeps, projectId: string, previous: CustomFile | undefined): string | undefined {
+function syncProject(deps: SafeDeps, projectId: string, previous: CustomFile | undefined): string | undefined {
     try {
         if (previous !== undefined) deps.artifacts.removeCustomFileCopies(projectId, previous);
         deps.artifacts.regenerateProject(projectId);
@@ -309,7 +311,7 @@ function describe(file: CustomFile): string {
     return `${customFileRelativePath(file)} (id: ${file.Id}${exec})`;
 }
 
-function report(deps: CustomFilesCliDeps, message: string, syncFailure: string | undefined): number {
+function report(deps: SafeDeps, message: string, syncFailure: string | undefined): number {
     if (syncFailure === undefined) {
         deps.out(`${message} All workspaces are in sync.\n`);
         return EXIT_OK;

@@ -192,7 +192,7 @@ export function createFormField(label, type, name, opts = {}) {
  * @param {HTMLElement} group
  * @param {string}      message
  */
-function showFieldError(group, message) {
+export function showFieldError(group, message) {
     const control = group.querySelector('input, select, textarea');
     const errorEl = group.querySelector('.field-error');
 
@@ -211,7 +211,7 @@ function showFieldError(group, message) {
  *
  * @param {HTMLElement} group
  */
-function clearFieldError(group) {
+export function clearFieldError(group) {
     const control = group.querySelector('input, select, textarea');
     const errorEl = group.querySelector('.field-error');
 

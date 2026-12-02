@@ -9,6 +9,7 @@ import type { WorkspaceInfo } from '../../../models/workspace/workspace.types.js
 import type { ProjectData } from '../../../models/project/project.types.js';
 import type { AppConfig } from '../../../config/config.types.js';
 import { mockRequest, mockResponse, type MockResponse } from '../helpers/mock-http.js';
+import { StoreUnavailableError, NotFoundError } from '../../../errors.js';
 
 // ---------------------------------------------------------------------------
 // Mock ProjectManager
@@ -290,4 +291,30 @@ test('POST status/refresh: returns 404 when refreshWorkspace throws (project/wor
     assert.strictEqual(mock.statusCode, 500);
     const parsed = JSON.parse(mock.body) as { error: string };
     assert.strictEqual(parsed.error, 'Internal server error.');
+});
+
+// ---------------------------------------------------------------------------
+// Store errors (WP-018)
+// ---------------------------------------------------------------------------
+
+test('GET status: resolveWorkspace maps StoreUnavailableError to 409 and NotFoundError to 404', () => {
+    for (const [err, status] of [[new StoreUnavailableError('Store offline.'), 409], [new NotFoundError('gone'), 404]] as const) {
+        const { router, projectManager, wm } = buildSut();
+        projectManager.seed([makeProject('proj-a', [])]);
+        wm.getById = () => { throw err; };
+        const mock = mockResponse();
+        router.handle(mockRequest('GET', '/api/projects/proj-a/workspaces/STABLE/status'), mock.res);
+        assert.strictEqual(mock.statusCode, status);
+        assert.equal(JSON.parse(mock.body).error, err.message);
+    }
+});
+
+test('GET status: project lookup throwing StoreUnavailableError is answered 409 by the router net', async () => {
+    const { router, projectManager } = buildSut();
+    projectManager.getById = () => { throw new StoreUnavailableError('Store offline.'); };
+    const mock = mockResponse();
+    router.handle(mockRequest('GET', '/api/projects/proj-a/workspaces/STABLE/status'), mock.res);
+    await flushAsync();
+    assert.ok(mock.statusCode !== undefined, 'a response must have been written');
+    assert.strictEqual(mock.statusCode, 409);
 });

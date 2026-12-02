@@ -46,11 +46,21 @@ export function normaliseRepo(repo) {
 }
 
 /**
+ * Shallow copy of a plain object; `{}` for anything else (absent, array, null).
+ *
+ * @param {*} value
+ * @returns {Object}
+ */
+function copyPlainObject(value) {
+    return (value && typeof value === 'object' && !Array.isArray(value)) ? { ...value } : {};
+}
+
+/**
  * Normalise a project object from the backend (Go-style capitalised keys or
  * lowercase — both are supported).
  *
  * @param {Object} project
- * @returns {{ id: string, name: string, description: string, repositories: string[] }}
+ * @returns {{ id: string, name: string, description: string, repositories: string[], storeId: string, repositoryRoles: Object<string, string>, customFiles: Object[] }}
  */
 export function normaliseProject(project) {
     return {
@@ -60,6 +70,11 @@ export function normaliseProject(project) {
         repositories: Array.isArray(project.Repositories)
             ? project.Repositories
             : (Array.isArray(project.repositories) ? project.repositories : []),
+        storeId:      project.StoreId     || project.storeId     || '',
+        repositoryRoles: copyPlainObject(project.RepositoryRoles ?? project.repositoryRoles),
+        customFiles:  Array.isArray(project.CustomFiles)
+            ? project.CustomFiles
+            : (Array.isArray(project.customFiles) ? project.customFiles : []),
     };
 }
 

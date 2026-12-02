@@ -11,7 +11,8 @@
  *   #/projects/:id                               → Project Detail      (WP-014)
  *   #/projects/:id/workspaces/:wid               → Workspace Detail    (WP-016)
  *   #/projects/:id/workspaces/:wid/branch-switch → Branch Switch       (WP-017)
- *   #/settings                                   → Settings            (WP-009)
+ *   #/settings                                   → Settings, General tab (WP-009)
+ *   #/settings/:tab                              → Settings tab deep link (`general`, `storage`)
  *   #/error-log                                  → Error Log           (WP-011)
  *   #/notes                                      → Notes Collected     (WP-008)
  *   #/docs/git-tokens                              → Git Token Setup Docs
@@ -66,6 +67,7 @@ router.register('#/projects/:id/workspaces/:wid/branch-switch', renderBranchSwit
 
 // Settings (WP-009)
 router.register('#/settings', renderSettings);
+router.register('#/settings/:tab', renderSettings);
 
 // Error Log (WP-011)
 router.register('#/error-log', renderErrorLog);

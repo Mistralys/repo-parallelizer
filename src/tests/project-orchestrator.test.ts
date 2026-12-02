@@ -12,6 +12,7 @@ import { WorkspaceOrchestrator } from '../orchestration/workspace-orchestrator.j
 import { WorkspaceArtifactsOrchestrator } from '../orchestration/workspace-artifacts.js';
 import { ProjectOrchestrator } from '../orchestration/project-orchestrator.js';
 import type { AppConfig } from '../config/config.types.js';
+import { StoreReadOnlyError, StoreUnavailableError } from '../errors.js';
 import { makeTestConfig } from './test-helpers.js';
 
 // ─── Global fixtures ──────────────────────────────────────────────────────────
@@ -372,4 +373,69 @@ test('renameProject throws with "Security check failed" for a path-traversal new
         () => orchestrator.renameProject('valid-id', '../../outside'),
         /Security check failed/,
     );
+});
+
+// ─── Project stores ───────────────────────────────────────────────────────────
+
+function makeStoreFixture() {
+    const base = makeTempDir();
+    const config = makeTestConfig(base);
+    initializeStorage(config);
+    const root = path.join(base, 'team-store');
+    fs.mkdirSync(path.join(root, '.workspace', 'projects'), { recursive: true });
+    fs.writeFileSync(
+        path.join(root, '.workspace', 'store.json'),
+        JSON.stringify({ Kind: 'paralizer-store', Id: 'team', Name: 'Team', SchemaVersion: 1 }),
+    );
+    config.stores = [{ id: 'team', path: root }];
+    const repoManager = new RepositoryManager(config);
+    const projectManager = new ProjectManager(config, repoManager);
+    const workspaceManager = new WorkspaceManager(projectManager);
+    const workspaceArtifacts = new WorkspaceArtifactsOrchestrator(config, projectManager, repoManager);
+    const workspaceOrchestrator = new WorkspaceOrchestrator(config, projectManager, workspaceManager, repoManager, workspaceArtifacts);
+    const orchestrator = new ProjectOrchestrator(config, projectManager, workspaceOrchestrator, workspaceArtifacts);
+    repoManager.add({ url: 'https://example.com/org/test-repo.git', id: 'test-repo' });
+    return { config, root, projectManager, orchestrator };
+}
+
+test('createProject in a folder store: create, rename and delete work end to end', async () => {
+    const { config, root, projectManager, orchestrator } = makeStoreFixture();
+    projectManager.create('Team One', ['test-repo'], undefined, 'team-one', 'team');
+    const projectDir = path.join(root, '.workspace', 'projects', 'team-one');
+    fs.mkdirSync(path.join(config.projectsFolder, 'team-one'), { recursive: true });
+    assert.ok(fs.existsSync(path.join(projectDir, 'project.json')));
+
+    orchestrator.renameProject('team-one', 'team-two');
+    assert.ok(fs.existsSync(path.join(root, '.workspace', 'projects', 'team-two', 'project.json')));
+    assert.ok(fs.existsSync(path.join(config.projectsFolder, 'team-two')));
+
+    orchestrator.deleteProject('team-two');
+    assert.ok(!fs.existsSync(path.join(root, '.workspace', 'projects', 'team-two')));
+    assert.ok(!fs.existsSync(path.join(config.projectsFolder, 'team-two')));
+});
+
+test('deleteProject throws before removing the project folder when the store is read-only', () => {
+    const { config, root, projectManager, orchestrator } = makeStoreFixture();
+    projectManager.create('Team One', ['test-repo'], undefined, 'team-one', 'team');
+    const folder = path.join(config.projectsFolder, 'team-one', 'STABLE');
+    fs.mkdirSync(folder, { recursive: true });
+    fs.writeFileSync(
+        path.join(root, '.workspace', 'store.json'),
+        JSON.stringify({ Kind: 'paralizer-store', Id: 'team', Name: 'Team', SchemaVersion: 99 }),
+    );
+
+    assert.throws(() => orchestrator.deleteProject('team-one'), StoreReadOnlyError);
+    assert.ok(fs.existsSync(folder));
+    assert.ok(fs.existsSync(path.join(root, '.workspace', 'projects', 'team-one', 'project.json')));
+});
+
+test('deleteProject throws before removing the project folder when the store is unavailable', () => {
+    const { config, root, projectManager, orchestrator } = makeStoreFixture();
+    projectManager.create('Team One', ['test-repo'], undefined, 'team-one', 'team');
+    const folder = path.join(config.projectsFolder, 'team-one', 'STABLE');
+    fs.mkdirSync(folder, { recursive: true });
+    fs.renameSync(root, `${root}-gone`);
+
+    assert.throws(() => orchestrator.deleteProject('team-one'), StoreUnavailableError);
+    assert.ok(fs.existsSync(folder));
 });

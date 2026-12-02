@@ -8,6 +8,7 @@ import type { AppConfig, GitCredentialEntry } from '../../../config/config.types
 import type { ErrorLogManager } from '../../../error-log/error-log.manager.js';
 import { mockRequest, mockResponse, flushAsync, type MockResponse } from '../helpers/mock-http.js';
 import { makeMockErrorLogManager } from '../helpers/mock-error-log-manager.js';
+import { StoreReadOnlyError } from '../../../errors.js';
 
 // ---------------------------------------------------------------------------
 // Mock WorkspaceArtifactsOrchestrator
@@ -1245,4 +1246,23 @@ test('PUT /api/repositories/:id/credential: audit log entry produced with operat
     assert.strictEqual(entry.Source, 'credential-audit');
     assert.strictEqual(entry.Severity, 'audit');
     assert.strictEqual(entry.Operation, 'clear-credential');
+});
+
+// ---------------------------------------------------------------------------
+// Store errors (WP-018)
+// ---------------------------------------------------------------------------
+
+test('DELETE /api/repositories/:id: StoreReadOnlyError from the cascade -> 409, generic error -> 500', () => {
+    const cases = [[new StoreReadOnlyError('Store is read-only.'), 409], [new Error('/secret/path'), 500]] as const;
+    for (const [err, status] of cases) {
+        const { router, manager, repositoryOrchestrator } = buildSut();
+        manager.seed([{ Id: 'repo-a', Name: 'A', Url: 'https://example.com/a.git' }]);
+        const id = 'repo-a';
+        repositoryOrchestrator.deleteRepositoryGlobally = () => { throw err; };
+        const mock = mockResponse();
+        router.handle(mockRequest('DELETE', `/api/repositories/${id}`), mock.res);
+        assert.strictEqual(mock.statusCode, status);
+        if (status === 409) assert.equal(JSON.parse(mock.body).error, 'Store is read-only.');
+        else assert.equal(JSON.parse(mock.body).error, 'Internal server error.');
+    }
 });

@@ -2,6 +2,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { runGit } from '../git/git-cli.js';
+import { ConflictError } from '../errors.js';
 import { stripEmbeddedCredentials } from '../git/git-credentials.js';
 import { FILTER_UNSUPPORTED_WARNING } from '../git/git-clone.js';
 import {
@@ -276,7 +277,7 @@ export type RepositoryInfoSyncRemoteStatus = RepositoryInfoSyncStatus & { filter
 // ---------------------------------------------------------------------------
 
 /** Thrown when an operation's precondition is not met (wrong state, wrong branch, nothing pending, etc). Message is credential-stripped. */
-export class SyncPreconditionError extends Error {
+export class SyncPreconditionError extends ConflictError {
     constructor(message: string) {
         super(message);
         this.name = 'SyncPreconditionError';
@@ -284,7 +285,7 @@ export class SyncPreconditionError extends Error {
 }
 
 /** Thrown when disabling sync or recreating the managed clone would discard pending changes, and the caller did not opt in via `discardPendingChanges`. */
-export class PendingChangesError extends Error {
+export class PendingChangesError extends ConflictError {
     constructor(message: string) {
         super(message);
         this.name = 'PendingChangesError';

@@ -3,8 +3,7 @@ import type { Router } from '../router.js';
 import type { RepositoryManager } from '../../models/repository/repository.manager.js';
 import type { WorkspaceArtifactsOrchestrator } from '../../orchestration/workspace-artifacts.js';
 import type { RepositoryOrchestrator } from '../../orchestration/repository-orchestrator.js';
-import { NotFoundError } from '../../errors.js';
-import { parseJsonBody, sendJson, sendError, isPlainObject } from '../requestUtils.js';
+import { errorStatus, sendJson, sendError, readObjectBody } from '../requestUtils.js';
 import type { Repository } from '../../models/repository/repository.types.js';
 import type { AppConfig, GitCredentialEntry } from '../../config/config.types.js';
 import type { ErrorLogManager } from '../../error-log/error-log.manager.js';
@@ -256,18 +255,8 @@ export function registerRepositoryRoutes(
         res: ServerResponse,
         _params: Record<string, string>,
     ): Promise<void> => {
-        let body: unknown;
-        try {
-            body = await parseJsonBody(req);
-        } catch (err) {
-            sendError(res, 400, err instanceof Error ? err.message : 'Invalid request body.');
-            return;
-        }
-
-        if (!isPlainObject(body)) {
-            sendError(res, 400, 'Request body must be a JSON object.');
-            return;
-        }
+        const body = await readObjectBody(req, res);
+        if (body === undefined) return;
 
         const { url, name, id, description } = body as {
             url?: unknown;
@@ -312,18 +301,8 @@ export function registerRepositoryRoutes(
         const preUpdateRepo = resolveRepository(res, id);
         if (preUpdateRepo === undefined) return;
 
-        let body: unknown;
-        try {
-            body = await parseJsonBody(req);
-        } catch (err) {
-            sendError(res, 400, err instanceof Error ? err.message : 'Invalid request body.');
-            return;
-        }
-
-        if (!isPlainObject(body)) {
-            sendError(res, 400, 'Request body must be a JSON object.');
-            return;
-        }
+        const body = await readObjectBody(req, res);
+        if (body === undefined) return;
 
         const { name, url, description } = body as { name?: unknown; url?: unknown; description?: unknown };
 
@@ -383,11 +362,7 @@ export function registerRepositoryRoutes(
             // between the resolveRepository() check and the update() call
             // (race condition). Any other Error (e.g. duplicate URL) is
             // surfaced as a 400, mirroring POST /api/repositories.
-            if (err instanceof NotFoundError) {
-                sendError(res, 404, err.message);
-            } else {
-                sendError(res, 400, err instanceof Error ? err.message : 'Could not update repository.');
-            }
+            sendError(res, errorStatus(err, 400), err instanceof Error ? err.message : 'Could not update repository.');
         }
     });
 
@@ -414,8 +389,9 @@ export function registerRepositoryRoutes(
 
         try {
             repositoryOrchestrator.deleteRepositoryGlobally(id);
-        } catch {
-            sendError(res, 500, 'Internal server error.');
+        } catch (err) {
+            const status = errorStatus(err, 500);
+            sendError(res, status, status === 500 || !(err instanceof Error) ? 'Internal server error.' : err.message);
             return;
         }
 
@@ -440,11 +416,8 @@ export function registerRepositoryRoutes(
             const updated = repoManager.touchRefreshTimestamp(id);
             sendJson(res, 200, updated);
         } catch (err) {
-            if (err instanceof NotFoundError) {
-                sendError(res, 404, err.message);
-            } else {
-                sendError(res, 500, 'Internal server error.');
-            }
+            const status = errorStatus(err, 500);
+            sendError(res, status, status === 500 || !(err instanceof Error) ? 'Internal server error.' : err.message);
         }
     });
 
@@ -469,18 +442,8 @@ export function registerRepositoryRoutes(
         const repo = resolveRepository(res, id);
         if (repo === undefined) return;
 
-        let body: unknown;
-        try {
-            body = await parseJsonBody(req);
-        } catch (err) {
-            sendError(res, 400, err instanceof Error ? err.message : 'Invalid request body.');
-            return;
-        }
-
-        if (!isPlainObject(body)) {
-            sendError(res, 400, 'Request body must be a JSON object.');
-            return;
-        }
+        const body = await readObjectBody(req, res);
+        if (body === undefined) return;
 
         const { credentialId } = body as { credentialId?: unknown };
 
@@ -533,11 +496,8 @@ export function registerRepositoryRoutes(
 
             sendJson(res, 200, updated);
         } catch (err) {
-            if (err instanceof NotFoundError) {
-                sendError(res, 404, err.message);
-            } else {
-                sendError(res, 500, 'Internal server error.');
-            }
+            const status = errorStatus(err, 500);
+            sendError(res, status, status === 500 || !(err instanceof Error) ? 'Internal server error.' : err.message);
         }
     });
 

@@ -4,7 +4,7 @@ import * as fs from 'node:fs';
 import * as os from 'os';
 import * as path from 'node:path';
 import { execSync } from 'node:child_process';
-import { cloneRepository, setSparseCheckout, FILTER_UNSUPPORTED_WARNING } from '../git/git-clone.js';
+import { cloneRepository, setSparseCheckout, isAllowedCloneUrl, FILTER_UNSUPPORTED_WARNING } from '../git/git-clone.js';
 import { setupFakeGit } from './test-helpers.js';
 
 // ─── Fixture setup (runs synchronously before any test) ──────────────────────
@@ -432,4 +432,18 @@ test('setSparseCheckout() restricts the working tree to the given top-level path
         !fs.existsSync(path.join(dest, 'drop')),
         'expected drop/ to be excluded from the working tree',
     );
+});
+
+// ─── isAllowedCloneUrl ───────────────────────────────────────────────────────
+
+test('isAllowedCloneUrl accepts the allowlisted schemes and rejects others', () => {
+    for (const url of [
+        'https://github.com/o/r.git', 'http://h/r', 'git://h/r', 'ssh://git@h/r',
+        'git@github.com:o/r.git', 'file:///tmp/r', '/tmp/r',
+    ]) {
+        assert.equal(isAllowedCloneUrl(url), true, url);
+    }
+    for (const url of ['', '   ', 'ext::sh -c id', 'rsh::x', 'relative/path', '-oProxyCommand=x']) {
+        assert.equal(isAllowedCloneUrl(url), false, url);
+    }
 });

@@ -7,7 +7,7 @@ import { SyncPreconditionError } from '../../orchestration/repository-info-sync.
 import type { WorkspaceArtifactsOrchestrator } from '../../orchestration/workspace-artifacts.js';
 import type { ErrorLogManager } from '../../error-log/error-log.manager.js';
 import { NotFoundError } from '../../errors.js';
-import { parseJsonBody, sendJson, sendError, isPlainObject } from '../requestUtils.js';
+import { sendJson, sendError, readObjectBody } from '../requestUtils.js';
 import type { RepositoryFileInput } from '../../models/repository/repository-file.js';
 
 /**
@@ -121,18 +121,8 @@ export function registerRepositoryFileRoutes(
         req: IncomingMessage,
         res: ServerResponse,
     ): Promise<RepositoryFileInput | undefined> {
-        let body: unknown;
-        try {
-            body = await parseJsonBody(req);
-        } catch (err) {
-            sendError(res, 400, err instanceof Error ? err.message : 'Invalid request body.');
-            return undefined;
-        }
-
-        if (!isPlainObject(body)) {
-            sendError(res, 400, 'Request body must be a JSON object.');
-            return undefined;
-        }
+        const body = await readObjectBody(req, res);
+        if (body === undefined) return undefined;
 
         const b = body;
         for (const key of ['fileName', 'label', 'content'] as const) {

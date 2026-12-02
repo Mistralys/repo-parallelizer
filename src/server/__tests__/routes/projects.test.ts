@@ -6,6 +6,8 @@ import { NotFoundError } from '../../../errors.js';
 import type { ProjectData, ProjectIndexEntry } from '../../../models/project/project.types.js';
 import { mockRequest, mockResponse, type MockResponse } from '../helpers/mock-http.js';
 import { makeMockErrorLogManager } from '../helpers/mock-error-log-manager.js';
+import { StoreUnavailableError, StoreReadOnlyError, StoreConflictError } from '../../../errors.js';
+import { StoreOrchestrator } from '../../../orchestration/store-orchestrator.js';
 
 // ---------------------------------------------------------------------------
 // Mock WorkspaceArtifactsOrchestrator
@@ -128,15 +130,41 @@ function makeProject(id: string, name: string, repoIds: string[] = [], workspace
 class MockProjectManager {
     private store: ProjectData[] = [];
 
+    /** Store of each project; absent means the default store. */
+    storeIds = new Map<string, string>();
+    createStoreIds: Array<string | undefined> = [];
+    moves: Array<{ projectId: string; targetStoreId: string }> = [];
+
     list(): ProjectIndexEntry[] {
-        return this.store.map((p) => ({ Id: p.Id, Name: p.Name }));
+        return this.store.map((p) => ({ Id: p.Id, Name: p.Name, StoreId: this.storeIds.get(p.Id) ?? 'default' }));
+    }
+
+    getStoreIdOf(id: string): string {
+        if (!this.store.some((p) => p.Id === id)) {
+            throw new NotFoundError(`Project with ID "${id}" does not exist.`);
+        }
+        return this.storeIds.get(id) ?? 'default';
+    }
+
+    moveToStore(projectId: string, targetStoreId: string): ProjectData {
+        const project = this.store.find((p) => p.Id === projectId);
+        if (!project) throw new NotFoundError(`Cannot move: project with ID "${projectId}" does not exist.`);
+        if (targetStoreId === 'ghost') throw new NotFoundError(`Store "${targetStoreId}" does not exist.`);
+        if (this.getStoreIdOf(projectId) === targetStoreId) {
+            throw new Error(`Project "${projectId}" already lives in store "${targetStoreId}".`);
+        }
+        this.moves.push({ projectId, targetStoreId });
+        this.storeIds.set(projectId, targetStoreId);
+        return project;
     }
 
     getById(id: string): ProjectData | undefined {
         return this.store.find((p) => p.Id === id);
     }
 
-    create(name: string, repositoryIds: string[], description?: string, id?: string): ProjectData {
+    create(name: string, repositoryIds: string[], description?: string, id?: string, storeId?: string): ProjectData {
+        this.createStoreIds.push(storeId);
+        if (storeId === 'offline') throw new StoreUnavailableError('Store "offline" is not available.');
         const resolvedId = id ?? name.toLowerCase().replace(/\s+/g, '-');
 
         const duplicate = this.store.find((p) => p.Id === resolvedId);
@@ -147,6 +175,7 @@ class MockProjectManager {
         const project = makeProject(resolvedId, name, repositoryIds);
         if (description !== undefined) project.Description = description;
         this.store.push(project);
+        if (storeId !== undefined) this.storeIds.set(resolvedId, storeId);
         return project;
     }
 
@@ -228,7 +257,16 @@ function buildSut(): {
     const artifacts = new MockWorkspaceArtifacts();
     const errorLog = makeMockErrorLogManager();
     const repositoryOrchestrator = new FakeRepositoryOrchestrator(pm, artifacts, errorLog);
-    registerProjectRoutes(router, pm as never, artifacts as never, repositoryOrchestrator as never, errorLog);
+    // Real orchestrator over the mock manager: `moveProject` only needs the
+    // manager and the error log (audit).
+    const storeOrchestrator = new StoreOrchestrator({
+        registry: {} as never,
+        projectManager: pm as never,
+        repositories: {} as never,
+        errorLogManager: errorLog,
+        locations: {} as never,
+    });
+    registerProjectRoutes(router, pm as never, artifacts as never, repositoryOrchestrator as never, errorLog, storeOrchestrator);
     return { router, pm, artifacts, errorLog, repositoryOrchestrator };
 }
 
@@ -754,4 +792,353 @@ test('DELETE /api/projects/:id/repositories/:repoId: returns 204 when artefact r
     assert.ok(warningEntry, 'expected a warning entry for the failed regeneration');
     assert.strictEqual(warningEntry?.Source, 'workspace-index');
     assert.strictEqual(warningEntry?.Operation, 'unlink-repository');
+});
+
+// ---------------------------------------------------------------------------
+// Directives and repository role — T-29, T-31
+// ---------------------------------------------------------------------------
+
+/** Patches directive/role methods and the index refresh onto the shared mocks, recording every call. */
+function buildDirectiveSut(): ReturnType<typeof buildSut> & {
+    managerCalls: { method: string; args: unknown[] }[];
+    refreshCalls: string[];
+    refresh: { shouldThrow: boolean; failed: { workspaceId: string; error: string }[] };
+} {
+    const sut = buildSut();
+    const managerCalls: { method: string; args: unknown[] }[] = [];
+    const refreshCalls: string[] = [];
+    const refresh = { shouldThrow: false, failed: [] as { workspaceId: string; error: string }[] };
+    const pm = sut.pm as unknown as Record<string, unknown>;
+    const stored = (id: string, text: string) => ({ Id: id, Text: text, DateModified: '2026-01-01T00:00:00.000Z' });
+    const guard = (projectId: string): void => {
+        if (sut.pm.getById(projectId) === undefined) throw new NotFoundError(`project "${projectId}" does not exist`);
+    };
+    pm['listDirectives'] = (projectId: string, scope: unknown) => { managerCalls.push({ method: 'listDirectives', args: [projectId, scope] }); guard(projectId); return [stored('d1', 'One')]; };
+    pm['addDirective'] = (projectId: string, scope: unknown, input: { Text: string }) => {
+        managerCalls.push({ method: 'addDirective', args: [projectId, scope, input] });
+        guard(projectId);
+        if (input.Text.trim() === '') throw new Error('Directive must not be empty.');
+        return stored('d2', input.Text);
+    };
+    pm['updateDirective'] = (projectId: string, scope: unknown, id: string, input: { Text: string }) => {
+        managerCalls.push({ method: 'updateDirective', args: [projectId, scope, id, input] });
+        guard(projectId);
+        if (id !== 'd1') throw new NotFoundError(`Directive "${id}" does not exist`);
+        return stored(id, input.Text);
+    };
+    pm['removeDirective'] = (projectId: string, scope: unknown, id: string) => {
+        managerCalls.push({ method: 'removeDirective', args: [projectId, scope, id] });
+        guard(projectId);
+        if (id !== 'd1') throw new NotFoundError(`Directive "${id}" does not exist`);
+        return stored(id, 'One');
+    };
+    pm['setRepositoryRole'] = (projectId: string, repoId: string, text: string) => {
+        managerCalls.push({ method: 'setRepositoryRole', args: [projectId, repoId, text] });
+        guard(projectId);
+        if (repoId !== 'repo-a') throw new NotFoundError(`Repository "${repoId}" is not listed`);
+        if (text.length > 100) throw new Error('Role is too long.');
+        return text.trim();
+    };
+    (sut.artifacts as unknown as Record<string, unknown>)['refreshProjectIndexes'] = (projectId: string) => {
+        refreshCalls.push(projectId);
+        if (refresh.shouldThrow) throw new Error('Simulated refresh failure.');
+        return { refreshed: [], failed: refresh.failed };
+    };
+    return { ...sut, managerCalls, refreshCalls, refresh };
+}
+
+async function send(router: Router, method: string, url: string, body?: unknown): Promise<MockResponse> {
+    const mock = mockResponse();
+    router.handle(mockRequest(method, url, body), mock.res);
+    await flushAsync();
+    return mock;
+}
+
+test('T-29: project directive endpoints succeed, use project scope and refresh the indexes', async () => {
+    const { router, pm, managerCalls, refreshCalls } = buildDirectiveSut();
+    pm.seed([makeProject('p', 'P')]);
+
+    assert.strictEqual((await send(router, 'GET', '/api/projects/p/directives')).statusCode, 200);
+
+    const created = await send(router, 'POST', '/api/projects/p/directives', { text: 'Be nice.' });
+    assert.strictEqual(created.statusCode, 201);
+    assert.strictEqual((JSON.parse(created.body) as { Text: string }).Text, 'Be nice.');
+
+    assert.strictEqual((await send(router, 'PUT', '/api/projects/p/directives/d1', { text: 'Changed.' })).statusCode, 200);
+    assert.strictEqual((await send(router, 'DELETE', '/api/projects/p/directives/d1')).statusCode, 204);
+
+    for (const call of managerCalls) {
+        assert.deepEqual(call.args[1], { kind: 'project' });
+    }
+    assert.deepEqual(refreshCalls, ['p', 'p', 'p']);
+});
+
+test('T-29: project directive endpoints return 400 on validation errors and 404 on unknown project/directive', async () => {
+    const { router, pm, refreshCalls } = buildDirectiveSut();
+    pm.seed([makeProject('p', 'P')]);
+
+    assert.strictEqual((await send(router, 'POST', '/api/projects/p/directives', { text: '  ' })).statusCode, 400);
+    assert.strictEqual((await send(router, 'POST', '/api/projects/p/directives', {})).statusCode, 400);
+    assert.strictEqual((await send(router, 'POST', '/api/projects/nope/directives', { text: 'x' })).statusCode, 404);
+    assert.strictEqual((await send(router, 'GET', '/api/projects/nope/directives')).statusCode, 404);
+    assert.strictEqual((await send(router, 'PUT', '/api/projects/p/directives/zzz', { text: 'x' })).statusCode, 404);
+    assert.strictEqual((await send(router, 'DELETE', '/api/projects/p/directives/zzz')).statusCode, 404);
+    assert.deepEqual(refreshCalls, []);
+});
+
+test('T-29: a refresh failure is tolerated and logged as a warning', async () => {
+    const { router, pm, refresh, errorLog } = buildDirectiveSut();
+    pm.seed([makeProject('p', 'P')]);
+
+    refresh.shouldThrow = true;
+    assert.strictEqual((await send(router, 'POST', '/api/projects/p/directives', { text: 'x' })).statusCode, 201);
+    assert.strictEqual(errorLog.appendedEntries.length, 1);
+    assert.strictEqual(errorLog.appendedEntries[0].Severity, 'warning');
+
+    refresh.shouldThrow = false;
+    refresh.failed = [{ workspaceId: 'STABLE', error: 'disk full' }];
+    assert.strictEqual((await send(router, 'DELETE', '/api/projects/p/directives/d1')).statusCode, 204);
+    assert.strictEqual(errorLog.appendedEntries.length, 2);
+});
+
+test('T-31: the role endpoint sets and clears a role and refreshes the indexes', async () => {
+    const { router, pm, managerCalls, refreshCalls } = buildDirectiveSut();
+    pm.seed([makeProject('p', 'P', ['repo-a'])]);
+
+    const set = await send(router, 'PUT', '/api/projects/p/repositories/repo-a/role', { role: 'Core' });
+    assert.strictEqual(set.statusCode, 200);
+    assert.deepEqual(JSON.parse(set.body), { role: 'Core' });
+
+    const cleared = await send(router, 'PUT', '/api/projects/p/repositories/repo-a/role', { role: '' });
+    assert.strictEqual(cleared.statusCode, 200);
+    assert.deepEqual(JSON.parse(cleared.body), { role: '' });
+
+    assert.deepEqual(managerCalls.map((c) => c.args), [['p', 'repo-a', 'Core'], ['p', 'repo-a', '']]);
+    assert.deepEqual(refreshCalls, ['p', 'p']);
+});
+
+test('T-31: the role endpoint returns 400 / 404 on errors and tolerates a refresh failure', async () => {
+    const { router, pm, refresh, errorLog } = buildDirectiveSut();
+    pm.seed([makeProject('p', 'P', ['repo-a'])]);
+
+    assert.strictEqual((await send(router, 'PUT', '/api/projects/p/repositories/repo-a/role', {})).statusCode, 400);
+    assert.strictEqual((await send(router, 'PUT', '/api/projects/p/repositories/repo-a/role', { role: 'x'.repeat(200) })).statusCode, 400);
+    assert.strictEqual((await send(router, 'PUT', '/api/projects/nope/repositories/repo-a/role', { role: 'x' })).statusCode, 404);
+    assert.strictEqual((await send(router, 'PUT', '/api/projects/p/repositories/other/role', { role: 'x' })).statusCode, 404);
+
+    refresh.shouldThrow = true;
+    assert.strictEqual((await send(router, 'PUT', '/api/projects/p/repositories/repo-a/role', { role: 'x' })).statusCode, 200);
+    assert.strictEqual(errorLog.appendedEntries.length, 1);
+});
+
+test('GET /api/projects/:id exposes Directives and RepositoryRoles', () => {
+    const { router, pm } = buildSut();
+    const project = makeProject('p', 'P', ['repo-a']);
+    project.Directives = [{ Id: 'd1', Text: 'One', DateModified: '2026-01-01T00:00:00.000Z' }];
+    project.RepositoryRoles = { 'repo-a': 'Core' };
+    pm.seed([project]);
+
+    const mock = mockResponse();
+    router.handle(mockRequest('GET', '/api/projects/p'), mock.res);
+
+    const body = JSON.parse(mock.body) as ProjectData;
+    assert.deepEqual(body.RepositoryRoles, { 'repo-a': 'Core' });
+    assert.strictEqual(body.Directives?.[0].Text, 'One');
+});
+
+// ---------------------------------------------------------------------------
+// Store errors (WP-018)
+// ---------------------------------------------------------------------------
+
+test('DELETE /api/projects/:id: StoreUnavailableError from getById -> 409', () => {
+    const { router, pm } = buildSut();
+    pm.getById = () => { throw new StoreUnavailableError('Store offline.'); };
+    const mock = mockResponse();
+    router.handle(mockRequest('DELETE', '/api/projects/p1'), mock.res);
+    assert.strictEqual(mock.statusCode, 409);
+    assert.equal(JSON.parse(mock.body).error, 'Store offline.');
+});
+
+test('DELETE /api/projects/:id: StoreReadOnlyError from remove -> 409', () => {
+    const { router, pm } = buildSut();
+    pm.remove = () => { throw new StoreReadOnlyError('Store is read-only.'); };
+    const mock = mockResponse();
+    router.handle(mockRequest('DELETE', '/api/projects/p1'), mock.res);
+    assert.strictEqual(mock.statusCode, 409);
+    assert.equal(JSON.parse(mock.body).error, 'Store is read-only.');
+});
+
+test('DELETE /api/projects/:id: unknown ID still answers 404', () => {
+    const { router } = buildSut();
+    const mock = mockResponse();
+    router.handle(mockRequest('DELETE', '/api/projects/ghost'), mock.res);
+    assert.strictEqual(mock.statusCode, 404);
+});
+
+test('GET /api/projects/:id: getById throwing StoreUnavailableError is answered 409 by the router net', async () => {
+    const { router, pm } = buildSut();
+    pm.getById = () => { throw new StoreUnavailableError('Store offline.'); };
+    const mock = mockResponse();
+    router.handle(mockRequest('GET', '/api/projects/p1'), mock.res);
+    await flushAsync();
+    assert.ok(mock.statusCode !== undefined, 'a response must have been written');
+    assert.strictEqual(mock.statusCode, 409);
+});
+
+// ---------------------------------------------------------------------------
+// Stores (WP-019): storeId on create, StoreId on reads, move
+// ---------------------------------------------------------------------------
+
+test('POST /api/projects: storeId is passed to the manager; omitted otherwise', async () => {
+    const { router, pm } = buildSut();
+    let mock = mockResponse();
+    router.handle(mockRequest('POST', '/api/projects', { name: 'In Team', storeId: 'team' }), mock.res);
+    await flushAsync();
+    assert.strictEqual(mock.statusCode, 201);
+    mock = mockResponse();
+    router.handle(mockRequest('POST', '/api/projects', { name: 'Plain' }), mock.res);
+    await flushAsync();
+    assert.strictEqual(mock.statusCode, 201);
+    assert.deepEqual(pm.createStoreIds, ['team', undefined]);
+});
+
+test('POST /api/projects: invalid storeId type -> 400', async () => {
+    const { router } = buildSut();
+    const mock = mockResponse();
+    router.handle(mockRequest('POST', '/api/projects', { name: 'X', storeId: 5 }), mock.res);
+    await flushAsync();
+    assert.strictEqual(mock.statusCode, 400);
+});
+
+test('POST /api/projects: Store*Error -> 409 with message; orphaned-folder style rejection stays 400', async () => {
+    const { router, pm } = buildSut();
+    let mock = mockResponse();
+    router.handle(mockRequest('POST', '/api/projects', { name: 'X', storeId: 'offline' }), mock.res);
+    await flushAsync();
+    assert.strictEqual(mock.statusCode, 409);
+    assert.match(JSON.parse(mock.body).error, /not available/);
+
+    pm.create = () => { throw new Error('A workspace folder "x" already exists on disk.'); };
+    mock = mockResponse();
+    router.handle(mockRequest('POST', '/api/projects', { name: 'X' }), mock.res);
+    await flushAsync();
+    assert.strictEqual(mock.statusCode, 400);
+    assert.match(JSON.parse(mock.body).error, /workspace folder/);
+});
+
+test('rename: an orphaned-workspace-folder rejection answers 400 with the message', async () => {
+    const { router, pm } = buildSut();
+    pm.seed([makeProject('a', 'A')]);
+    pm.rename = () => { throw new Error('A workspace folder "b" already exists on disk.'); };
+    const mock = mockResponse();
+    router.handle(mockRequest('PUT', '/api/projects/a/rename', { newId: 'b' }), mock.res);
+    await flushAsync();
+    assert.strictEqual(mock.statusCode, 400);
+    assert.match(JSON.parse(mock.body).error, /workspace folder/);
+});
+
+test('GET /api/projects entries carry StoreId; GET /api/projects/:id includes StoreId', () => {
+    const { router, pm } = buildSut();
+    pm.seed([makeProject('a', 'A'), makeProject('b', 'B')]);
+    pm.storeIds.set('b', 'team');
+
+    let mock = mockResponse();
+    router.handle(mockRequest('GET', '/api/projects'), mock.res);
+    const list = JSON.parse(mock.body) as ProjectIndexEntry[];
+    assert.strictEqual(list.find((p) => p.Id === 'a')?.StoreId, 'default');
+    assert.strictEqual(list.find((p) => p.Id === 'b')?.StoreId, 'team');
+
+    mock = mockResponse();
+    router.handle(mockRequest('GET', '/api/projects/b'), mock.res);
+    assert.strictEqual(JSON.parse(mock.body).StoreId, 'team');
+});
+
+test('PUT /api/projects/:id/store moves without regenerating artefacts', async () => {
+    const { router, pm, artifacts } = buildSut();
+    pm.seed([makeProject('a', 'A')]);
+    const mock = mockResponse();
+    router.handle(mockRequest('PUT', '/api/projects/a/store', { storeId: 'team' }), mock.res);
+    await flushAsync();
+    assert.strictEqual(mock.statusCode, 200);
+    assert.strictEqual(JSON.parse(mock.body).StoreId, 'team');
+    assert.deepEqual(pm.moves, [{ projectId: 'a', targetStoreId: 'team' }]);
+    assert.deepEqual(artifacts.calls, []);
+});
+
+test('PUT /api/projects/:id/store writes a move-project audit entry (T-18)', async () => {
+    const { router, pm, errorLog } = buildSut();
+    pm.seed([makeProject('a', 'A')]);
+    const mock = mockResponse();
+    router.handle(mockRequest('PUT', '/api/projects/a/store', { storeId: 'team' }), mock.res);
+    await flushAsync();
+    assert.strictEqual(mock.statusCode, 200);
+    const audits = errorLog.appendedEntries.filter((e) => e.Operation === 'move-project');
+    assert.strictEqual(audits.length, 1);
+    assert.strictEqual(audits[0].Severity, 'audit');
+    const details = JSON.parse(audits[0].Details as string);
+    assert.strictEqual(details.ProjectId, 'a');
+    assert.strictEqual(details.SourceStoreId, 'default');
+    assert.strictEqual(details.TargetStoreId, 'team');
+});
+
+test('PUT /api/projects/:id/store: a failed move writes no audit entry', async () => {
+    const { router, pm, errorLog } = buildSut();
+    pm.seed([makeProject('a', 'A')]);
+    const mock = mockResponse();
+    router.handle(mockRequest('PUT', '/api/projects/a/store', { storeId: 'default' }), mock.res);
+    await flushAsync();
+    assert.strictEqual(mock.statusCode, 400);
+    assert.deepEqual(errorLog.appendedEntries.filter((e) => e.Operation === 'move-project'), []);
+});
+
+test('DELETE /api/projects/:id: a Store*Error from remove is answered 409 with its own message (T-18)', () => {
+    const { router, pm } = buildSut();
+    pm.seed([makeProject('a', 'A')]);
+    let calls = 0;
+    pm.remove = () => { calls++; throw new StoreConflictError('Store is read-only.'); };
+    const mock = mockResponse();
+    router.handle(mockRequest('DELETE', '/api/projects/a'), mock.res);
+    assert.strictEqual(mock.statusCode, 409);
+    assert.strictEqual(JSON.parse(mock.body).error, 'Store is read-only.');
+    assert.strictEqual(calls, 1);
+});
+
+test('PUT /api/projects/:id/store: missing storeId 400, unknown project/store 404, same store 400, Store*Error 409', async () => {
+    const { router, pm } = buildSut();
+    pm.seed([makeProject('a', 'A')]);
+    const send = async (id: string, body: unknown): Promise<number | undefined> => {
+        const mock = mockResponse();
+        router.handle(mockRequest('PUT', `/api/projects/${id}/store`, body), mock.res);
+        await flushAsync();
+        return mock.statusCode;
+    };
+    assert.strictEqual(await send('a', {}), 400);
+    assert.strictEqual(await send('a', { storeId: '  ' }), 400);
+    assert.strictEqual(await send('nope', { storeId: 'team' }), 404);
+    assert.strictEqual(await send('a', { storeId: 'ghost' }), 404);
+    assert.strictEqual(await send('a', { storeId: 'default' }), 400);
+    pm.moveToStore = () => { throw new StoreReadOnlyError('Target is read-only.'); };
+    assert.strictEqual(await send('a', { storeId: 'team' }), 409);
+});
+
+test('GET /api/projects/..%2Frepositories answers 404', () => {
+    const { router } = buildSut();
+    const mock = mockResponse();
+    router.handle(mockRequest('GET', '/api/projects/..%2Frepositories'), mock.res);
+    assert.strictEqual(mock.statusCode, 404);
+});
+
+test('PUT /api/projects/:id and custom-file reads: Store*Error -> 409', async () => {
+    const { router, pm } = buildSut();
+    pm.seed([makeProject('a', 'A')]);
+    pm.update = () => { throw new StoreReadOnlyError('Read-only.'); };
+    let mock = mockResponse();
+    router.handle(mockRequest('PUT', '/api/projects/a', { name: 'New' }), mock.res);
+    await flushAsync();
+    assert.strictEqual(mock.statusCode, 409);
+
+    (pm as unknown as { listCustomFiles: () => never }).listCustomFiles = () => { throw new StoreUnavailableError('Offline.'); };
+    mock = mockResponse();
+    router.handle(mockRequest('GET', '/api/projects/a/custom-files'), mock.res);
+    assert.strictEqual(mock.statusCode, 409);
 });

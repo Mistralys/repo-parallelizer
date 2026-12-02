@@ -4,7 +4,7 @@ import type { AppConfig, GitCredentialEntry } from '../../config/config.types.js
 import type { PollingManager } from '../pollingManager.js';
 import type { ErrorLogManager } from '../../error-log/error-log.manager.js';
 import { saveConfigField } from '../../config/config.js';
-import { parseJsonBody, sendJson, sendError, isPlainObject } from '../requestUtils.js';
+import { sendJson, sendError, readObjectBody } from '../requestUtils.js';
 import { toKebabCase } from '../../utils/slug.js';
 
 // Polling-interval bounds — shared with settings UI (gui/public/js/views/settings.js).
@@ -214,18 +214,8 @@ export function registerConfigRoutes(options: ConfigRoutesOptions): void {
         res: ServerResponse,
         _params: Record<string, string>,
     ): Promise<void> => {
-        let body: unknown;
-        try {
-            body = await parseJsonBody(req);
-        } catch (err) {
-            sendError(res, 400, err instanceof Error ? err.message : 'Invalid request body.');
-            return;
-        }
-
-        if (!isPlainObject(body)) {
-            sendError(res, 400, 'Request body must be a JSON object.');
-            return;
-        }
+        const body = await readObjectBody(req, res);
+        if (body === undefined) return;
 
         const { id, label, host, token } = body as {
             id?: unknown;
@@ -419,18 +409,8 @@ export function registerConfigRoutes(options: ConfigRoutesOptions): void {
         res: ServerResponse,
         _params: Record<string, string>,
     ): Promise<void> => {
-        let body: unknown;
-        try {
-            body = await parseJsonBody(req);
-        } catch (err) {
-            sendError(res, 400, err instanceof Error ? err.message : 'Invalid request body.');
-            return;
-        }
-
-        if (!isPlainObject(body)) {
-            sendError(res, 400, 'Request body must be a JSON object.');
-            return;
-        }
+        const body = await readObjectBody(req, res);
+        if (body === undefined) return;
 
         const { seconds } = body as { seconds?: unknown };
 
@@ -490,18 +470,8 @@ export function registerConfigRoutes(options: ConfigRoutesOptions): void {
         res: ServerResponse,
         _params: Record<string, string>,
     ): Promise<void> => {
-        let body: unknown;
-        try {
-            body = await parseJsonBody(req);
-        } catch (err) {
-            sendError(res, 400, err instanceof Error ? err.message : 'Invalid request body.');
-            return;
-        }
-
-        if (!isPlainObject(body)) {
-            sendError(res, 400, 'Request body must be a JSON object.');
-            return;
-        }
+        const body = await readObjectBody(req, res);
+        if (body === undefined) return;
 
         const { url } = body as { url?: unknown };
 
@@ -558,18 +528,8 @@ export function registerConfigRoutes(options: ConfigRoutesOptions): void {
         res: ServerResponse,
         _params: Record<string, string>,
     ): Promise<void> => {
-        let body: unknown;
-        try {
-            body = await parseJsonBody(req);
-        } catch (err) {
-            sendError(res, 400, err instanceof Error ? err.message : 'Invalid request body.');
-            return;
-        }
-
-        if (!isPlainObject(body)) {
-            sendError(res, 400, 'Request body must be a JSON object.');
-            return;
-        }
+        const body = await readObjectBody(req, res);
+        if (body === undefined) return;
 
         const { notesCardHeight, notesColumns } = body as {
             notesCardHeight?: unknown;

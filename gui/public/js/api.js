@@ -10,6 +10,14 @@
  *
  *   const repos = await api.repositories.list();
  *   const project = await api.projects.get('my-project');
+ *
+ * Naming rule for removal methods:
+ *   - Top-level entities (a project, a workspace, a repository) are removed
+ *     with `delete(id)`.
+ *   - Items of a nested collection (custom files, directives, aliases,
+ *     credentials, files) are removed with `remove(...)`.
+ *   - Exception by meaning: `api.stores.disconnect(id)` only unregisters a
+ *     store; its folder is left untouched, so it is not a delete.
  */
 
 // ---------------------------------------------------------------------------
@@ -494,6 +502,16 @@ const projects = {
     },
 
     /**
+     * Move a project to another store (no artefact regeneration).
+     * @param {string} id
+     * @param {string} storeId
+     * @returns {Promise<ProjectResponse>} The project data plus `StoreId`.
+     */
+    moveToStore(id, storeId) {
+        return request('PUT', `/api/projects/${encodeURIComponent(id)}/store`, { storeId });
+    },
+
+    /**
      * Add a repository to a project.
      * @param {string} projectId
      * @param {string} repoId
@@ -517,6 +535,22 @@ const projects = {
         return request(
             'DELETE',
             `/api/projects/${encodeURIComponent(projectId)}/repositories/${encodeURIComponent(repoId)}`,
+        );
+    },
+
+    /**
+     * Set or clear the "Role / relations" text of a repository in a project.
+     * Empty text clears the role.
+     * @param {string} projectId
+     * @param {string} repoId
+     * @param {string} role
+     * @returns {Promise<{ role: string }>} The stored (normalised) role.
+     */
+    setRepositoryRole(projectId, repoId, role) {
+        return request(
+            'PUT',
+            `/api/projects/${encodeURIComponent(projectId)}/repositories/${encodeURIComponent(repoId)}/role`,
+            { role },
         );
     },
 
@@ -562,10 +596,63 @@ const projects = {
          * @param {string} fileId
          * @returns {Promise<void>}
          */
-        delete(projectId, fileId) {
+        remove(projectId, fileId) {
             return request(
                 'DELETE',
                 `/api/projects/${encodeURIComponent(projectId)}/custom-files/${encodeURIComponent(fileId)}`,
+            );
+        },
+    },
+
+    /**
+     * Project-wide agent directives — owner-defined rules rendered into the
+     * generated AGENTS.md of every workspace of the project. Request bodies
+     * are `{ text }`; responses use the stored PascalCase shape
+     * (`{ Id, Text }`). The server re-renders the generated files after
+     * every mutation.
+     * @namespace api.projects.directives
+     */
+    directives: {
+        /**
+         * @param {string} projectId
+         * @returns {Promise<Array<{ Id: string, Text: string }>>}
+         */
+        list(projectId) {
+            return request('GET', `/api/projects/${encodeURIComponent(projectId)}/directives`);
+        },
+
+        /**
+         * @param {string} projectId
+         * @param {string} text - Directive text (single paragraph).
+         * @returns {Promise<{ Id: string, Text: string }>} The created directive (HTTP 201).
+         */
+        create(projectId, text) {
+            return request('POST', `/api/projects/${encodeURIComponent(projectId)}/directives`, { text });
+        },
+
+        /**
+         * @param {string} projectId
+         * @param {string} directiveId
+         * @param {string} text - The replacement text.
+         * @returns {Promise<{ Id: string, Text: string }>} The updated directive.
+         */
+        update(projectId, directiveId, text) {
+            return request(
+                'PUT',
+                `/api/projects/${encodeURIComponent(projectId)}/directives/${encodeURIComponent(directiveId)}`,
+                { text },
+            );
+        },
+
+        /**
+         * @param {string} projectId
+         * @param {string} directiveId
+         * @returns {Promise<void>}
+         */
+        remove(projectId, directiveId) {
+            return request(
+                'DELETE',
+                `/api/projects/${encodeURIComponent(projectId)}/directives/${encodeURIComponent(directiveId)}`,
             );
         },
     },
@@ -768,7 +855,72 @@ const workspaces = {
             );
         },
     },
+
+    /**
+     * Workspace-scoped agent directives — rendered into the generated
+     * AGENTS.md of that one workspace only. Same request/response shapes as
+     * {@link api.projects.directives}.
+     * @namespace api.workspaces.directives
+     */
+    directives: {
+        /**
+         * @param {string} projectId
+         * @param {string} wid - Workspace ID.
+         * @returns {Promise<Array<{ Id: string, Text: string }>>}
+         */
+        list(projectId, wid) {
+            return request('GET', workspaceDirectivesUrl(projectId, wid));
+        },
+
+        /**
+         * @param {string} projectId
+         * @param {string} wid
+         * @param {string} text
+         * @returns {Promise<{ Id: string, Text: string }>} The created directive (HTTP 201).
+         */
+        create(projectId, wid, text) {
+            return request('POST', workspaceDirectivesUrl(projectId, wid), { text });
+        },
+
+        /**
+         * @param {string} projectId
+         * @param {string} wid
+         * @param {string} directiveId
+         * @param {string} text
+         * @returns {Promise<{ Id: string, Text: string }>} The updated directive.
+         */
+        update(projectId, wid, directiveId, text) {
+            return request(
+                'PUT',
+                `${workspaceDirectivesUrl(projectId, wid)}/${encodeURIComponent(directiveId)}`,
+                { text },
+            );
+        },
+
+        /**
+         * @param {string} projectId
+         * @param {string} wid
+         * @param {string} directiveId
+         * @returns {Promise<void>}
+         */
+        remove(projectId, wid, directiveId) {
+            return request(
+                'DELETE',
+                `${workspaceDirectivesUrl(projectId, wid)}/${encodeURIComponent(directiveId)}`,
+            );
+        },
+    },
 };
+
+/**
+ * Base URL of a workspace's directive collection.
+ * @param {string} projectId
+ * @param {string} wid
+ * @returns {string}
+ */
+function workspaceDirectivesUrl(projectId, wid) {
+    return `/api/projects/${encodeURIComponent(projectId)}/workspaces/${encodeURIComponent(wid)}/directives`;
+}
 
 /**
  * Branch endpoints.
@@ -1121,11 +1273,162 @@ const notes = {
 // ---------------------------------------------------------------------------
 
 /**
+ * Project store endpoints (`/api/stores`): lifecycle, review, repository
+ * aliases, materialize and regeneration. Responses are passed through as
+ * returned by the server.
+ * @namespace api.stores
+ */
+const stores = {
+    /** @returns {Promise<Object[]>} All stores, built-in default first. */
+    list() {
+        return request('GET', '/api/stores');
+    },
+
+    /**
+     * Preview a folder as a store without registering it.
+     * @param {string} path
+     * @returns {Promise<Object>}
+     */
+    preview(path) {
+        return request('POST', '/api/stores/preview', { path });
+    },
+
+    /**
+     * Create and register a new folder store.
+     * @param {{ path: string, id: string, name: string, description?: string }} data
+     * @returns {Promise<Object>}
+     */
+    create(data) {
+        return request('POST', '/api/stores/create', data);
+    },
+
+    /**
+     * Connect an existing folder store (trust-gated by the server).
+     * @param {string} path
+     * @param {boolean} trustAcknowledged
+     * @returns {Promise<Object>}
+     */
+    connect(path, trustAcknowledged) {
+        return request('POST', '/api/stores/connect', { path, trustAcknowledged });
+    },
+
+    /**
+     * Edit a store. The body is forwarded unchanged, so an optional
+     * `trustAcknowledged` (needed by the server when re-pointing with `path`)
+     * reaches it as given.
+     * @param {string} id
+     * @param {{ name?: string, description?: string, path?: string, trustAcknowledged?: boolean }} data
+     * @returns {Promise<Object>}
+     */
+    update(id, data) {
+        return request('PUT', `/api/stores/${encodeURIComponent(id)}`, data);
+    },
+
+    /**
+     * Disconnect a store (registration only; the folder is left untouched).
+     * @param {string} id
+     * @returns {Promise<Object>}
+     */
+    disconnect(id) {
+        return request('DELETE', `/api/stores/${encodeURIComponent(id)}`);
+    },
+
+    /**
+     * Re-read a store from disk and report changes.
+     * @param {string} id
+     * @returns {Promise<Object>}
+     */
+    refresh(id) {
+        return request('POST', `/api/stores/${encodeURIComponent(id)}/refresh`);
+    },
+
+    /**
+     * Acknowledge the store's current content as reviewed.
+     * @param {string} id
+     * @returns {Promise<Object>}
+     */
+    acknowledge(id) {
+        return request('POST', `/api/stores/${encodeURIComponent(id)}/acknowledge`);
+    },
+
+    /**
+     * Repository aliases of a store.
+     * @namespace api.stores.aliases
+     */
+    aliases: {
+        /**
+         * @param {string} storeId
+         * @returns {Promise<Object[]>}
+         */
+        list(storeId) {
+            return request('GET', `/api/stores/${encodeURIComponent(storeId)}/aliases`);
+        },
+
+        /**
+         * Map a store repository ID to a local repository.
+         * @param {string} storeId
+         * @param {string} storeRepositoryId
+         * @param {string} localId
+         * @returns {Promise<Object>}
+         */
+        set(storeId, storeRepositoryId, localId) {
+            return request(
+                'PUT',
+                `/api/stores/${encodeURIComponent(storeId)}/aliases/${encodeURIComponent(storeRepositoryId)}`,
+                { localId },
+            );
+        },
+
+        /**
+         * @param {string} storeId
+         * @param {string} storeRepositoryId
+         * @returns {Promise<Object>}
+         */
+        remove(storeId, storeRepositoryId) {
+            return request(
+                'DELETE',
+                `/api/stores/${encodeURIComponent(storeId)}/aliases/${encodeURIComponent(storeRepositoryId)}`,
+            );
+        },
+    },
+
+    /**
+     * Materialize preview: classify each store project's repository
+     * references against local repositories.
+     * @param {string} id
+     * @returns {Promise<Object>}
+     */
+    materializePreview(id) {
+        return request('GET', `/api/stores/${encodeURIComponent(id)}/materialize`);
+    },
+
+    /**
+     * Apply materialize.
+     * @param {string} id
+     * @param {Object[]} [resolutions]
+     * @returns {Promise<Object>}
+     */
+    materializeApply(id, resolutions = []) {
+        return request('POST', `/api/stores/${encodeURIComponent(id)}/materialize`, { resolutions });
+    },
+
+    /**
+     * Regenerate workspace artefacts of every project in the store.
+     * @param {string} id
+     * @returns {Promise<Object>}
+     */
+    regenerate(id) {
+        return request('POST', `/api/stores/${encodeURIComponent(id)}/regenerate`);
+    },
+};
+
+/**
  * Namespaced API client.
  *
  * @type {{
  *   repositories: typeof repositories,
  *   projects:     typeof projects,
+ *   stores:       typeof stores,
  *   workspaces:   typeof workspaces,
  *   branches:     typeof branches,
  *   status:       typeof status,
@@ -1138,6 +1441,7 @@ const notes = {
 export const api = {
     repositories,
     projects,
+    stores,
     workspaces,
     branches,
     status,

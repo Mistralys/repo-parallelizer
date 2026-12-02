@@ -474,3 +474,73 @@ test('AC7 — source does not use innerHTML = \'\' for container clearing', asyn
         'dashboard.js must not use innerHTML = \'\' for container clearing — use clearElement() instead',
     );
 });
+
+// ---------------------------------------------------------------------------
+// WP-023 — store select and store badge
+// ---------------------------------------------------------------------------
+
+const _DEFAULT_STORE = { storeId: 'default', kind: 'default', name: 'Default', status: 'ready' };
+const _TEAM_STORE    = { storeId: 'team', kind: 'folder', name: 'Team Store', status: 'ready' };
+
+test('WP-023 — default-only users see no store select and no badge', async () => {
+    api.stores.list = async () => [_DEFAULT_STORE];
+    const container = await renderAndWait();
+    assert.equal(container.querySelector('[name="storeId"]'), null);
+    assert.equal(container.querySelector('.project-store-badge'), null);
+    container.remove();
+});
+
+test('WP-023 — a rejecting api.stores.list renders the dashboard without store UI', async () => {
+    api.stores.list = async () => { throw new Error('boom'); };
+    const container = await renderAndWait();
+    assert.ok(container.querySelector('.project-card'));
+    assert.equal(container.querySelector('[name="storeId"]'), null);
+    container.remove();
+});
+
+test('WP-023 — folder store adds the create select and row badges', async () => {
+    api.stores.list = async () => [_DEFAULT_STORE, _TEAM_STORE];
+    const container = await renderAndWait();
+    assert.ok(container.querySelector('select[name="storeId"]'));
+    assert.ok(container.querySelectorAll('.project-store-badge').length > 0);
+    container.remove();
+});
+
+test('WP-023 — chosen store is sent as storeId; the default choice omits it', async () => {
+    api.stores.list = async () => [_DEFAULT_STORE, _TEAM_STORE];
+    const sent = [];
+    api.projects.create = async (data) => { sent.push(data); return {}; };
+    const container = await renderAndWait();
+    const form = container.querySelector('.create-project-form');
+    form.querySelector('[name="name"]').value = 'one';
+    form.dispatchEvent(new window.Event('submit', { cancelable: true, bubbles: true }));
+    await new Promise((r) => setTimeout(r, 0));
+    form.querySelector('[name="storeId"]').value = 'team';
+    form.querySelector('[name="name"]').value = 'two';
+    form.dispatchEvent(new window.Event('submit', { cancelable: true, bubbles: true }));
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(sent[0].storeId, undefined);
+    assert.equal(sent[1].storeId, 'team');
+    api.projects.create = async () => ({});
+    container.remove();
+});
+
+test('WP-013 — only non-ready folder stores: no create select and the dashboard still renders', async () => {
+    api.stores.list = async () => [_DEFAULT_STORE, { ..._TEAM_STORE, status: 'unavailable' }];
+    const container = await renderAndWait();
+    assert.equal(container.querySelector('[name="storeId"]'), null);
+    assert.ok(container.querySelector('.project-card'));
+    container.remove();
+});
+
+test('WP-013 — a render with stores does not leak them into the next render', async () => {
+    api.stores.list = async () => [_DEFAULT_STORE, _TEAM_STORE];
+    const first = await renderAndWait();
+    assert.ok(first.querySelector('select[name="storeId"]'));
+    first.remove();
+    api.stores.list = async () => { throw new Error('boom'); };
+    const second = await renderAndWait();
+    assert.equal(second.querySelector('[name="storeId"]'), null);
+    assert.equal(second.querySelector('.project-store-badge'), null);
+    second.remove();
+});

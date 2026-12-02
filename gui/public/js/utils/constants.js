@@ -16,6 +16,24 @@
 export const STABLE_WS_ID = 'STABLE';
 
 /**
+ * ID of the built-in (default) project store.
+ *
+ * Mirrors `DEFAULT_STORE_ID` in `src/models/store/store.types.ts`; the GUI has
+ * no build step and cannot import across the GUI/server boundary.
+ *
+ * @type {string}
+ */
+export const DEFAULT_STORE_ID = 'default';
+
+/**
+ * Kebab-case ID rule: lowercase letters and digits in groups separated by
+ * single hyphens. Mirrors `isValidKebabCase` in `src/utils/slug.ts`.
+ *
+ * @type {RegExp}
+ */
+export const KEBAB_CASE_PATTERN = /^[a-z0-9]+(-[a-z0-9]+)*$/;
+
+/**
  * Short application name used in browser tab titles.
  *
  * @type {string}

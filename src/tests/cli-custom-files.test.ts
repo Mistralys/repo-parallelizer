@@ -12,6 +12,7 @@ import { RepositoryInfoSyncOrchestrator } from '../orchestration/repository-info
 import { resolveMainFolderPath } from '../orchestration/repository-main-folder.js';
 import {
     runCustomFilesCommand,
+    CUSTOM_FILES_HELP,
     createDefaultCustomFilesDeps,
     EXIT_OK,
     EXIT_ERROR,
@@ -51,6 +52,7 @@ function makeHarness(stdin = ''): Harness {
         readStdin: async () => stdin,
         out: (t) => { out += t; },
         err: (t) => { err += t; },
+        stdoutIsTerminal: false,
     };
     return {
         deps,
@@ -325,4 +327,43 @@ test('createDefaultCustomFilesDeps(): regeneration leaves a repository\'s alread
 
         assert.ok(fs.existsSync(filePath), 'the already-committed file must not have been deleted by the regeneration run');
     });
+});
+
+test('show emits content byte-exact when stdout is not a terminal and escaped on a terminal', async () => {
+    const h = makeHarness();
+    h.deps.projectManager.addCustomFile('demo', { Directory: '', FileName: 'x.txt', Label: 'Raw', Description: '', Content: 'a\tb\rc\u001bd\n', ListInAgents: false });
+    assert.strictEqual(await h.run('show', 'demo', 'x.txt'), EXIT_OK, h.stderr());
+    assert.strictEqual(h.stdout(), 'a\tb\rc\u001bd\n');
+
+    const t = makeHarness();
+    t.deps.stdoutIsTerminal = true;
+    t.deps.projectManager.addCustomFile('demo', { Directory: '', FileName: 'x.txt', Label: 'Raw', Description: '', Content: 'a\tb\rc\u001bd\n', ListInAgents: false });
+    assert.strictEqual(await t.run('show', 'demo', 'x.txt'), EXIT_OK, t.stderr());
+    assert.strictEqual(t.stdout(), 'a\\x09b\\x0dc\\x1bd\n');
+});
+
+test('list escapes control characters in a label; list --json parses back to the identical value', async () => {
+    const h = makeHarness();
+    h.deps.projectManager.addCustomFile('demo', { Directory: '', FileName: 'x.txt', Label: 'Evil\u001b[2Jlabel\u009b', Description: '', Content: 'x', ListInAgents: false });
+    assert.strictEqual(await h.run('list', 'demo'), EXIT_OK, h.stderr());
+    assert.ok(!h.stdout().includes('\u001b') && !h.stdout().includes('\u009b'));
+    assert.match(h.stdout(), /Evil\\x1b\[2Jlabel\\x9b/);
+
+    const j = makeHarness();
+    j.deps.projectManager.addCustomFile('demo', { Directory: '', FileName: 'x.txt', Label: 'Evil\u001b\u009b\u2028', Description: '', Content: 'x', ListInAgents: false });
+    assert.strictEqual(await j.run('list', 'demo', '--json'), EXIT_OK, j.stderr());
+    assert.ok(!/[\u007f-\u009f\u2028]/.test(j.stdout()));
+    assert.deepStrictEqual(JSON.parse(j.stdout()), j.deps.projectManager.listCustomFiles('demo'));
+});
+
+test('show --json escapes C1 characters and parses back to the identical definition', async () => {
+    const h = makeHarness();
+    h.deps.projectManager.addCustomFile('demo', { Directory: '', FileName: 'x.txt', Label: 'L', Description: '', Content: 'c1\u0085\u009bend', ListInAgents: false });
+    assert.strictEqual(await h.run('show', 'demo', 'x.txt', '--json'), EXIT_OK, h.stderr());
+    assert.ok(!/[\u007f-\u009f]/.test(h.stdout()));
+    assert.strictEqual(JSON.parse(h.stdout()).Content, 'c1\u0085\u009bend');
+});
+
+test('help documents the byte-exact/escape behaviour', () => {
+    assert.match(CUSTOM_FILES_HELP, /control characters in the content are shown as escapes; redirected output is byte-exact/);
 });

@@ -8,8 +8,7 @@ import type { AppConfig } from '../../config/config.types.js';
 import type { GitStatusInfo } from '../../git/git.types.js';
 import type { ProjectData } from '../../models/project/project.types.js';
 import type { WorkspaceInfo } from '../../models/workspace/workspace.types.js';
-import { NotFoundError } from '../../errors.js';
-import { sendJson, sendError } from '../requestUtils.js';
+import { errorStatus, sendJson, sendError } from '../requestUtils.js';
 
 // ---------------------------------------------------------------------------
 // Response shape
@@ -96,7 +95,7 @@ export function registerStatusRoutes(
             }
             return ws;
         } catch (err) {
-            sendError(res, 404, err instanceof Error ? err.message : 'Not found.');
+            sendError(res, errorStatus(err, 404), err instanceof Error ? err.message : 'Not found.');
             return undefined;
         }
     }
@@ -153,11 +152,8 @@ export function registerStatusRoutes(
         try {
             await pollingManager.refreshWorkspace(projectId, workspaceId);
         } catch (err) {
-            if (err instanceof NotFoundError) {
-                sendError(res, 404, err.message);
-            } else {
-                sendError(res, 500, 'Internal server error.');
-            }
+            const status = errorStatus(err, 500);
+            sendError(res, status, status === 500 || !(err instanceof Error) ? 'Internal server error.' : err.message);
             return;
         }
 

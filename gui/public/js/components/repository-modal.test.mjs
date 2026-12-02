@@ -698,3 +698,30 @@ test('AC8: closing the modal restores focus to the element that opened it', asyn
     assert.equal(document.activeElement, outsideBtn);
     assert.equal(getOverlay(), null, 'overlay should be removed from the DOM');
 });
+
+test('ID check: a non-kebab-case ID blocks the submit with a message; empty and kebab-case IDs submit', async () => {
+    const getIdInput = () => document.querySelector('[name="id"]');
+    const promise = showRepositoryModal({ mode: 'create' });
+    getUrlInput().value = 'https://github.com/org/new-repo.git';
+    getIdInput().value = 'My Repo';
+    submitForm();
+    await wait(0);
+    assert.equal(createCalls.length, 0);
+    const msg = getIdInput().closest('.form-group').querySelector('.field-error');
+    assert.equal(msg.hidden, false);
+    assert.ok(msg.textContent.length > 0);
+
+    getIdInput().value = 'my-repo';
+    submitForm();
+    await promise;
+    assert.equal(createCalls.length, 1);
+    assert.equal(createCalls[0].id, 'my-repo');
+
+    createCalls.length = 0;
+    const promise2 = showRepositoryModal({ mode: 'create' });
+    getUrlInput().value = 'https://github.com/org/other.git';
+    submitForm();
+    await promise2;
+    assert.equal(createCalls.length, 1);
+    assert.equal('id' in createCalls[0], false);
+});

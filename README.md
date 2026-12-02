@@ -14,13 +14,33 @@ Set up a project once, then spin up parallel workspaces for the main branch, a f
 - **Parallel workspaces** — create multiple independent workspaces per project, each with its own branch assignments and cloned copies.
 - **Coordinated branch switching** — switch branches across the repos in a workspace in one operation, with conflict detection.
 - **Open in VS Code** — generated `.code-workspace` files let you open a workspace right away.
-- **Workspace index files** — each workspace gets a generated `README.md`, `AGENTS.md`, and `CLAUDE.md` listing its repositories; content you add by hand outside the generated block is preserved.
+- **Workspace index files** — each workspace gets a generated `README.md`, `AGENTS.md`, and `CLAUDE.md` listing its repositories, directives, and an optional role per repository; content you add by hand outside the generated block is preserved.
 - **Project custom files** — define scripts, notes, or config once on a project and have them written into its workspaces.
 - **Git status overview** — see current branches, uncommitted changes, and unfetched commits in the GUI.
 - **Workspace health checks** — detect and fix drift such as missing repos, stale workspace files, and credential errors.
 - **Share repository info through git** — opt in per repository to sync its name, description, and custom files.
 - **Private repository support** — per-host credential management for cloning private repositories.
+- **Agent directives and repository roles** — define durable rules and per-repository roles once, and have them rendered into the generated workspace files.
+- **Project stores** — keep project definitions in the built-in store or in shared folder stores (for example a git checkout).
 - **Web GUI and command line** — manage everything in the browser, or use the interactive terminal menu.
+
+## Project stores
+
+A **project store** holds project definitions: name, description, repositories, directives, repository roles and custom files. The built-in **default store** lives in Paralizer's own storage and always exists. You can add **folder stores**: ordinary folders (often a git checkout) whose project definitions others can share.
+
+- **Create or connect** a folder store in **Settings > Storage**, or with `paralizer storage create` / `paralizer storage connect`.
+- **Trust:** connecting a store that others wrote is trust-gated. Its content ends up in generated workspace files read by agents, so review the preview and acknowledge it before connecting; a changed store asks for a new review. Re-pointing a store to a different folder (`paralizer storage edit --path`) needs the same trust acknowledgement (`--trust`), and the preview flags custom files that auto-run (`[AUTO-RUN CONFIG]`).
+- **Materialize and aliases:** repositories in a store are referenced by URL. Materialize registers the store's repositories locally; an alias maps a store repository to one you already have registered under another ID.
+- **Move** a project between stores from its **Storage** section, or with `paralizer storage move`.
+- **Disconnect and reconnect** a store at any time. Disconnecting only unregisters the folder; its content is never deleted, and project IDs stay unique across all connected stores.
+- **No built-in sync:** Paralizer does not sync stores. Keep a store folder under git, in a sync tool of your choice, or local only.
+- **Notes stay local:** workspace and repository notes are machine-local and never written into a store.
+
+```bash
+paralizer storage list
+paralizer storage connect ../team-store
+paralizer repo-roles set my-project my-repo --text "Backend API"
+```
 
 ## Requirements
 

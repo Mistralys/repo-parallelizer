@@ -1,5 +1,60 @@
 # Changelog
 
+## v1.7.0 - Project Stores & Directives
+
+**Projects can now live in shared project stores, connected through an explicit trust check.**
+Owners can define directive rules for the generated workspace AGENTS.md and give each repository
+an optional role, from the command line or the GUI. The generated AGENTS.md also lists the
+project's other workspaces and gives clearer git and instruction-file guidance. The local API
+and store handling are hardened against forged markers and malicious store content.
+
+- Stores: Projects can live in shared folder stores that are connected through a trust check.
+- CLI: Added `paralizer storage` to manage project stores, including trust-gated connect.
+- CLI: Added `paralizer regenerate [<project-id>] [--workspace <ID>] [--store <store-id>]` to refresh generated files.
+- REST: Added `/api/stores` endpoints; projects accept `storeId` and move via `PUT /api/projects/:id/store`.
+- GUI: Project page gained a Storage section to see the current store and move the project.
+- GUI: Dashboard create-project form gained a store select and project cards a store badge.
+- GUI: Materialize dialog and alias form validate inline and keep typed values after a rejected add.
+- GUI: Store and repository IDs are checked for kebab-case before submitting.
+- Stores: Unavailable or invalid stores now answer 409; malformed materialize resolutions answer 400.
+- Stores: The too-many-projects problem now names the first ignored project.
+- Stores: A store marker with a whitespace-only Name is now invalid.
+- Stores: The unused git setting in store registrations was removed.
+- Projects: A project Name that is blank after trimming is now rejected on create and update.
+- Projects: Moving a project through the REST API now writes the `move-project` audit entry.
+- CLI: Added `paralizer directives` to list, add, update, and delete project and workspace directives.
+- GUI: Added a Directives tab on the project page and a Workspace directives section.
+- REST: Added project and workspace directive endpoints and a repository role endpoint.
+- CLI: Added `paralizer repo-roles` to list, set, and clear per-project repository roles.
+- GUI: Project repository table gained a click-to-edit Role / relations column.
+- CLI: Repository role changes refresh generated workspace files; a failed refresh exits with code 2.
+- CLI: All command groups now share one service graph, honour `PARALIZER_CONFIG_PATH`, and log errors.
+- CLI: `paralizer help` lists the new commands; AGENTS.md hints at the directives and repo-roles commands.
+- Workspaces: AGENTS.md Agent Directives now list project and workspace rules, project rules first.
+- Workspaces: README and AGENTS Repositories table gained an optional Role / relations column.
+- Workspaces: AGENTS.md now has a Workspaces table of sibling workspaces, STABLE first, current marked.
+- Workspaces: Sibling workspaces' Workspaces table refreshes after create, rename, or delete.
+- Workspaces: A failed sibling refresh is logged as a warning and never affects the operation.
+- Workspaces: AGENTS.md now guides agents to check git state with read-only git commands.
+- Workspaces: AGENTS.md now lists each repository's instruction files to read, in table order.
+- Workspaces: AGENTS.md directives are scoped to the generated overview and apply to every repository.
+- Workspaces: AGENTS.md always mentions the `.workspace/` folder; Custom/Repository Files gained an intro.
+- Workspaces: Fixed GUI regeneration omitting the Repository Files section; it now matches the CLI.
+- Workspaces: Renaming a workspace to an invalid ID is now rejected before anything is written.
+- Security: Table cell and directive text can no longer forge generated markers; line breaks are collapsed.
+- Security: The local API rejects foreign Host headers, cross-origin writes and non-JSON write bodies.
+- Security: Re-pointing a store now requires a trust acknowledgement; `storage edit --path` needs `--trust`.
+- Security: Store preview refuses symlinked `.workspace` folders or markers and caps the marker size.
+- Security: Store repository URLs like `ssh://-user@host/...` are rejected; the path-overlap check always runs.
+- Security: Store previews flag custom files that can auto-run code (`[AUTO-RUN CONFIG]` in the CLI, badge in the GUI).
+- Security: CLI output escapes terminal control, line separator and bidi characters in store-sourced text.
+- Security: Project Name (200), project Description (2000) and workspace Description (2000) are length-capped.
+- Security: A store lists at most 1000 projects; moving a project and store regenerate are audit-logged.
+- Code: Store path guard, overlap check and marker reader share one implementation.
+- Code: API routes parse request bodies with one shared helper; error responses are unchanged.
+- Tests: Added coverage for stores, directives, repository roles, the Workspaces section and CLI commands.
+- Tests: Added golden baselines with a `capture-golden` script and boundary tests for the size caps.
+
 ## v1.6.0 - Workspace Info & Custom Files
 
 **Projects can now define custom files that are written into every workspace.**
@@ -85,38 +140,7 @@ matching is also more reliable, and a new in-app guide walks through setting up 
 - CLI: Added menu refresh after a successful build.
 - CLI: Fixed Windows cmd launcher script path.
 
-## v0.5.0 - Branch Quick-Switch and Browse Button
-- GUI: Added branch quick-switch popover to switch repo branches from the workspace detail view.
-- GUI: Added "Browse" button per repository row linking to a configurable webserver URL.
-- GUI: Added Webserver URL section to the settings page.
-- Config: Added `webserverUrl` field with API endpoints for reading and persisting the value.
-- Docs: Trimmed README to essential content.
+---
 
-## 0.4.0 - Launch External Apps
-- Server: Added cross-platform external app launcher with detached process spawning.
-- GUI: Added "Open in VS Code" button on workspace detail page.
-- GUI: Added "Open" button per repository row for GitHub Desktop.
-- CLI: Added interactive menu with setup, GUI launch, and docs generation.
-- CLI: Added first-time setup wizard with config prompts and validation.
-- CLI: Added CTX Generator integration for documentation generation.
-- Launcher: Added `menu.sh` (Unix) and `menu.cmd` (Windows) launcher scripts.
-
-## v0.3.0 - Git Module
-- Git: Added core type definitions for results, status, branches, and clone options.
-- Git: Added CLI wrapper with shell-injection-safe spawning.
-- Git: Added repository cloning with depth and branch options.
-- Git: Added seven stateless branch helpers for listing, switching, and detection.
-- Git: Added status aggregation with parallel queries and conflict detection.
-
-## v0.2.0 - Models and Storage
-- Storage: Added idempotent folder initialization with default seed files.
-- Repository: Added full CRUD manager with slug inference from URLs.
-- Project: Added full CRUD manager with auto-generated STABLE workspace.
-- Workspace: Added full CRUD manager with STABLE guard protection.
-
-## v0.1.0 - Foundation
-- Project: Initial scaffold with TypeScript build pipeline.
-- Config: Added config loader with path resolution.
-- Storage: Added generic typed JSON read/write utilities.
-- Utils: Added slug generation, validation, and URL inference.
-- Utils: Added path resolution helpers.
+Older versions are archived in [docs/changelog-history](docs/changelog-history).
+Most recent archive: [v0.5](docs/changelog-history/v0/v0.5.md).

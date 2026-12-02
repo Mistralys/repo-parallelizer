@@ -144,6 +144,24 @@ export function escapesRootViaRealpath(targetPath: string, resolvedRoot: string)
 }
 
 /**
+ * True when two paths overlap: they are equal, or one contains the other.
+ * Checked lexically and again after realpath resolution, so an overlap that
+ * only exists through a symlinked parent is found too.
+ *
+ * **Equality counts as overlap.** `pathsOverlap(a, a)` is `true`; callers that
+ * need "strictly nested" must compare for equality themselves.
+ *
+ * @throws {Error} When realpath resolution fails (e.g. a symlink cycle).
+ */
+export function pathsOverlap(a: string, b: string): boolean {
+    const pairs: Array<[string, string]> = [
+        [path.resolve(a), path.resolve(b)],
+        [bestEffortRealpath(path.resolve(a)), bestEffortRealpath(path.resolve(b))],
+    ];
+    return pairs.some(([x, y]) => x === y || isLexicallyContained(x, y) || isLexicallyContained(y, x));
+}
+
+/**
  * Shape check: rejects a target path that already exists on disk as a
  * directory, so a degenerate collision (e.g. something named `README.md`
  * that is actually a folder) is reported as rejected rather than crashing

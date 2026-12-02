@@ -76,6 +76,8 @@ export function mockResponse(): MockResponse {
     };
 
     const res = new EventEmitter() as unknown as ServerResponse;
+    (res as { headersSent: boolean }).headersSent = false;
+    (res as { writableEnded: boolean }).writableEnded = false;
 
     (res as unknown as {
         writeHead(status: number, headers?: Record<string, string | number>): void;
@@ -84,10 +86,12 @@ export function mockResponse(): MockResponse {
         if (headers !== undefined) {
             mock.headers = { ...headers };
         }
+        (res as { headersSent: boolean }).headersSent = true;
     };
 
     (res as unknown as { end(body?: string): void }).end = (body?: string) => {
         mock.body = body ?? '';
+        (res as { writableEnded: boolean }).writableEnded = true;
     };
 
     mock.res = res;
@@ -112,6 +116,8 @@ export function mockStreamResponse(): MockStreamResponse {
     };
 
     const res = new EventEmitter() as unknown as ServerResponse;
+    (res as { headersSent: boolean }).headersSent = false;
+    (res as { writableEnded: boolean }).writableEnded = false;
 
     (res as unknown as {
         writeHead(status: number, headers?: Record<string, string | number>): void;
@@ -120,11 +126,13 @@ export function mockStreamResponse(): MockStreamResponse {
         if (headers !== undefined) {
             mock.headers = { ...headers };
         }
+        (res as { headersSent: boolean }).headersSent = true;
     };
 
     (res as unknown as { end(body?: string): void }).end = (body?: string) => {
         void body;
         mock.endCalled = true;
+        (res as { writableEnded: boolean }).writableEnded = true;
     };
 
     // The ReadStream.pipe(res) destination needs `write` and `end` on the writable side.
