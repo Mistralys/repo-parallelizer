@@ -30,7 +30,7 @@ import type { AppConfig, StoreRegistrationConfig } from '../config/config.types.
 import type { ErrorLogManager } from '../error-log/error-log.manager.js';
 import { NotFoundError, StoreConflictError, StoreReadOnlyError } from '../errors.js';
 import { isExecutableFile } from '../models/file-definition.js';
-import { customFileRelativePath } from '../models/project/custom-file.js';
+import { customFileRelativePath, type CustomFile } from '../models/project/custom-file.js';
 import type { ProjectManager } from '../models/project/project.manager.js';
 import type { ProjectData } from '../models/project/project.types.js';
 import { FolderProjectStore } from '../models/store/folder-project-store.js';
@@ -90,6 +90,8 @@ export interface StoreOrchestratorDeps {
 
 /** A custom file of a previewed project. */
 export interface StorePreviewCustomFile {
+    /** Set for a workspace-level file: the one workspace it is written to. Absent for a project file (every workspace). */
+    workspace?: string;
     path: string;
     label: string;
 
@@ -390,15 +392,11 @@ export class StoreOrchestrator {
             id: project.Id,
             name: project.Name,
             directives: { project: project.Directives?.length ?? 0, workspaces: workspaceDirectives },
-            customFiles: (project.CustomFiles ?? []).map((file) => {
-                const filePath = customFileRelativePath(file);
-                return {
-                    path: filePath,
-                    label: file.Label,
-                    executable: isExecutableFile(file.FileName, file.Content),
-                    autoExecuting: isAutoExecutingConfigPath(filePath),
-                };
-            }),
+            customFiles: [
+                ...(project.CustomFiles ?? []).map((file) => previewFile(file)),
+                ...Object.entries(project.Workspaces).flatMap(([workspaceId, workspace]) =>
+                    (workspace.CustomFiles ?? []).map((file) => previewFile(file, workspaceId))),
+            ],
             repositories: references.map((ref) => ({ id: ref.Id, name: ref.Name, url: ref.Url })),
         };
     }
@@ -824,4 +822,16 @@ export class StoreOrchestrator {
         });
         return moved;
     }
+}
+
+function previewFile(file: CustomFile, workspace?: string): StorePreviewCustomFile {
+    const filePath = customFileRelativePath(file);
+    const entry: StorePreviewCustomFile = {
+        path: filePath,
+        label: file.Label,
+        executable: isExecutableFile(file.FileName, file.Content),
+        autoExecuting: isAutoExecutingConfigPath(filePath),
+    };
+    if (workspace !== undefined) entry.workspace = workspace;
+    return entry;
 }

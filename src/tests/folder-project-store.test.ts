@@ -364,3 +364,25 @@ test('FolderProjectStore requires the locations argument (compile-time check)', 
     const construct = () => new FolderProjectStore({ id: STORE_ID, path: base.root }, base.localState, base.lookup);
     assert.equal(typeof construct, 'function');
 });
+
+test('write: workspace custom files live under workspace-files/{WS}/{id}/ and orphans are removed', () => {
+    const { store, root } = makeFixture();
+    const withFile = (files: ReturnType<typeof customFile>[]) => {
+        const data = sampleProject('alpha');
+        data.Workspaces['DEV'] = { Description: 'Dev', DateCreated: data.DateCreated, DateModified: data.DateModified, CustomFiles: files };
+        return data;
+    };
+
+    store.write(withFile([customFile('w1', 'MARKER', 'dev'), customFile('w2', 'old.txt', 'x')]));
+    assert.deepEqual(
+        tree(projectDir(root, 'alpha')),
+        ['project.json', 'workspace-files/DEV/w1/MARKER', 'workspace-files/DEV/w2/old.txt'],
+    );
+    assert.equal(store.read('alpha')?.Workspaces['DEV'].CustomFiles?.[0].Content, 'dev');
+
+    store.write(withFile([customFile('w1', 'MARKER', 'dev2')]));
+    assert.deepEqual(tree(projectDir(root, 'alpha')), ['project.json', 'workspace-files/DEV/w1/MARKER']);
+
+    store.write(sampleProject('alpha'));
+    assert.deepEqual(tree(projectDir(root, 'alpha')), ['project.json']);
+});

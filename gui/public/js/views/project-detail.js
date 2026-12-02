@@ -54,6 +54,7 @@ import { normaliseProject, normaliseRepo, normaliseWorkspace } from '../utils/no
 import { STABLE_WS_ID, APP_NAME_SHORT } from '../utils/constants.js';
 import { buildCredentialBadge } from '../utils/dom.js';
 import { buildCustomFilesSection } from './project-custom-files.js';
+import { buildTabs } from '../components/tabs.js';
 import { buildProjectDirectivesSection } from './project-directives.js';
 import { buildRepositoryRoleCell } from './project-repository-roles.js';
 import { buildProjectStorageSection } from './project-storage-section.js';
@@ -975,10 +976,6 @@ export async function renderProjectDetail(container, params) {
     if (storageSection) container.appendChild(storageSection);
 
     // ---- Tab navigation ----
-    const tabNav = document.createElement('nav');
-    tabNav.className = 'tab-nav';
-    tabNav.setAttribute('role', 'tablist');
-
     const tabs = [
         { id: 'workspaces', label: 'Workspaces' },
         { id: 'repositories', label: 'Repositories' },
@@ -987,49 +984,13 @@ export async function renderProjectDetail(container, params) {
         { id: 'danger', label: 'Danger Zone' },
     ];
 
-    const panels = {};
-
-    const restoredTab = _activeTab && _activeTab.projectId === projectId
-        ? tabs.findIndex((t) => t.id === _activeTab.tabId)
-        : -1;
-    const activeIndex = restoredTab === -1 ? 0 : restoredTab;
-
-    tabs.forEach((tab, index) => {
-        const isActive = index === activeIndex;
-        const btn = document.createElement('button');
-        btn.type = 'button';
-        btn.className = 'tab-btn' + (isActive ? ' active' : '');
-        btn.textContent = tab.label;
-        btn.setAttribute('role', 'tab');
-        btn.setAttribute('aria-selected', isActive ? 'true' : 'false');
-        btn.setAttribute('aria-controls', `tab-panel-${tab.id}`);
-        btn.dataset.tab = tab.id;
-        tabNav.appendChild(btn);
-
-        const panel = document.createElement('div');
-        panel.id = `tab-panel-${tab.id}`;
-        panel.className = 'tab-panel' + (isActive ? ' active' : '');
-        panel.setAttribute('role', 'tabpanel');
-        panels[tab.id] = panel;
+    // The view re-renders fully after every mutation: restore the tab the user was on.
+    const { nav: tabNav, panels } = buildTabs({
+        tabs,
+        activeId: _activeTab && _activeTab.projectId === projectId ? _activeTab.tabId : undefined,
+        ariaLabel: 'Project sections',
+        onSelect: (tabId) => { _activeTab = { projectId, tabId }; },
     });
-
-    tabNav.addEventListener('click', (e) => {
-        const btn = e.target.closest('.tab-btn');
-        if (!btn) return;
-        const tabId = btn.dataset.tab;
-        _activeTab = { projectId, tabId };
-
-        tabNav.querySelectorAll('.tab-btn').forEach((b) => {
-            b.classList.remove('active');
-            b.setAttribute('aria-selected', 'false');
-        });
-        btn.classList.add('active');
-        btn.setAttribute('aria-selected', 'true');
-
-        Object.values(panels).forEach((p) => p.classList.remove('active'));
-        panels[tabId].classList.add('active');
-    });
-
     container.appendChild(tabNav);
 
     // ---- Repositories panel ----

@@ -34,7 +34,7 @@ import { assertMaxLength } from '../../utils/description.js';
 import { hasOwnKey } from '../../utils/own-property.js';
 import { isValidKebabCase, isValidWorkspaceId } from '../../utils/slug.js';
 import { containsGeneratedMarker } from '../../utils/single-paragraph-text.js';
-import { validateCustomFileInput, CUSTOM_FILE_MAX_CONTENT_BYTES, type CustomFile } from '../project/custom-file.js';
+import { validateCustomFileInput, customFileRelativePath, CUSTOM_FILE_MAX_CONTENT_BYTES, type CustomFile } from '../project/custom-file.js';
 import { validateDirectiveInput, type AgentDirective } from '../project/directive.js';
 import type { ProjectData, ProjectWorkspace } from '../project/project.types.js';
 import { validateRepositoryRole } from '../project/repository-role.js';
@@ -53,6 +53,13 @@ export const STORE_PROJECT_FILE = 'project.json';
 
 /** Folder holding one sub-folder per custom file, relative to the project directory. */
 export const STORE_CUSTOM_FILES_DIR = 'custom-files';
+
+/**
+ * Directory (relative to the project directory) holding the content of
+ * workspace-level custom files, as `workspace-files/{WORKSPACE}/{file-id}/{FileName}`.
+ * Kept apart from `custom-files/` so a project file Id can never collide with it.
+ */
+export const STORE_WORKSPACE_FILES_DIR = 'workspace-files';
 
 /** Maximum size of `project.json`, in bytes. */
 export const STORE_PROJECT_FILE_MAX_BYTES = 1024 * 1024;
@@ -137,6 +144,29 @@ export function customFileContentPath(file: Pick<CustomFile, 'Id' | 'FileName'>)
     return `${STORE_CUSTOM_FILES_DIR}/${file.Id}/${file.FileName}`;
 }
 
+/** Content directory of one workspace's custom files, relative to the project directory. */
+export function workspaceFilesDir(workspaceId: string): string {
+    return `${STORE_WORKSPACE_FILES_DIR}/${workspaceId}`;
+}
+
+/** Path of a workspace-level custom file's content, relative to the project directory. */
+export function workspaceFileContentPath(workspaceId: string, file: Pick<CustomFile, 'Id' | 'FileName'>): string {
+    return `${workspaceFilesDir(workspaceId)}/${file.Id}/${file.FileName}`;
+}
+
+/** The persisted metadata record of a custom file (its content lives in a separate file). */
+function customFileRecord(file: CustomFile): Record<string, unknown> {
+    return {
+        Id: file.Id,
+        Directory: file.Directory,
+        FileName: file.FileName,
+        Label: file.Label,
+        Description: file.Description,
+        ListInAgents: file.ListInAgents,
+        DateModified: file.DateModified,
+    };
+}
+
 /**
  * Serialises a project into its store file set.
  *
@@ -166,6 +196,7 @@ export function serialiseProject(data: ProjectData, repoRefs: ReadonlyArray<Repo
         return out;
     });
 
+    const files: StoreFileSet = [];
     const workspaces: Record<string, unknown> = {};
     for (const [id, ws] of Object.entries(data.Workspaces)) {
         const record: Record<string, unknown> = {
@@ -174,21 +205,18 @@ export function serialiseProject(data: ProjectData, repoRefs: ReadonlyArray<Repo
             DateModified: ws.DateModified,
         };
         if (ws.Directives !== undefined) record['Directives'] = ws.Directives.map(directiveRecord);
+        if (ws.CustomFiles !== undefined) {
+            record['CustomFiles'] = ws.CustomFiles.map((file) => {
+                files.push({ path: workspaceFileContentPath(id, file), content: file.Content });
+                return customFileRecord(file);
+            });
+        }
         workspaces[id] = record;
     }
 
-    const files: StoreFileSet = [];
     const customFiles = data.CustomFiles?.map((file) => {
         files.push({ path: customFileContentPath(file), content: file.Content });
-        return {
-            Id: file.Id,
-            Directory: file.Directory,
-            FileName: file.FileName,
-            Label: file.Label,
-            Description: file.Description,
-            ListInAgents: file.ListInAgents,
-            DateModified: file.DateModified,
-        };
+        return customFileRecord(file);
     });
 
     const json: Record<string, unknown> = {
@@ -370,7 +398,13 @@ function parseDirectives(raw: unknown, scope: string, problems: ProblemCollector
     return accepted;
 }
 
-function parseWorkspaces(raw: unknown, problems: ProblemCollector): Record<string, ProjectWorkspace> {
+function parseWorkspaces(
+    raw: unknown,
+    repositoryIds: readonly string[],
+    source: StoreFileSource,
+    budget: ContentBudget,
+    problems: ProblemCollector,
+): Record<string, ProjectWorkspace> {
     const workspaces: Record<string, ProjectWorkspace> = {};
     if (!isRecord(raw)) {
         problems.add('"Workspaces" must be an object.');
@@ -414,6 +448,13 @@ function parseWorkspaces(raw: unknown, problems: ProblemCollector): Record<strin
         if (hasOwnKey(entry, 'Directives') && entry['Directives'] !== undefined) {
             workspace.Directives = parseDirectives(entry['Directives'], where, problems);
         }
+        if (hasOwnKey(entry, 'CustomFiles') && entry['CustomFiles'] !== undefined) {
+            workspace.CustomFiles = parseCustomFiles(entry['CustomFiles'], repositoryIds, source, problems, {
+                baseDir: workspaceFilesDir(id),
+                scope: `${where}: custom files`,
+                budget,
+            });
+        }
         workspaces[id] = workspace;
     }
     return workspaces;
@@ -424,26 +465,41 @@ interface ContentBudget {
     totalBytes: number;
 }
 
+/** Where one list of custom files lives, and how its problems are labelled. */
+interface CustomFilesParseOptions {
+    /** Content directory relative to the project directory (default: project `custom-files`). */
+    baseDir?: string;
+
+    /** Problem prefix naming the owner, e.g. `Workspace "DEV": custom files`. */
+    scope?: string;
+
+    /** Byte budget shared with the other lists of the same project. */
+    budget?: ContentBudget;
+}
+
 function parseCustomFiles(
     raw: unknown,
     repositoryIds: readonly string[],
     source: StoreFileSource,
     problems: ProblemCollector,
+    options: CustomFilesParseOptions = {},
 ): CustomFile[] {
+    const baseDir = options.baseDir ?? STORE_CUSTOM_FILES_DIR;
+    const prefix = options.scope === undefined ? '' : `${options.scope}: `;
     const accepted: CustomFile[] = [];
     if (!Array.isArray(raw)) {
-        problems.add('"CustomFiles" must be an array.');
+        problems.add(`${prefix}"CustomFiles" must be an array.`);
         return accepted;
     }
     if (raw.length > STORE_MAX_CUSTOM_FILES) {
-        problems.add(`"CustomFiles" has more than ${STORE_MAX_CUSTOM_FILES} entries.`);
+        problems.add(`${prefix}"CustomFiles" has more than ${STORE_MAX_CUSTOM_FILES} entries.`);
         return accepted;
     }
-    const budget: ContentBudget = { totalBytes: 0 };
+    const budget: ContentBudget = options.budget ?? { totalBytes: 0 };
     const ids = new Set<string>();
 
     raw.forEach((entry, index) => {
-        const where = `Custom file ${index + 1}`;
+        const where = `${prefix}Custom file ${index + 1}`;
         if (!isRecord(entry)) {
             problems.add(`${where} must be an object.`);
             return;
@@ -480,13 +536,13 @@ function parseCustomFiles(
         checkNoMarker(label, `${where}: "Label"`, problems);
         checkNoMarker(description, `${where}: "Description"`, problems);
 
-        const contentPath = customFileContentPath({ Id: id, FileName: fileName });
+        const contentPath = `${baseDir}/${id}/${fileName}`;
         // Content must be a regular, non-symlinked file whose exact-case name is listed.
         if (!source.isRegularFile(contentPath)) {
             problems.add(`${where}: content file "${contentPath}" is missing or is not a regular file.`);
             return;
         }
-        if (!source.list(`${STORE_CUSTOM_FILES_DIR}/${id}`).includes(fileName)) {
+        if (!source.list(`${baseDir}/${id}`).includes(fileName)) {
             problems.add(`${where}: content file "${contentPath}" is missing.`);
             return;
         }
@@ -642,7 +698,8 @@ export function parseProject(source: StoreFileSource, projectId: string): ParseP
 
     const references = parseReferences(raw['Repositories'], problems);
     const repositoryIds = references.map((ref) => ref.Id);
-    const workspaces = parseWorkspaces(raw['Workspaces'], problems);
+    const budget: ContentBudget = { totalBytes: 0 };
+    const workspaces = parseWorkspaces(raw['Workspaces'], repositoryIds, source, budget, problems);
 
     const project: Partial<ProjectData> = {
         Id: projectId,
@@ -654,7 +711,17 @@ export function parseProject(source: StoreFileSource, projectId: string): ParseP
         Workspaces: workspaces,
     };
     if (hasOwnKey(raw, 'CustomFiles') && raw['CustomFiles'] !== undefined) {
-        project.CustomFiles = parseCustomFiles(raw['CustomFiles'], repositoryIds, source, problems);
+        project.CustomFiles = parseCustomFiles(raw['CustomFiles'], repositoryIds, source, problems, { budget });
+        // A workspace file may not share a path with a project file (the writer would have to pick one).
+        const projectPaths = new Set(project.CustomFiles.map((f) => customFileRelativePath(f).toLowerCase()));
+        for (const [wsId, ws] of Object.entries(workspaces)) {
+            for (const file of ws.CustomFiles ?? []) {
+                const filePath = customFileRelativePath(file);
+                if (projectPaths.has(filePath.toLowerCase())) {
+                    problems.add(`Workspace "${wsId}": custom file "${filePath}" has the same path as a project custom file.`);
+                }
+            }
+        }
     }
     if (hasOwnKey(raw, 'Directives') && raw['Directives'] !== undefined) {
         project.Directives = parseDirectives(raw['Directives'], 'Project', problems);
@@ -687,6 +754,17 @@ function sha256(text: string): string {
     return createHash('sha256').update(text, 'utf8').digest('hex');
 }
 
+function fingerprintFile(file: CustomFile): Record<string, unknown> {
+    return {
+        directory: file.Directory,
+        fileName: file.FileName,
+        label: file.Label,
+        description: file.Description,
+        listInAgents: file.ListInAgents,
+        contentSha256: sha256(file.Content),
+    };
+}
+
 /**
  * Computes the content fingerprint of a project: a SHA-256 over the
  * instruction-bearing content only (names and descriptions, repository
@@ -705,6 +783,9 @@ export function computeProjectFingerprint(parsed: ParsedProject): string {
         workspaces[id] = {
             description: ws.Description,
             directives: (ws.Directives ?? []).map((d) => d.Text),
+            ...(ws.CustomFiles !== undefined && ws.CustomFiles.length > 0
+                ? { customFiles: ws.CustomFiles.map(fingerprintFile) }
+                : {}),
         };
     }
 
@@ -726,14 +807,7 @@ export function computeProjectFingerprint(parsed: ParsedProject): string {
         workspaces,
         directives: (project.Directives ?? []).map((d) => d.Text),
         roles,
-        customFiles: (project.CustomFiles ?? []).map((file) => ({
-            directory: file.Directory,
-            fileName: file.FileName,
-            label: file.Label,
-            description: file.Description,
-            listInAgents: file.ListInAgents,
-            contentSha256: sha256(file.Content),
-        })),
+        customFiles: (project.CustomFiles ?? []).map(fingerprintFile),
     };
     return sha256(canonicalJson(payload));
 }

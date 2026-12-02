@@ -86,6 +86,8 @@ import { normaliseProject, normaliseWorkspace } from '../utils/normalise.js';
 import { STABLE_WS_ID, APP_NAME_SHORT, CREDENTIAL_MISSING_SENTINEL } from '../utils/constants.js';
 import { clearElement } from '../utils/dom.js';
 import { buildWorkspaceDirectivesSection } from './workspace-directives.js';
+import { buildWorkspaceCustomFilesSection } from './workspace-custom-files.js';
+import { buildTabs } from '../components/tabs.js';
 
 // ---------------------------------------------------------------------------
 // Router reference — injected from app.js via setRouter()
@@ -110,6 +112,22 @@ export function setRouter(router) {
 
 /** Default polling interval in milliseconds (fallback when config fetch fails). */
 const DEFAULT_POLL_INTERVAL_MS = 10_000;
+
+/** Sections of the workspace page, in tab order. The first is the default. */
+const WORKSPACE_TABS = [
+    { id: 'repositories', label: 'Repositories' },
+    { id: 'notes', label: 'Notes' },
+    { id: 'directives', label: 'Directives' },
+    { id: 'custom-files', label: 'Custom Files' },
+];
+
+/**
+ * The tab last used on a workspace page. A new render of the same workspace
+ * (including coming back to it) reopens that tab; another workspace starts on
+ * the default tab.
+ * @type {{ projectId: string, workspaceId: string, tabId: string } | null}
+ */
+let _activeTab = null;
 
 // ---------------------------------------------------------------------------
 // Normalisation helpers — imported from utils/normalise.js
@@ -1374,12 +1392,28 @@ export function renderWorkspaceDetail(container, params) {
         container.appendChild(healthContainerEl);
         renderHealthSection(healthReport);
 
+        // Tabs: the header and the health alert stay above them, always visible.
+        // Panels are hidden, never removed, so the status polling, the refresh
+        // countdown and the auto-saving text fields keep running in the background.
+        const { nav: tabNav, panels } = buildTabs({
+            tabs: WORKSPACE_TABS,
+            activeId: _activeTab && _activeTab.projectId === projectId && _activeTab.workspaceId === wid
+                ? _activeTab.tabId
+                : undefined,
+            idPrefix: 'workspace-tab',
+            ariaLabel: 'Workspace sections',
+            onSelect: (tabId) => { _activeTab = { projectId, workspaceId: wid, tabId }; },
+        });
+        container.appendChild(tabNav);
+        for (const tab of WORKSPACE_TABS) container.appendChild(panels[tab.id]);
+        const repositoriesPanel = panels.repositories;
+
         // Refresh toolbar (between header and status table)
         if (repos.length > 0) {
-            container.appendChild(toolbar);
+            repositoriesPanel.appendChild(toolbar);
         }
 
-        container.appendChild(statusSection);
+        repositoriesPanel.appendChild(statusSection);
 
         // Show "Retry Setup" when the workspace is initialized but some repos
         // have no status data AND are not already covered by a health alert.
@@ -1430,26 +1464,28 @@ export function renderWorkspaceDetail(container, params) {
             });
 
             retryRow.appendChild(retryBtn);
-            container.appendChild(retryRow);
+            repositoriesPanel.appendChild(retryRow);
         }
 
         if (!isStable) {
-            container.appendChild(buildSwitchBranchesButton(projectId, wid));
+            repositoriesPanel.appendChild(buildSwitchBranchesButton(projectId, wid));
         }
 
-        // Description section — always shown below the status table, above Notes.
-        container.appendChild(buildTextFieldSection('Description', 'description', workspace.description, async (description) => {
+        // Notes tab: Description, then Notes.
+        panels.notes.appendChild(buildTextFieldSection('Description', 'description', workspace.description, async (description) => {
             await api.workspaces.update(projectId, wid, { description });
             workspace.description = description;
         }));
 
-        // Notes section — always shown below the status table.
-        container.appendChild(buildNotesSection(workspace.notes, async (notes) => {
+        panels.notes.appendChild(buildNotesSection(workspace.notes, async (notes) => {
             await api.workspaces.update(projectId, wid, { notes });
         }));
 
         // Workspace directives — rules rendered into this workspace's AGENTS.md.
-        container.appendChild(buildWorkspaceDirectivesSection(projectId, wid));
+        panels.directives.appendChild(buildWorkspaceDirectivesSection(projectId, wid));
+
+        // Workspace custom files — files written into this workspace's folder only.
+        panels['custom-files'].appendChild(buildWorkspaceCustomFilesSection(projectId, wid));
 
         // Start polling countdown when there are repos to update.
         if (tbody && repos.length > 0) {

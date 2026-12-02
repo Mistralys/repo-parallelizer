@@ -45,6 +45,10 @@ class MockWorkspaceArtifacts {
         this.record('regenerateProject', [projectId]);
     }
 
+    removeWorkspaceCustomFileCopy(projectId: string, workspaceId: string, file: unknown): void {
+        this.record('removeWorkspaceCustomFileCopy', [projectId, workspaceId, file]);
+    }
+
     // Sibling refresh is tracked separately from `calls` / `shouldThrow` so
     // the AC-20 assertions on the per-workspace choke-point stay unaffected.
     refreshCalls: string[] = [];
@@ -904,4 +908,93 @@ test('GET .../health: getById throwing StoreUnavailableError is answered 409 by 
     assert.ok(mock.statusCode !== undefined, 'a response must have been written');
     assert.strictEqual(mock.statusCode, 409);
     assert.equal(JSON.parse(mock.body).error, 'Store offline.');
+});
+
+// ---------------------------------------------------------------------------
+// Workspace custom files
+// ---------------------------------------------------------------------------
+
+function buildCustomFileSut() {
+    const calls: { method: string; args: unknown[] }[] = [];
+    const stored = (id: string, over: Record<string, unknown> = {}) => ({
+        Id: id, Directory: '', FileName: 'DEV-MARKER', Label: 'Marker', Description: '', Content: 'dev\n',
+        ListInAgents: true, DateModified: '2026-01-01T00:00:00.000Z', ...over,
+    });
+    const guard = (projectId: string, workspaceId: string): void => {
+        if (projectId !== 'proj-a') throw new NotFoundError(`project "${projectId}" does not exist`);
+        if (workspaceId !== 'DEV') throw new NotFoundError(`workspace "${workspaceId}" does not exist`);
+    };
+    const projectManager = {
+        listWorkspaceCustomFiles(projectId: string, wid: string) { calls.push({ method: 'list', args: [projectId, wid] }); guard(projectId, wid); return [stored('f1')]; },
+        addWorkspaceCustomFile(projectId: string, wid: string, input: { FileName: string }) {
+            calls.push({ method: 'add', args: [projectId, wid, input] });
+            guard(projectId, wid);
+            if (input.FileName === 'clash') throw new Error('Another custom file already uses the path "clash".');
+            return stored('f2', { FileName: input.FileName });
+        },
+        updateWorkspaceCustomFile(projectId: string, wid: string, id: string, input: { FileName: string }) {
+            calls.push({ method: 'update', args: [projectId, wid, id, input] });
+            guard(projectId, wid);
+            if (id !== 'f1') throw new NotFoundError(`Custom file "${id}" does not exist`);
+            return { previous: stored('f1'), updated: stored('f1', { FileName: input.FileName }) };
+        },
+        removeWorkspaceCustomFile(projectId: string, wid: string, id: string) {
+            calls.push({ method: 'remove', args: [projectId, wid, id] });
+            guard(projectId, wid);
+            if (id !== 'f1') throw new NotFoundError(`Custom file "${id}" does not exist`);
+            return stored('f1');
+        },
+    };
+    return { ...buildSut({ projectManager }), calls };
+}
+
+const WS_FILE_BODY = { fileName: 'DEV-MARKER', label: 'Marker', content: 'dev\n' };
+
+test('workspace custom-file endpoints act on the route workspace and regenerate only that workspace', async () => {
+    const { router, artifacts, calls } = buildCustomFileSut();
+    const base = '/api/projects/proj-a/workspaces/DEV/custom-files';
+
+    assert.strictEqual((await sendWs(router, 'GET', base)).statusCode, 200);
+    assert.strictEqual((await sendWs(router, 'POST', base, WS_FILE_BODY)).statusCode, 201);
+    assert.strictEqual((await sendWs(router, 'PUT', `${base}/f1`, { ...WS_FILE_BODY, fileName: 'MOVED' })).statusCode, 200);
+    assert.strictEqual((await sendWs(router, 'DELETE', `${base}/f1`)).statusCode, 204);
+
+    for (const call of calls) assert.strictEqual(call.args[1], 'DEV');
+    assert.deepEqual(artifacts.calls.map((c) => c.method), [
+        'regenerateWorkspace',                // add
+        'removeWorkspaceCustomFileCopy',      // update moved the file: old copy removed first
+        'regenerateWorkspace',
+        'removeWorkspaceCustomFileCopy',      // delete
+        'regenerateWorkspace',
+    ]);
+    for (const call of artifacts.calls) {
+        assert.deepEqual(call.args.slice(0, 2), ['proj-a', 'DEV']);
+    }
+});
+
+test('workspace custom-file update that keeps the path does not remove a copy', async () => {
+    const { router, artifacts } = buildCustomFileSut();
+    const res = await sendWs(router, 'PUT', '/api/projects/proj-a/workspaces/DEV/custom-files/f1', WS_FILE_BODY);
+    assert.strictEqual(res.statusCode, 200);
+    assert.deepEqual(artifacts.calls.map((c) => c.method), ['regenerateWorkspace']);
+});
+
+test('workspace custom-file endpoints: 404 for unknown workspace/file, 400 for bad body or validation', async () => {
+    const { router, artifacts } = buildCustomFileSut();
+    const base = '/api/projects/proj-a/workspaces/DEV/custom-files';
+
+    assert.strictEqual((await sendWs(router, 'GET', '/api/projects/proj-a/workspaces/NOPE/custom-files')).statusCode, 404);
+    assert.strictEqual((await sendWs(router, 'POST', '/api/projects/proj-a/workspaces/NOPE/custom-files', WS_FILE_BODY)).statusCode, 404);
+    assert.strictEqual((await sendWs(router, 'PUT', `${base}/zzz`, WS_FILE_BODY)).statusCode, 404);
+    assert.strictEqual((await sendWs(router, 'DELETE', `${base}/zzz`)).statusCode, 404);
+    assert.strictEqual((await sendWs(router, 'POST', base, { label: 'x', content: '' })).statusCode, 400);
+    assert.strictEqual((await sendWs(router, 'POST', base, { ...WS_FILE_BODY, fileName: 'clash' })).statusCode, 400);
+    assert.deepEqual(artifacts.calls, []);
+});
+
+test('workspace custom-file mutation still succeeds when the artefact sync fails', async () => {
+    const { router, artifacts } = buildCustomFileSut();
+    artifacts.shouldThrow = true;
+    assert.strictEqual((await sendWs(router, 'POST', '/api/projects/proj-a/workspaces/DEV/custom-files', WS_FILE_BODY)).statusCode, 201);
+    assert.strictEqual((await sendWs(router, 'DELETE', '/api/projects/proj-a/workspaces/DEV/custom-files/f1')).statusCode, 204);
 });

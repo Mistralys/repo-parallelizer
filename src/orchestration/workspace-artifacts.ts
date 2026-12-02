@@ -238,7 +238,7 @@ export class WorkspaceArtifactsOrchestrator {
             })),
             projectDirectives: (project.Directives ?? []).map((directive) => directive.Text),
             workspaceDirectives: (workspaceMeta.Directives ?? []).map((directive) => directive.Text),
-            customFiles: (project.CustomFiles ?? [])
+            customFiles: [...(project.CustomFiles ?? []), ...(workspaceMeta.CustomFiles ?? [])]
                 .filter((file) => file.ListInAgents)
                 .map((file) => ({
                     path: customFileRelativePath(file),
@@ -321,7 +321,8 @@ export class WorkspaceArtifactsOrchestrator {
             this.config.projectsFolder,
             projectId,
             workspaceId,
-            project.CustomFiles ?? [],
+            // Workspace files go last, so they are written after the project's.
+            [...(project.CustomFiles ?? []), ...(workspaceMeta.CustomFiles ?? [])],
             repositories.map((repo) => repo.Id),
         );
 
@@ -351,6 +352,23 @@ export class WorkspaceArtifactsOrchestrator {
         for (const workspaceId of Object.keys(project.Workspaces)) {
             removeCustomFileCopy(this.config.projectsFolder, projectId, workspaceId, file);
         }
+    }
+
+    /**
+     * Deletes the on-disk copy of a workspace-level custom file from its
+     * workspace only, pruning directories left empty. Used when such a file
+     * is deleted or moved/renamed (pass the *previous* definition). Callers
+     * should follow up with {@link regenerateWorkspace}.
+     *
+     * @throws {Error} If the project does not exist.
+     */
+    removeWorkspaceCustomFileCopy(projectId: string, workspaceId: string, file: CustomFile): void {
+        if (!this.projectManager.getById(projectId)) {
+            throw new Error(
+                `Cannot remove workspace custom file copy: project with ID "${projectId}" does not exist.`
+            );
+        }
+        removeCustomFileCopy(this.config.projectsFolder, projectId, workspaceId, file);
     }
 
     /**

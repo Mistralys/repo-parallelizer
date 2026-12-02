@@ -25,6 +25,14 @@ export interface ProjectWorkspace {
      * bump was needed.
      */
     Directives?: AgentDirective[];
+
+    /**
+     * Custom files written into this workspace's folder only (the project's
+     * own `CustomFiles` go into every workspace). Optional; absent means
+     * none. Travels with the workspace on rename. No `SCHEMA_VERSION` bump
+     * was needed.
+     */
+    CustomFiles?: CustomFile[];
 }
 
 /**

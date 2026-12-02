@@ -12,6 +12,7 @@ import type { WorkspaceInfo } from '../../models/workspace/workspace.types.js';
 import { errorStatus, sendJson, sendError, readStringField, readObjectBody } from '../requestUtils.js';
 import { getWorkspaceFilePath } from '../../orchestration/vscode-workspace.js';
 import { checkWorkspaceHealth } from '../../orchestration/workspace-health.js';
+import { readCustomFileBody } from '../custom-file-body.js';
 import { launchApplication, launchTerminal } from '../app-launcher.js';
 
 // ---------------------------------------------------------------------------
@@ -44,6 +45,10 @@ import { launchApplication, launchTerminal } from '../app-launcher.js';
  * | POST   | /api/projects/:id/workspaces/:wid/directives                     | 201     | 400/404     |
  * | PUT    | /api/projects/:id/workspaces/:wid/directives/:directiveId        | 200     | 400/404     |
  * | DELETE | /api/projects/:id/workspaces/:wid/directives/:directiveId        | 204     | 400/404     |
+ * | GET    | /api/projects/:id/workspaces/:wid/custom-files                   | 200     | 404         |
+ * | POST   | /api/projects/:id/workspaces/:wid/custom-files                   | 201     | 400/404     |
+ * | PUT    | /api/projects/:id/workspaces/:wid/custom-files/:fileId           | 200     | 400/404     |
+ * | DELETE | /api/projects/:id/workspaces/:wid/custom-files/:fileId           | 204     | 404         |
  *
  * The workspace directive mutations (body `{ text }`) are followed by a
  * best-effort `regenerateWorkspace()` of that workspace only; a failure is
@@ -235,6 +240,98 @@ export function registerWorkspaceRoutes(
         regenerateBestEffort('delete-workspace-directive', projectId, workspaceId);
         res.writeHead(204, {});
         res.end('');
+    });
+
+    // ------------------------------------------------------------------
+    // Workspace custom files — /api/projects/:id/workspaces/:wid/custom-files[/:fileId]
+    //
+    //   Same body/response shapes as the project-level custom-file routes,
+    //   but the file is written into this workspace's folder only. Delete and
+    //   move/rename first remove the previous on-disk copy. A sync failure is
+    //   logged as a warning and does not change the response.
+    // ------------------------------------------------------------------
+
+    router.get('/api/projects/:id/workspaces/:wid/custom-files', (
+        _req: IncomingMessage,
+        res: ServerResponse,
+        params: Record<string, string>,
+    ): void => {
+        try {
+            sendJson(res, 200, projectManager.listWorkspaceCustomFiles(params['id'], params['wid']));
+        } catch (err) {
+            sendError(res, errorStatus(err, 404), err instanceof Error ? err.message : 'Workspace not found.');
+        }
+    });
+
+    router.post('/api/projects/:id/workspaces/:wid/custom-files', async (
+        req: IncomingMessage,
+        res: ServerResponse,
+        params: Record<string, string>,
+    ): Promise<void> => {
+        const projectId = params['id'];
+        const workspaceId = params['wid'];
+        const input = await readCustomFileBody(req, res);
+        if (input === undefined) return;
+
+        try {
+            const created = projectManager.addWorkspaceCustomFile(projectId, workspaceId, input);
+            regenerateBestEffort('add-workspace-custom-file', projectId, workspaceId);
+            sendJson(res, 201, created);
+        } catch (err) {
+            sendError(res, errorStatus(err, 400), err instanceof Error ? err.message : 'Could not add custom file.');
+        }
+    });
+
+    router.put('/api/projects/:id/workspaces/:wid/custom-files/:fileId', async (
+        req: IncomingMessage,
+        res: ServerResponse,
+        params: Record<string, string>,
+    ): Promise<void> => {
+        const projectId = params['id'];
+        const workspaceId = params['wid'];
+        const input = await readCustomFileBody(req, res);
+        if (input === undefined) return;
+
+        try {
+            const { previous, updated } = projectManager.updateWorkspaceCustomFile(
+                projectId, workspaceId, params['fileId'], input,
+            );
+            try {
+                // A moved or renamed file must not leave its old copy behind.
+                if (previous.Directory !== updated.Directory || previous.FileName !== updated.FileName) {
+                    workspaceArtifactsOrchestrator.removeWorkspaceCustomFileCopy(projectId, workspaceId, previous);
+                }
+            } catch (err) {
+                logArtifactWarning('update-workspace-custom-file', projectId, workspaceId, err);
+            }
+            regenerateBestEffort('update-workspace-custom-file', projectId, workspaceId);
+            sendJson(res, 200, updated);
+        } catch (err) {
+            sendError(res, errorStatus(err, 400), err instanceof Error ? err.message : 'Could not update custom file.');
+        }
+    });
+
+    router.delete('/api/projects/:id/workspaces/:wid/custom-files/:fileId', (
+        _req: IncomingMessage,
+        res: ServerResponse,
+        params: Record<string, string>,
+    ): void => {
+        const projectId = params['id'];
+        const workspaceId = params['wid'];
+
+        try {
+            const removed = projectManager.removeWorkspaceCustomFile(projectId, workspaceId, params['fileId']);
+            try {
+                workspaceArtifactsOrchestrator.removeWorkspaceCustomFileCopy(projectId, workspaceId, removed);
+            } catch (err) {
+                logArtifactWarning('delete-workspace-custom-file', projectId, workspaceId, err);
+            }
+            regenerateBestEffort('delete-workspace-custom-file', projectId, workspaceId);
+            res.writeHead(204, {});
+            res.end('');
+        } catch (err) {
+            sendError(res, errorStatus(err, 404), err instanceof Error ? err.message : 'Custom file not found.');
+        }
     });
 
     // Helper: augment a WorkspaceInfo with an `Initialized` boolean and `FolderPath` string.

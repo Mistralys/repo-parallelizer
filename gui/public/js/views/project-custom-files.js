@@ -76,14 +76,50 @@ export function isExecutableHint(fileName, content) {
 }
 
 /**
+ * What differs between the project-level and the workspace-level section:
+ * the explanatory texts and the API calls (already bound to their owner).
+ *
+ * @typedef {Object} CustomFilesScope
+ * @property {string} intro - Explanatory paragraph above the list.
+ * @property {string} caption - Table caption (screen readers).
+ * @property {string} deleteEffect - Sentence in the delete confirmation naming what is removed from disk.
+ * @property {string} pathPrefixLabel - Prefix shown before the path in the editor.
+ * @property {function(Object): Promise<Object>} create
+ * @property {function(string, Object): Promise<Object>} update
+ * @property {function(string): Promise<void>} remove
+ */
+
+/**
+ * Builds the project-level scope: files copied into every workspace.
+ *
+ * @param {string} projectId
+ * @returns {CustomFilesScope}
+ */
+function projectScope(projectId) {
+    return {
+        intro:
+            'Files listed here are copied into every workspace of this project and kept in sync. ' +
+            'Edits made to a copy inside a workspace are overwritten on the next sync, and deleting ' +
+            'an entry (or changing its path or name) removes the old copies from all workspaces.',
+        caption: 'Custom files of this project',
+        deleteEffect: 'The copies in all workspaces of this project are removed from disk.',
+        pathPrefixLabel: '<workspace>/',
+        create: (payload) => api.projects.customFiles.create(projectId, payload),
+        update: (fileId, payload) => api.projects.customFiles.update(projectId, fileId, payload),
+        remove: (fileId) => api.projects.customFiles.remove(projectId, fileId),
+    };
+}
+
+/**
  * Build the Custom Files section.
  *
  * @param {string} projectId
  * @param {Array<Object>} rawFiles - `project.CustomFiles` from the API (may be undefined).
- * @param {function(): Promise<void>} onRefresh - Re-renders the whole project view.
+ * @param {function(): Promise<void>} onRefresh - Re-renders the host view (or this section).
+ * @param {CustomFilesScope} [scope] - Defaults to the project scope; `workspace-custom-files.js` passes its own.
  * @returns {HTMLElement}
  */
-export function buildCustomFilesSection(projectId, rawFiles, onRefresh) {
+export function buildCustomFilesSection(projectId, rawFiles, onRefresh, scope = projectScope(projectId)) {
     const files = Array.isArray(rawFiles) ? rawFiles.map(normaliseCustomFile) : [];
 
     const section = document.createElement('section');
@@ -91,10 +127,7 @@ export function buildCustomFilesSection(projectId, rawFiles, onRefresh) {
 
     const intro = document.createElement('p');
     intro.className = 'text-secondary custom-files-intro';
-    intro.textContent =
-        'Files listed here are copied into every workspace of this project and kept in sync. ' +
-        'Edits made to a copy inside a workspace are overwritten on the next sync, and deleting ' +
-        'an entry (or changing its path or name) removes the old copies from all workspaces.';
+    intro.textContent = scope.intro;
     section.appendChild(intro);
 
     const editorSlot = document.createElement('div');
@@ -108,7 +141,7 @@ export function buildCustomFilesSection(projectId, rawFiles, onRefresh) {
     /** Opens the editor for `file` (or a blank one) and hides the add button. */
     function openEditor(file) {
         editorSlot.replaceChildren(
-            buildEditorForm(projectId, file, {
+            buildEditorForm(scope, file, {
                 onSaved: onRefresh,
                 onClose: () => {
                     editorSlot.replaceChildren();
@@ -130,7 +163,7 @@ export function buildCustomFilesSection(projectId, rawFiles, onRefresh) {
         empty.textContent = 'No custom files yet.';
         section.appendChild(empty);
     } else {
-        section.appendChild(buildFileTable(projectId, files, openEditor, onRefresh));
+        section.appendChild(buildFileTable(scope, files, openEditor, onRefresh));
     }
 
     const toolbar = document.createElement('div');
@@ -143,16 +176,16 @@ export function buildCustomFilesSection(projectId, rawFiles, onRefresh) {
 }
 
 /**
- * @param {string} projectId
+ * @param {CustomFilesScope} scope
  * @param {ReturnType<typeof normaliseCustomFile>[]} files
  * @param {function(Object): void} openEditor
  * @param {function(): Promise<void>} onRefresh
  * @returns {HTMLElement} A scroll wrapper containing the table.
  */
-function buildFileTable(projectId, files, openEditor, onRefresh) {
+function buildFileTable(scope, files, openEditor, onRefresh) {
     return buildFileDefinitionTable({
         files,
-        caption: 'Custom files of this project',
+        caption: scope.caption,
         pathColumnHeader: 'Path in workspace',
         formatPath: (file) => formatCustomFilePath(file.directory, file.fileName),
         statusColumn: {
@@ -168,11 +201,10 @@ function buildFileTable(projectId, files, openEditor, onRefresh) {
             await showConfirm(
                 'Delete Custom File',
                 `Delete "${file.label}" (${formatCustomFilePath(file.directory, file.fileName)})? ` +
-                'The copies in all workspaces of this project are removed from disk. ' +
-                'This cannot be undone.',
+                `${scope.deleteEffect} This cannot be undone.`,
             );
             try {
-                await api.projects.customFiles.remove(projectId, file.id);
+                await scope.remove(file.id);
             } catch (err) {
                 showToast(err.message || 'Failed to delete custom file.', 'error');
                 throw err;
@@ -186,24 +218,24 @@ function buildFileTable(projectId, files, openEditor, onRefresh) {
 /**
  * Build the add/edit form.
  *
- * @param {string} projectId
+ * @param {CustomFilesScope} scope
  * @param {ReturnType<typeof normaliseCustomFile>|null} file - `null` for a new file.
  * @param {{ onSaved: function(): Promise<void>, onClose: function(): void }} cb
  * @returns {HTMLElement}
  */
-function buildEditorForm(projectId, file, cb) {
+function buildEditorForm(scope, file, cb) {
     const isEdit = file !== null;
 
     return buildFileDefinitionEditor({
         file,
-        pathPrefixLabel: '<workspace>/',
+        pathPrefixLabel: scope.pathPrefixLabel,
         computeExecutableHint: isExecutableHint,
         formatPathPreview: formatCustomFilePath,
         onSave: async (payload) => {
             if (isEdit) {
-                await api.projects.customFiles.update(projectId, file.id, payload);
+                await scope.update(file.id, payload);
             } else {
-                await api.projects.customFiles.create(projectId, payload);
+                await scope.create(payload);
             }
             showToast(`Custom file "${payload.label}" ${isEdit ? 'saved' : 'created'}.`, 'success');
             await cb.onSaved();

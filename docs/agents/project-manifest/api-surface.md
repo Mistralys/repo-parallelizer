@@ -574,6 +574,13 @@ class ProjectManager {
     addCustomFile(projectId: string, input: CustomFileInput): CustomFile              // validates via validateCustomFileInput()
     updateCustomFile(projectId: string, fileId: string, input: CustomFileInput): { previous: CustomFile; updated: CustomFile }
     removeCustomFile(projectId: string, fileId: string): CustomFile                   // returns the removed definition
+    // Workspace-level custom files (ProjectWorkspace.CustomFiles): written into that one workspace only.
+    // Same validation as project files; the path must also differ from every project file and the workspace's other files,
+    // and addCustomFile()/updateCustomFile() now also reject a path used by any workspace file. Unknown project/workspace/file -> NotFoundError.
+    listWorkspaceCustomFiles(projectId: string, workspaceId: string): CustomFile[]
+    addWorkspaceCustomFile(projectId: string, workspaceId: string, input: CustomFileInput): CustomFile
+    updateWorkspaceCustomFile(projectId: string, workspaceId: string, fileId: string, input: CustomFileInput): { previous: CustomFile; updated: CustomFile }
+    removeWorkspaceCustomFile(projectId: string, workspaceId: string, fileId: string): CustomFile
     listDirectives(projectId: string, scope: DirectiveScope): AgentDirective[]        // [] when the scope has none
     addDirective(projectId: string, scope: DirectiveScope, input: AgentDirectiveInput): AgentDirective   // validates via validateDirectiveInput(); UUID Id
     updateDirective(projectId: string, scope: DirectiveScope, directiveId: string, input: AgentDirectiveInput): AgentDirective
@@ -1619,6 +1626,7 @@ class WorkspaceArtifactsOrchestrator {
     regenerateForRepository(repositoryId: string): void
     removeWorkspace(projectId: string, workspaceId: string): void
     removeCustomFileCopies(projectId: string, file: CustomFile): void  // deletes a custom file's copies from every workspace (pass the PREVIOUS definition when moving/renaming)
+    removeWorkspaceCustomFileCopy(projectId: string, workspaceId: string, file: CustomFile): void  // same, for one workspace-level file in its own workspace only
 }
 ```
 

@@ -31,6 +31,7 @@ import { APP_NAME_SHORT } from '../utils/constants.js';
 import { createFormField, validateRequired } from '../components/form-helpers.js';
 import { clearElement } from '../utils/dom.js';
 import { buildStorageTab } from './settings-storage.js';
+import { buildTabs } from '../components/tabs.js';
 
 // ---------------------------------------------------------------------------
 // Table rendering
@@ -968,28 +969,16 @@ export function renderSettings(container, params) {
     const initialTab = SETTINGS_TABS.some((t) => t.id === requestedTab) ? requestedTab : 'general';
 
     // ---- Tab navigation ----
-    const tabNav = document.createElement('nav');
-    tabNav.className = 'tab-nav';
-    tabNav.setAttribute('role', 'tablist');
-
-    const panels = {};
-    SETTINGS_TABS.forEach((tab) => {
-        const isActive = tab.id === initialTab;
-        const btn = document.createElement('button');
-        btn.type = 'button';
-        btn.className = 'tab-btn' + (isActive ? ' active' : '');
-        btn.textContent = tab.label;
-        btn.setAttribute('role', 'tab');
-        btn.setAttribute('aria-selected', isActive ? 'true' : 'false');
-        btn.setAttribute('aria-controls', `settings-tab-panel-${tab.id}`);
-        btn.dataset.tab = tab.id;
-        tabNav.appendChild(btn);
-
-        const panel = document.createElement('div');
-        panel.id = `settings-tab-panel-${tab.id}`;
-        panel.className = 'tab-panel' + (isActive ? ' active' : '');
-        panel.setAttribute('role', 'tabpanel');
-        panels[tab.id] = panel;
+    const { nav: tabNav, panels } = buildTabs({
+        tabs: SETTINGS_TABS,
+        activeId: initialTab,
+        idPrefix: 'settings-tab',
+        ariaLabel: 'Settings sections',
+        onSelect: (tabId) => {
+            if (tabId === 'storage') ensureStorageTab();
+            // replaceState neither fires hashchange nor re-renders the view.
+            history.replaceState(null, '', SETTINGS_TABS.find((t) => t.id === tabId).hash);
+        },
     });
     container.appendChild(tabNav);
 
@@ -1006,26 +995,6 @@ export function renderSettings(container, params) {
         storageTab = buildStorageTab();
         panels.storage.appendChild(storageTab.element);
     }
-
-    function activate(tabId) {
-        tabNav.querySelectorAll('.tab-btn').forEach((b) => {
-            const active = b.dataset.tab === tabId;
-            b.classList.toggle('active', active);
-            b.setAttribute('aria-selected', active ? 'true' : 'false');
-        });
-        Object.entries(panels).forEach(([id, p]) => p.classList.toggle('active', id === tabId));
-        if (tabId === 'storage') ensureStorageTab();
-    }
-
-    tabNav.addEventListener('click', (e) => {
-        const btn = e.target.closest('.tab-btn');
-        if (!btn) return;
-        const tab = SETTINGS_TABS.find((t) => t.id === btn.dataset.tab);
-        if (!tab) return;
-        activate(tab.id);
-        // replaceState neither fires hashchange nor re-renders the view.
-        history.replaceState(null, '', tab.hash);
-    });
 
     if (initialTab === 'storage') ensureStorageTab();
 

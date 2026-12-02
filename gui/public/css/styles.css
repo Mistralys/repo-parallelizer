@@ -2704,3 +2704,10 @@ input.notes-display-input {
     display: inline-block;
     margin-top: 0.25rem;
 }
+
+/* Keyboard focus for tabs: the strip uses roving tabindex, so the focused tab must be visible. */
+.tab-btn:focus-visible {
+    outline: 2px solid var(--color-primary);
+    outline-offset: -2px;
+    border-radius: var(--radius-sm, 4px);
+}

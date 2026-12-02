@@ -910,7 +910,65 @@ const workspaces = {
             );
         },
     },
+
+    /**
+     * Workspace-scoped custom files — written into that one workspace's
+     * folder only. Same request/response shapes as
+     * {@link api.projects.customFiles}.
+     * @namespace api.workspaces.customFiles
+     */
+    customFiles: {
+        /**
+         * @param {string} projectId
+         * @param {string} wid - Workspace ID.
+         * @returns {Promise<Object[]>}
+         */
+        list(projectId, wid) {
+            return request('GET', workspaceCustomFilesUrl(projectId, wid));
+        },
+
+        /**
+         * @param {string} projectId
+         * @param {string} wid
+         * @param {{ directory?: string, fileName: string, label: string, description?: string, content: string, listInAgents?: boolean }} data
+         * @returns {Promise<Object>} The created custom file (HTTP 201).
+         */
+        create(projectId, wid, data) {
+            return request('POST', workspaceCustomFilesUrl(projectId, wid), data);
+        },
+
+        /**
+         * @param {string} projectId
+         * @param {string} wid
+         * @param {string} fileId
+         * @param {{ directory?: string, fileName: string, label: string, description?: string, content: string, listInAgents?: boolean }} data
+         * @returns {Promise<Object>} The updated custom file.
+         */
+        update(projectId, wid, fileId, data) {
+            return request('PUT', `${workspaceCustomFilesUrl(projectId, wid)}/${encodeURIComponent(fileId)}`, data);
+        },
+
+        /**
+         * @param {string} projectId
+         * @param {string} wid
+         * @param {string} fileId
+         * @returns {Promise<void>}
+         */
+        remove(projectId, wid, fileId) {
+            return request('DELETE', `${workspaceCustomFilesUrl(projectId, wid)}/${encodeURIComponent(fileId)}`);
+        },
+    },
 };
+
+/**
+ * Base URL of a workspace's custom-file collection.
+ * @param {string} projectId
+ * @param {string} wid
+ * @returns {string}
+ */
+function workspaceCustomFilesUrl(projectId, wid) {
+    return `/api/projects/${encodeURIComponent(projectId)}/workspaces/${encodeURIComponent(wid)}/custom-files`;
+}
 
 /**
  * Base URL of a workspace's directive collection.

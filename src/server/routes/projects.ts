@@ -7,7 +7,7 @@ import type { StoreOrchestrator } from '../../orchestration/store-orchestrator.j
 import type { ErrorLogManager } from '../../error-log/error-log.manager.js';
 import { errorStatus, sendJson, sendError, readStringField, readObjectBody } from '../requestUtils.js';
 import type { ProjectData } from '../../models/project/project.types.js';
-import type { CustomFileInput } from '../../models/project/custom-file.js';
+import { readCustomFileBody } from '../custom-file-body.js';
 
 // ---------------------------------------------------------------------------
 // Route registration
@@ -403,46 +403,6 @@ export function registerProjectRoutes(
     //   first remove the previous on-disk copies. A sync failure is logged as
     //   a warning and does not change the response.
     // ------------------------------------------------------------------
-
-    /**
-     * Parses and type-checks a custom file request body. Sends a 400 and
-     * returns `undefined` when the shape is wrong; content rules (paths, size,
-     * collisions) are enforced later by `ProjectManager`.
-     */
-    async function readCustomFileBody(
-        req: IncomingMessage,
-        res: ServerResponse,
-    ): Promise<CustomFileInput | undefined> {
-        const body = await readObjectBody(req, res);
-        if (body === undefined) return undefined;
-
-        const b = body as Record<string, unknown>;
-        for (const key of ['fileName', 'label', 'content'] as const) {
-            if (typeof b[key] !== 'string') {
-                sendError(res, 400, `Missing required field: ${key} (string).`);
-                return undefined;
-            }
-        }
-        for (const key of ['directory', 'description'] as const) {
-            if (b[key] !== undefined && typeof b[key] !== 'string') {
-                sendError(res, 400, `Field ${key} must be a string.`);
-                return undefined;
-            }
-        }
-        if (b['listInAgents'] !== undefined && typeof b['listInAgents'] !== 'boolean') {
-            sendError(res, 400, 'Field listInAgents must be a boolean.');
-            return undefined;
-        }
-
-        return {
-            Directory: (b['directory'] as string | undefined) ?? '',
-            FileName: b['fileName'] as string,
-            Label: b['label'] as string,
-            Description: (b['description'] as string | undefined) ?? '',
-            Content: b['content'] as string,
-            ListInAgents: b['listInAgents'] === true,
-        };
-    }
 
     router.get('/api/projects/:id/custom-files', (
         _req: IncomingMessage,

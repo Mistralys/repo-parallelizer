@@ -5,6 +5,7 @@
  * {root}/.workspace/store.json
  * {root}/.workspace/projects/{id}/project.json
  * {root}/.workspace/projects/{id}/custom-files/{custom-file-id}/{FileName}
+ * {root}/.workspace/projects/{id}/workspace-files/{WORKSPACE}/{custom-file-id}/{FileName}
  * ```
  *
  * This backend is the single merge point of shared and machine-local data:
@@ -57,6 +58,7 @@ import {
     parseProject,
     serialiseProject,
     STORE_CUSTOM_FILES_DIR,
+    STORE_WORKSPACE_FILES_DIR,
     STORE_MAX_PROJECTS,
     STORE_PROJECT_FILE,
     type ParsedProject,
@@ -404,6 +406,14 @@ export class FolderProjectStore implements ProjectStoreBackend {
                 fail(`Custom file "${customFileRelativePath(file)}" points into the folder of repository "${first}".`);
             }
         }
+        for (const [workspaceId, workspace] of Object.entries(parsed.project.Workspaces)) {
+            for (const file of workspace.CustomFiles ?? []) {
+                const first = customFileRelativePath(file).split('/')[0].toLowerCase();
+                if (lowerLocal.includes(first)) {
+                    fail(`Custom file "${customFileRelativePath(file)}" of workspace "${workspaceId}" points into the folder of repository "${first}".`);
+                }
+            }
+        }
         if (problems.length > 0) return { ok: false, problems };
 
         const data: ProjectData = { ...parsed.project, Repositories: localIds };
@@ -577,12 +587,14 @@ export class FolderProjectStore implements ProjectStoreBackend {
             this.writePath(relative);
             writeFileAtomic(target, file.content);
         }
-        this.removeOrphans(base, new Set(files.map((file) => file.path)));
+        const keep = new Set(files.map((file) => file.path));
+        this.removeOrphans(base, STORE_CUSTOM_FILES_DIR, keep);
+        this.removeOrphans(base, STORE_WORKSPACE_FILES_DIR, keep);
     }
 
-    /** Removes content files under `custom-files/` that are not part of the written set. */
-    private removeOrphans(projectRelativeDir: string, keep: ReadonlySet<string>): void {
-        const contentRoot = `${projectRelativeDir}/${STORE_CUSTOM_FILES_DIR}`;
+    /** Removes content files under `contentDir` (e.g. `custom-files/`) that are not part of the written set. */
+    private removeOrphans(projectRelativeDir: string, contentDir: string, keep: ReadonlySet<string>): void {
+        const contentRoot = `${projectRelativeDir}/${contentDir}`;
         let rootPath: string;
         try {
             rootPath = guardedStorePath(this.root, contentRoot);
@@ -610,7 +622,7 @@ export class FolderProjectStore implements ProjectStoreBackend {
                 }
             }
         };
-        walk(rootPath, STORE_CUSTOM_FILES_DIR);
+        walk(rootPath, contentDir);
         // Deepest first; the project directory itself is never removed.
         for (const dir of dirs.reverse()) pruneEmptyParents(dir, path.dirname(rootPath));
         pruneEmptyParents(rootPath, path.dirname(rootPath));

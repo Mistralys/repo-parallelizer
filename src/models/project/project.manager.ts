@@ -582,7 +582,7 @@ export class ProjectManager {
         }
 
         const files = project.CustomFiles ?? [];
-        const valid = validateCustomFileInput(input, project.Repositories, files);
+        const valid = validateCustomFileInput(input, project.Repositories, [...files, ...this.allWorkspaceFiles(project)]);
         const now = this.now();
         const file: CustomFile = { Id: randomUUID(), ...valid, DateModified: now };
 
@@ -616,7 +616,11 @@ export class ProjectManager {
             throw new NotFoundError(`Custom file "${fileId}" does not exist in project "${projectId}".`);
         }
 
-        const valid = validateCustomFileInput(input, project.Repositories, files.filter((f) => f.Id !== fileId));
+        const valid = validateCustomFileInput(
+            input,
+            project.Repositories,
+            [...files.filter((f) => f.Id !== fileId), ...this.allWorkspaceFiles(project)],
+        );
         const now = this.now();
         const previous = files[idx];
         const updated: CustomFile = { Id: fileId, ...valid, DateModified: now };
@@ -647,6 +651,126 @@ export class ProjectManager {
 
         project.CustomFiles = files.filter((f) => f.Id !== fileId);
         project.DateModified = this.now();
+        this.saveProject(project);
+        return removed;
+    }
+
+    // -------------------------------------------------------------------------
+    // Workspace-level custom files
+    // -------------------------------------------------------------------------
+
+    /** Every workspace-level custom file of the project (project-level add/update must not collide with them). */
+    private allWorkspaceFiles(project: ProjectData): CustomFile[] {
+        return Object.values(project.Workspaces).flatMap((ws) => ws.CustomFiles ?? []);
+    }
+
+    /**
+     * Loads a project and one of its workspaces for a workspace-file operation.
+     *
+     * @throws {NotFoundError} If the project or the workspace does not exist.
+     */
+    private requireWorkspaceForFiles(
+        projectId: string,
+        workspaceId: string,
+        action: string,
+    ): { project: ProjectData; workspace: ProjectWorkspace } {
+        const project = this.loadProject(projectId);
+        if (!project) {
+            throw new NotFoundError(`Cannot ${action}: project with ID "${projectId}" does not exist.`);
+        }
+        const workspace = getOwn(project.Workspaces, workspaceId);
+        if (!workspace) {
+            throw new NotFoundError(`Cannot ${action}: workspace "${workspaceId}" does not exist in project "${projectId}".`);
+        }
+        return { project, workspace };
+    }
+
+    /**
+     * Returns the custom files of one workspace (empty array when none).
+     *
+     * @throws {NotFoundError} If the project or the workspace does not exist.
+     */
+    listWorkspaceCustomFiles(projectId: string, workspaceId: string): CustomFile[] {
+        return this.requireWorkspaceForFiles(projectId, workspaceId, 'list workspace custom files').workspace.CustomFiles ?? [];
+    }
+
+    /**
+     * Adds a custom file that is written to this workspace only. Validated
+     * like a project file; its path must also differ from every project
+     * custom file and from the workspace's other files.
+     *
+     * @throws {NotFoundError} If the project or the workspace does not exist.
+     * @throws {Error} If validation fails (message is user-presentable).
+     */
+    addWorkspaceCustomFile(projectId: string, workspaceId: string, input: CustomFileInput): CustomFile {
+        const { project, workspace } = this.requireWorkspaceForFiles(projectId, workspaceId, 'add workspace custom file');
+        const files = workspace.CustomFiles ?? [];
+        const valid = validateCustomFileInput(input, project.Repositories, [...files, ...(project.CustomFiles ?? [])]);
+        const now = this.now();
+        const file: CustomFile = { Id: randomUUID(), ...valid, DateModified: now };
+
+        workspace.CustomFiles = [...files, file];
+        workspace.DateModified = now;
+        project.DateModified = now;
+        this.saveProject(project);
+        return file;
+    }
+
+    /**
+     * Replaces the editable fields of a workspace custom file.
+     *
+     * @returns The previous and updated definitions (the caller removes the
+     *   old copy when the location changed).
+     * @throws {NotFoundError} If the project, workspace or file does not exist.
+     * @throws {Error} If validation fails.
+     */
+    updateWorkspaceCustomFile(
+        projectId: string,
+        workspaceId: string,
+        fileId: string,
+        input: CustomFileInput,
+    ): { previous: CustomFile; updated: CustomFile } {
+        const { project, workspace } = this.requireWorkspaceForFiles(projectId, workspaceId, 'update workspace custom file');
+        const files = workspace.CustomFiles ?? [];
+        const idx = files.findIndex((f) => f.Id === fileId);
+        if (idx === -1) {
+            throw new NotFoundError(`Custom file "${fileId}" does not exist in workspace "${workspaceId}" of project "${projectId}".`);
+        }
+
+        const valid = validateCustomFileInput(
+            input,
+            project.Repositories,
+            [...files.filter((f) => f.Id !== fileId), ...(project.CustomFiles ?? [])],
+        );
+        const now = this.now();
+        const previous = files[idx];
+        const updated: CustomFile = { Id: fileId, ...valid, DateModified: now };
+
+        workspace.CustomFiles = files.map((f, i) => (i === idx ? updated : f));
+        workspace.DateModified = now;
+        project.DateModified = now;
+        this.saveProject(project);
+        return { previous, updated };
+    }
+
+    /**
+     * Removes a workspace custom file definition and returns it, so the
+     * caller can delete its copy from the workspace folder.
+     *
+     * @throws {NotFoundError} If the project, workspace or file does not exist.
+     */
+    removeWorkspaceCustomFile(projectId: string, workspaceId: string, fileId: string): CustomFile {
+        const { project, workspace } = this.requireWorkspaceForFiles(projectId, workspaceId, 'remove workspace custom file');
+        const files = workspace.CustomFiles ?? [];
+        const removed = files.find((f) => f.Id === fileId);
+        if (!removed) {
+            throw new NotFoundError(`Custom file "${fileId}" does not exist in workspace "${workspaceId}" of project "${projectId}".`);
+        }
+
+        const now = this.now();
+        workspace.CustomFiles = files.filter((f) => f.Id !== fileId);
+        workspace.DateModified = now;
+        project.DateModified = now;
         this.saveProject(project);
         return removed;
     }

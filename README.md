@@ -16,6 +16,7 @@ Set up a project once, then spin up parallel workspaces for the main branch, a f
 - **Open in VS Code** — generated `.code-workspace` files let you open a workspace right away.
 - **Workspace index files** — each workspace gets a generated `README.md`, `AGENTS.md`, and `CLAUDE.md` listing its repositories, directives, and an optional role per repository; content you add by hand outside the generated block is preserved.
 - **Project custom files** — define scripts, notes, or config once on a project and have them written into its workspaces.
+- **Workspace custom files** — give a single workspace its own files, for example a marker that identifies a development workspace.
 - **Git status overview** — see current branches, uncommitted changes, and unfetched commits in the GUI.
 - **Workspace health checks** — detect and fix drift such as missing repos, stale workspace files, and credential errors.
 - **Share repository info through git** — opt in per repository to sync its name, description, and custom files.

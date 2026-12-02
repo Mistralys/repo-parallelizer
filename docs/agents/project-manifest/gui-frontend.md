@@ -109,6 +109,7 @@ Owner-defined agent directives, rendered into the generated `AGENTS.md`. Request
 |---|---|---|
 | `api.projects.directives.list(pid)` / `create(pid, text)` / `update(pid, directiveId, text)` / `remove(pid, directiveId)` | project-wide (every workspace) | `GET`/`POST` `/api/projects/:id/directives`, `PUT`/`DELETE` `/api/projects/:id/directives/:directiveId`. `create` returns the created directive (HTTP 201). |
 | `api.workspaces.directives.list(pid, wid)` / `create(pid, wid, text)` / `update(pid, wid, directiveId, text)` / `remove(pid, wid, directiveId)` | one workspace | Same shapes under `/api/projects/:id/workspaces/:wid/directives`. |
+| `api.workspaces.customFiles.list(pid, wid)` / `create(pid, wid, data)` / `update(pid, wid, fileId, data)` / `remove(pid, wid, fileId)` | one workspace | Same shapes as `api.projects.customFiles` under `/api/projects/:id/workspaces/:wid/custom-files`. |
 
 > **Naming rule (documented in the `api.js` header):** a top-level entity (project, workspace, repository) is removed with `delete(id)`; an item of a nested collection (custom files, directives, aliases, credentials, files) with `remove(...)`. `api.projects.customFiles.delete` was renamed to `remove` to follow it. Exception by meaning: `api.stores.disconnect(id)` only unregisters a store and leaves its folder untouched, so it is not a delete.
 
@@ -436,6 +437,10 @@ Workspace-scoped agent directives, shown as the **Workspace directives** section
 - Exports `buildWorkspaceDirectivesSection`. It imports `DIRECTIVE_MAX_LENGTH` and `DIRECTIVES_MAX_COUNT` from `project-directives.js` (a cross-view coupling; a shared constants module is a possible cleanup). Loading/error scaffolding duplicates the project view's.
 - Keeps directive logic out of the large `workspace-detail.js`, which holds only the import and the `appendChild` mount. Tests: `workspace-detail.directives.test.mjs` (list, create and load-failure paths against the workspace endpoints).
 
+### Workspace custom files section (`views/workspace-custom-files.js`)
+
+Files written into **one** workspace's folder (e.g. a marker that identifies a DEV workspace), shown as the **Workspace custom files** section below the Workspace directives on the workspace page. `buildWorkspaceCustomFilesSection(projectId, wid)` returns a `<section class="workspace-custom-files-section">` (heading + body), fetches its own list via `api.workspaces.customFiles.list`, and re-renders only its body after a save/delete (`load()` is the `onRefresh`), so the workspace view never re-renders. The list, add/edit form and delete confirmation are the project tab's: `buildCustomFilesSection(projectId, files, onRefresh, scope)` in `project-custom-files.js` takes an optional `CustomFilesScope` (intro/caption/delete-effect texts, the path prefix shown in the editor, and `create`/`update`/`remove` already bound to their owner); omitting it gives the project scope. A load failure renders a `role="alert"` message. Tests: `workspace-custom-files.test.mjs` (asserts the workspace endpoints are used and the project ones never are).
+
 ## Utilities
 
 | Utility | File | Export | Purpose |
@@ -489,6 +494,8 @@ Every view sets `document.title` using `APP_NAME_SHORT` from `utils/constants.js
 
 The workspace detail view (`#/projects/:id/workspaces/:wid`) renders live git status for all repositories in a workspace.
 
+**Layout:** the header (name, path, actions) and the health alert sit above a tab strip (`buildTabs`, idPrefix `workspace-tab`, label "Workspace sections") with four tabs, in order: **Repositories** (default: refresh toolbar, status table, "Retry Setup" row, Switch Branches), **Notes** (Description, then Notes), **Directives** (`views/workspace-directives.js`) and **Custom Files** (`views/workspace-custom-files.js`). Panels are hidden, never removed, so the polling countdown, the status table updates and the auto-saving text fields keep working while another tab is shown. The last-used tab is remembered per workspace in module state (`_activeTab`) and reopened when the same workspace renders again; another workspace starts on Repositories. Tests: `workspace-detail.tabs.test.mjs`.
+
 **Key behaviours:**
 
 - **Initial load:** Calls `api.status.refresh()` (force-refresh via live git-fetch) instead of `api.status.get()` (cached), ensuring fresh data even when the polling cache is empty.
@@ -541,7 +548,11 @@ The Description section renders the equivalent structure with `workspace-descrip
 
 ### Tabbed Navigation (Project Detail)
 
-The project detail view organises content into three tabs: **Repositories**, **Workspaces**, and **Danger Zone**. Tabs are implemented with `.tab-nav` / `.tab-btn` / `.tab-panel` CSS classes and ARIA `role="tablist"` / `role="tab"` / `role="tabpanel"` attributes. Switching is handled by a single delegated click listener on the tab nav container. Only one panel is visible at a time (`.tab-panel.active`).
+The project detail view organises content into tabs (**Workspaces**, **Repositories**, **Custom Files**, **Directives**, **Danger Zone**). All tab strips (project, workspace, settings) are built by the shared `components/tabs.js` — see **Tabs component** below. The project view remembers the active tab per project (`_activeTab`) across its full re-render after a mutation.
+
+### Tabs component (`components/tabs.js`)
+
+`buildTabs({ tabs, activeId?, idPrefix?, ariaLabel?, onSelect? })` returns `{ nav, panels, select(id) }`: a `nav.tab-nav[role=tablist]` and one `.tab-panel[role=tabpanel]` per tab; the caller fills the panels and appends the strip, then the panels. Element IDs are `{idPrefix}-btn-{id}` and `{idPrefix}-panel-{id}`; tabs carry `aria-controls`, panels `aria-labelledby`, and `data-tab` holds the tab id. Keyboard: roving tabindex (only the active tab is tabbable), ArrowLeft/ArrowRight (wrapping), Home and End move **and activate** (automatic activation) and move focus. `onSelect` fires only for user-initiated switches; `select(id)` is programmatic and silent. Used by `project-detail.js` (`tab-panel-*` IDs), `workspace-detail.js` and `settings.js` (`settings-tab-*`, where `onSelect` also builds the Storage tab lazily and updates the URL hash with `history.replaceState`). A visible `:focus-visible` outline is defined for `.tab-btn`. Tests: `tabs.test.mjs`.
 
 ### Error Log View (`error-log.js`)
 
