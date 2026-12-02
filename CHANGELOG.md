@@ -41,6 +41,8 @@ and store handling are hardened against forged markers and malicious store conte
 - Workspaces: AGENTS.md always mentions the `.workspace/` folder; Custom/Repository Files gained an intro.
 - Workspaces: Fixed GUI regeneration omitting the Repository Files section; it now matches the CLI.
 - Workspaces: Renaming a workspace to an invalid ID is now rejected before anything is written.
+- Workspaces: It is now possible to add workspace-specific custom files.
+- Workspaces: Added a tab navigation to improve navigation in the screen.
 - Security: Table cell and directive text can no longer forge generated markers; line breaks are collapsed.
 - Security: The local API rejects foreign Host headers, cross-origin writes and non-JSON write bodies.
 - Security: Re-pointing a store now requires a trust acknowledgement; `storage edit --path` needs `--trust`.
