@@ -39,6 +39,7 @@ import { api }          from '../api.js';
 import { showToast }    from '../components/toast.js';
 import { clearElement } from '../utils/dom.js';
 import { APP_NAME_SHORT } from '../utils/constants.js';
+import { buildBreadcrumb } from '../components/breadcrumb.js';
 
 // ---------------------------------------------------------------------------
 // Router reference — injected from app.js via setRouter()
@@ -780,53 +781,13 @@ function renderWizard(container, projectId, wid) {
     const header = document.createElement('div');
     header.className = 'page-header workspace-detail-header';
 
-    const breadcrumb = document.createElement('nav');
-    breadcrumb.className = 'breadcrumb';
-    breadcrumb.setAttribute('aria-label', 'Breadcrumb');
-
-    const projectLink = document.createElement('a');
-    projectLink.href        = `#/projects/${encodeURIComponent(projectId)}`;
-    projectLink.textContent = projectId;
-    projectLink.className   = 'breadcrumb-link';
-    if (_router) {
-        projectLink.addEventListener('click', (e) => {
-            e.preventDefault();
-            _router.navigate(`#/projects/${encodeURIComponent(projectId)}`);
-        });
-    }
-
-    const sep1 = document.createElement('span');
-    sep1.className   = 'breadcrumb-sep';
-    sep1.textContent = ' / ';
-    sep1.setAttribute('aria-hidden', 'true');
-
-    const wsLink = document.createElement('a');
-    wsLink.href        = `#/projects/${encodeURIComponent(projectId)}/workspaces/${encodeURIComponent(wid)}`;
-    wsLink.textContent = wid;
-    wsLink.className   = 'breadcrumb-link';
-    if (_router) {
-        wsLink.addEventListener('click', (e) => {
-            e.preventDefault();
-            _router.navigate(`#/projects/${encodeURIComponent(projectId)}/workspaces/${encodeURIComponent(wid)}`);
-        });
-    }
-
-    const sep2 = document.createElement('span');
-    sep2.className   = 'breadcrumb-sep';
-    sep2.textContent = ' / ';
-    sep2.setAttribute('aria-hidden', 'true');
-
-    const currentPage = document.createElement('span');
-    currentPage.className   = 'breadcrumb-current';
-    currentPage.textContent = 'Switch Branches';
-    currentPage.setAttribute('aria-current', 'page');
-
-    breadcrumb.appendChild(projectLink);
-    breadcrumb.appendChild(sep1);
-    breadcrumb.appendChild(wsLink);
-    breadcrumb.appendChild(sep2);
-    breadcrumb.appendChild(currentPage);
-    header.appendChild(breadcrumb);
+    // Breadcrumb: Projects / {project} / {workspace} / Switch Branches
+    header.appendChild(buildBreadcrumb([
+        { label: 'Projects', href: '#/' },
+        { label: projectId, href: `#/projects/${encodeURIComponent(projectId)}` },
+        { label: wid, href: `#/projects/${encodeURIComponent(projectId)}/workspaces/${encodeURIComponent(wid)}` },
+        { label: 'Switch Branches' },
+    ], _router));
 
     const titleEl = document.createElement('h1');
     titleEl.className   = 'workspace-detail-title';

@@ -36,6 +36,8 @@ import { KEBAB_CASE_PATTERN } from '../utils/constants.js';
 /** Debounce delay (ms) applied to the URL field's credential re-fetch. */
 const URL_CHANGE_DEBOUNCE_MS = 400;
 
+const CLONE_NOTE_TEXT = 'Existing clones keep their current remote. Use Update clones on the repository page after saving.';
+
 const INVALID_ID_TEXT = 'Use lowercase letters, digits and single hyphens (for example "my-repo").';
 
 // ---------------------------------------------------------------------------
@@ -187,6 +189,19 @@ export function showRepositoryModal({ mode, repo }) {
         credentialField.appendChild(credentialHint);
         credentialSelect.setAttribute('aria-describedby', credentialHint.id);
 
+        // Edit mode only: plain-text note (deliberately no live region) shown while the
+        // URL or credential differs from the values the modal opened with.
+        const cloneNote = document.createElement('p');
+        cloneNote.className = 'hint repository-clone-note';
+        cloneNote.hidden = true;
+        cloneNote.textContent = CLONE_NOTE_TEXT;
+
+        function syncCloneNote() {
+            if (!isEdit) return;
+            cloneNote.hidden = urlInput.value.trim() === (repo.url ?? '').trim()
+                && credentialSelect.value === storedCredentialId;
+        }
+
         const form = document.createElement('form');
         form.noValidate = true;
         form.appendChild(urlField);
@@ -194,6 +209,7 @@ export function showRepositoryModal({ mode, repo }) {
         form.appendChild(idField);
         form.appendChild(descriptionField);
         form.appendChild(credentialField);
+        if (isEdit) form.appendChild(cloneNote);
 
         const actions = document.createElement('div');
         actions.className = 'modal-actions';
@@ -240,6 +256,7 @@ export function showRepositoryModal({ mode, repo }) {
             if (!trimmedUrl) {
                 rebuildCredentialSelect(credentialSelect, [], storedCredentialId);
                 setCredentialHint('');
+                syncCloneNote();
                 return;
             }
             let options;
@@ -255,9 +272,13 @@ export function showRepositoryModal({ mode, repo }) {
             }
             rebuildCredentialSelect(credentialSelect, options, storedCredentialId);
             setCredentialHint(describeEmptyCredentialOptions(trimmedUrl, options));
+            syncCloneNote();
         }
 
+        credentialSelect.addEventListener('change', syncCloneNote);
+
         urlInput.addEventListener('input', () => {
+            syncCloneNote();
             clearScheduledRefresh();
             debounceTimer = setTimeout(() => {
                 debounceTimer = null;

@@ -5,7 +5,7 @@ import * as os from 'os';
 import * as path from 'node:path';
 import { Router } from '../../router.js';
 import { registerConfigRoutes } from '../../routes/config.js';
-import type { AppConfig, GitCredentialEntry } from '../../../config/config.types.js';
+import type { AppConfig, GitCredentialEntry, TokenCredentialEntry } from '../../../config/config.types.js';
 import type { PollingManager } from '../../pollingManager.js';
 import type { ErrorLogManager } from '../../../error-log/error-log.manager.js';
 import { mockRequest, mockResponse } from '../helpers/mock-http.js';
@@ -90,8 +90,9 @@ function buildSut(
 // Credential test helpers
 // ---------------------------------------------------------------------------
 
-function makeCredential(overrides: Partial<GitCredentialEntry> = {}): GitCredentialEntry {
+function makeCredential(overrides: Partial<TokenCredentialEntry> = {}): TokenCredentialEntry {
     return {
+        kind: 'token',
         id: 'github-personal',
         label: 'GitHub Personal',
         host: 'github.com',
@@ -139,8 +140,8 @@ test('GET /api/config/credentials: returns masked tokens for all configured cred
     const gitlabEntry = body.find((e) => e.id === 'gitlab-work');
     assert.ok(githubEntry, 'github-personal entry must be present');
     assert.ok(gitlabEntry, 'gitlab-work entry must be present');
-    assert.strictEqual(githubEntry?.token, '****efgh');
-    assert.strictEqual(gitlabEntry?.token, '****_xyz');
+    assert.strictEqual((githubEntry as TokenCredentialEntry | undefined)?.token, '****efgh');
+    assert.strictEqual((gitlabEntry as TokenCredentialEntry | undefined)?.token, '****_xyz');
 });
 
 test('GET /api/config/credentials: token shorter than 4 characters is fully masked', () => {
@@ -156,7 +157,7 @@ test('GET /api/config/credentials: token shorter than 4 characters is fully mask
 
     assert.strictEqual(mock.statusCode, 200);
     const body = JSON.parse(mock.body) as GitCredentialEntry[];
-    assert.strictEqual(body[0]?.token, '****');
+    assert.strictEqual((body[0] as TokenCredentialEntry | undefined)?.token, '****');
 });
 
 test('GET /api/config/credentials: full token value is never present in the response', () => {
@@ -220,8 +221,8 @@ test('PUT /api/config/credentials: creates new entry with auto-generated id from
     assert.strictEqual(body[0]?.id, 'github-personal', 'id should be kebab-case of label');
     assert.strictEqual(body[0]?.label, 'GitHub Personal');
     assert.strictEqual(body[0]?.host, 'github.com');
-    assert.ok(body[0]?.token.startsWith('****'), 'token must be masked');
-    assert.ok(!body[0]?.token.includes('ghp_full_token'), 'full token must not appear');
+    assert.ok((body[0] as TokenCredentialEntry | undefined)?.token.startsWith('****'), 'token must be masked');
+    assert.ok(!(body[0] as TokenCredentialEntry).token.includes('ghp_full_token'), 'full token must not appear');
 });
 
 test('PUT /api/config/credentials: persists new entry to config file on disk', async () => {
@@ -243,7 +244,7 @@ test('PUT /api/config/credentials: persists new entry to config file on disk', a
     assert.ok(Array.isArray(saved['gitCredentials']), 'gitCredentials must be an array');
     const creds = saved['gitCredentials'] as GitCredentialEntry[];
     assert.strictEqual(creds.length, 1);
-    assert.strictEqual(creds[0]?.token, 'ghp_stored_token', 'plaintext token must be persisted');
+    assert.strictEqual((creds[0] as TokenCredentialEntry | undefined)?.token, 'ghp_stored_token', 'plaintext token must be persisted');
     assert.strictEqual(creds[0]?.host, 'github.com');
 });
 
@@ -263,7 +264,7 @@ test('PUT /api/config/credentials: updates in-memory appConfig immediately', asy
     await new Promise<void>((resolve) => process.nextTick(resolve));
 
     assert.ok(Array.isArray(appConfig.gitCredentials), 'gitCredentials must be set in memory');
-    assert.strictEqual(appConfig.gitCredentials?.[0]?.token, 'ghp_live');
+    assert.strictEqual((appConfig.gitCredentials?.[0] as TokenCredentialEntry | undefined)?.token, 'ghp_live');
 });
 
 test('PUT /api/config/credentials: preserves existing entries when adding a new one', async () => {
@@ -341,7 +342,7 @@ test('PUT /api/config/credentials: with existing id updates (upserts) the existi
     assert.strictEqual(body[0]?.label, 'GitHub Personal Updated');
 
     // Verify in-memory update
-    assert.strictEqual(appConfig.gitCredentials?.[0]?.token, 'ghp_new_token');
+    assert.strictEqual((appConfig.gitCredentials?.[0] as TokenCredentialEntry | undefined)?.token, 'ghp_new_token');
 });
 
 test('PUT /api/config/credentials: with new explicit id creates a new entry', async () => {
@@ -441,7 +442,7 @@ test('PUT /api/config/credentials: update path retains host when host is omitted
     assert.strictEqual(body.length, 1);
     assert.strictEqual(body[0]?.host, 'github.com', 'host must be retained from existing entry');
     assert.strictEqual(body[0]?.label, 'GitHub Personal Renamed');
-    assert.strictEqual(appConfig.gitCredentials?.[0]?.token, 'ghp_new');
+    assert.strictEqual((appConfig.gitCredentials?.[0] as TokenCredentialEntry | undefined)?.token, 'ghp_new');
 });
 
 test('PUT /api/config/credentials: update path retains token when token is omitted', async () => {
@@ -463,7 +464,7 @@ test('PUT /api/config/credentials: update path retains token when token is omitt
     const body = JSON.parse(mock.body) as GitCredentialEntry[];
     assert.strictEqual(body.length, 1);
     assert.strictEqual(body[0]?.label, 'GitHub Personal Renamed');
-    assert.strictEqual(appConfig.gitCredentials?.[0]?.token, 'ghp_secret', 'token must be retained from existing entry');
+    assert.strictEqual((appConfig.gitCredentials?.[0] as TokenCredentialEntry | undefined)?.token, 'ghp_secret', 'token must be retained from existing entry');
 });
 
 test('PUT /api/config/credentials: update path retains both host and token when both are omitted', async () => {
@@ -484,7 +485,7 @@ test('PUT /api/config/credentials: update path retains both host and token when 
     assert.strictEqual(mock.statusCode, 200);
     const body = JSON.parse(mock.body) as GitCredentialEntry[];
     assert.strictEqual(body[0]?.host, 'github.com', 'host must be retained');
-    assert.strictEqual(appConfig.gitCredentials?.[0]?.token, 'ghp_secret', 'token must be retained');
+    assert.strictEqual((appConfig.gitCredentials?.[0] as TokenCredentialEntry | undefined)?.token, 'ghp_secret', 'token must be retained');
     assert.strictEqual(body[0]?.label, 'Label Only Update');
 });
 
@@ -1802,4 +1803,132 @@ test('Credential audit log entries never contain the token value', async () => {
     // The token value must not appear in any logged field.
     const entryJson = JSON.stringify(entry);
     assert.ok(!entryJson.includes(secretToken), 'audit log entry must not contain the credential token');
+});
+
+// ---------------------------------------------------------------------------
+// PUT/DELETE /api/config/credentials — ssh kind (WP-008)
+// ---------------------------------------------------------------------------
+
+async function putCredential(router: Router, payload: unknown) {
+    const req = mockRequest('PUT', '/api/config/credentials', payload);
+    const mock = mockResponse();
+    router.handle(req, mock.res);
+    await new Promise<void>((resolve) => process.nextTick(resolve));
+    await new Promise<void>((resolve) => process.nextTick(resolve));
+    return mock;
+}
+
+test('PUT /api/config/credentials: creates an ssh credential with sshUser and sshPort', async () => {
+    const configPath = makeConfigFile();
+    const appConfig = makeAppConfig();
+    const router = buildSut(appConfig, configPath);
+
+    const mock = await putCredential(router, { kind: 'ssh', label: 'Internal GitLab', host: 'GitLab.Example.com', sshUser: 'git', sshPort: 2222 });
+
+    assert.strictEqual(mock.statusCode, 200);
+    const body = JSON.parse(mock.body) as Array<Record<string, unknown>>;
+    assert.deepStrictEqual(body, [
+        { kind: 'ssh', id: 'internal-gitlab', label: 'Internal GitLab', host: 'gitlab.example.com', sshUser: 'git', sshPort: 2222 },
+    ]);
+    assert.strictEqual('token' in body[0], false);
+    assert.deepStrictEqual(readConfigFile(configPath)['gitCredentials'], body);
+});
+
+test('PUT /api/config/credentials: ssh credential needs no sshUser/sshPort', async () => {
+    const router = buildSut(makeAppConfig(), makeConfigFile());
+    const mock = await putCredential(router, { kind: 'ssh', label: 'Plain', host: 'git.example.com' });
+    assert.strictEqual(mock.statusCode, 200);
+});
+
+test('PUT /api/config/credentials: kind defaults to token on create', async () => {
+    const router = buildSut(makeAppConfig(), makeConfigFile());
+    const mock = await putCredential(router, { label: 'T', host: 'github.com', token: 'ghp_abcdefgh1234' });
+    const body = JSON.parse(mock.body) as Array<Record<string, unknown>>;
+    assert.strictEqual(body[0].kind, 'token');
+    assert.strictEqual(body[0].token, '****1234');
+});
+
+test('PUT /api/config/credentials: ssh create returns field-specific errors', async () => {
+    const router = buildSut(makeAppConfig(), makeConfigFile());
+
+    let mock = await putCredential(router, { kind: 'ssh', label: 'S', host: 'h.com', sshPort: 70000 });
+    assert.strictEqual(mock.statusCode, 400);
+    assert.ok((JSON.parse(mock.body) as { error: string }).error.includes('"sshPort"'));
+
+    mock = await putCredential(router, { kind: 'ssh', label: 'S', host: 'h.com', sshUser: 'bad user' });
+    assert.strictEqual(mock.statusCode, 400);
+    assert.ok((JSON.parse(mock.body) as { error: string }).error.includes('"sshUser"'));
+
+    mock = await putCredential(router, { kind: 'ssh', label: 'S', host: 'h.com', token: 'abc' });
+    assert.strictEqual(mock.statusCode, 400);
+    assert.ok((JSON.parse(mock.body) as { error: string }).error.includes('"token"'));
+
+    mock = await putCredential(router, { kind: 'token', label: 'S', host: 'h.com', token: 'abc', sshUser: 'git' });
+    assert.strictEqual(mock.statusCode, 400);
+
+    mock = await putCredential(router, { kind: 'bogus', label: 'S', host: 'h.com' });
+    assert.strictEqual(mock.statusCode, 400);
+    assert.ok((JSON.parse(mock.body) as { error: string }).error.includes('"kind"'));
+});
+
+test('PUT /api/config/credentials: updates an ssh credential, retaining omitted fields; null clears', async () => {
+    const existing: GitCredentialEntry = { kind: 'ssh', id: 'gl', label: 'GL', host: 'gl.example.com', sshUser: 'git', sshPort: 2222 };
+    const appConfig = makeAppConfig({ gitCredentials: [existing] });
+    const router = buildSut(appConfig, makeConfigFile());
+
+    let mock = await putCredential(router, { id: 'gl', label: 'GL renamed' });
+    assert.strictEqual(mock.statusCode, 200);
+    assert.deepStrictEqual(appConfig.gitCredentials, [{ ...existing, label: 'GL renamed' }]);
+
+    mock = await putCredential(router, { id: 'gl', label: 'GL renamed', sshPort: null, sshUser: 'deploy' });
+    assert.strictEqual(mock.statusCode, 200);
+    assert.deepStrictEqual(appConfig.gitCredentials, [
+        { kind: 'ssh', id: 'gl', label: 'GL renamed', host: 'gl.example.com', sshUser: 'deploy' },
+    ]);
+});
+
+test('PUT /api/config/credentials: changing kind of an existing credential returns 400', async () => {
+    const appConfig = makeAppConfig({ gitCredentials: [makeCredential()] });
+    const router = buildSut(appConfig, makeConfigFile());
+    const mock = await putCredential(router, { id: 'github-personal', kind: 'ssh', label: 'X' });
+    assert.strictEqual(mock.statusCode, 400);
+    assert.strictEqual(appConfig.gitCredentials?.[0].kind, 'token');
+});
+
+test('GET /api/config/credentials: lists mixed kinds with masked tokens and no ssh secrets', async () => {
+    const appConfig = makeAppConfig({
+        gitCredentials: [makeCredential(), { kind: 'ssh', id: 'gl', label: 'GL', host: 'gl.example.com', sshUser: 'git' }],
+    });
+    const router = buildSut(appConfig, makeConfigFile());
+    const req = mockRequest('GET', '/api/config/credentials');
+    const mock = mockResponse();
+    router.handle(req, mock.res);
+    const body = JSON.parse(mock.body) as Array<Record<string, unknown>>;
+    assert.strictEqual(body[0].token, '****1234');
+    assert.strictEqual(body[1].kind, 'ssh');
+    assert.strictEqual('token' in body[1], false);
+    assert.ok(!mock.body.includes('ghp_abcdefgh1234'));
+});
+
+test('DELETE /api/config/credentials/:id: deletes ssh credential; credential-audit entries cover create, update and delete', async () => {
+    const appConfig = makeAppConfig();
+    const log = makeMockErrorLogManager();
+    const router = buildSut(appConfig, makeConfigFile(), undefined, log);
+
+    await putCredential(router, { kind: 'ssh', label: 'GL', host: 'gl.example.com' });
+    await putCredential(router, { id: 'gl', label: 'GL 2' });
+    const mock = mockResponse();
+    router.handle(mockRequest('DELETE', '/api/config/credentials/gl'), mock.res);
+
+    assert.strictEqual(mock.statusCode, 200);
+    assert.deepStrictEqual(JSON.parse(mock.body), []);
+    assert.strictEqual(appConfig.gitCredentials, undefined);
+    assert.deepStrictEqual(
+        log.appendedEntries.map((e) => [e.Source, e.Operation]),
+        [
+            ['credential-audit', 'create-credential'],
+            ['credential-audit', 'update-credential'],
+            ['credential-audit', 'delete-credential'],
+        ],
+    );
 });

@@ -6,7 +6,6 @@ import { ConflictError } from '../errors.js';
 import { stripEmbeddedCredentials } from '../git/git-credentials.js';
 import { FILTER_UNSUPPORTED_WARNING } from '../git/git-clone.js';
 import {
-    setRemoteUrl,
     fetchBranch,
     pushHead,
     mergeFastForward,
@@ -23,7 +22,9 @@ import {
 import { NotFoundError } from '../errors.js';
 import { FETCH_TIMEOUT_MS, PUSH_TIMEOUT_MS } from './orchestration.types.js';
 import { INFO_COMMIT_AUTHOR_NAME, INFO_COMMIT_AUTHOR_EMAIL } from '../config/config.constants.js';
-import { resolveRemoteAuth } from './remote-auth.js';
+import { resolveRemoteAccess } from './remote-auth.js';
+import type { GitRemoteAccess } from './remote-auth.js';
+import { applyRemoteAccess } from './remote-access.js';
 import {
     REPOSITORY_INFO_FOLDER_NAME,
     REPOSITORY_INFO_FILE_NAME,
@@ -403,6 +404,34 @@ export class RepositoryInfoSyncOrchestrator {
     }
 
     /**
+     * Points the managed main folder's `origin` at a resolved access URL,
+     * under the per-repository lock (so it cannot race a refresh or push).
+     * Only `remote.origin.url` changes; the working tree and branch are untouched.
+     *
+     * @throws {NotFoundError} If no repository with this ID exists.
+     * @throws {SyncPreconditionError} Sync is not enabled, or the main folder is not a git repository.
+     * @throws {RemoteOperationError} `git remote set-url` failed (message is credential-stripped).
+     */
+    repointMainFolder(repositoryId: string, access: GitRemoteAccess): Promise<void> {
+        return this.runLocked(repositoryId, async () => {
+            this.assertSyncEnabled(repositoryId);
+            const mainFolder = resolveMainFolderPath(this.config, repositoryId);
+            if (!fs.existsSync(path.join(mainFolder, '.git'))) {
+                throw new SyncPreconditionError(
+                    `Cannot re-point: the managed main folder for repository "${repositoryId}" is unavailable.`,
+                );
+            }
+            const result = await applyRemoteAccess(mainFolder, access);
+            if (result.exitCode !== 0) {
+                throw new RemoteOperationError(
+                    `Failed to configure the remote for repository "${repositoryId}": ` +
+                    stripEmbeddedCredentials(result.stderr.trim()),
+                );
+            }
+        });
+    }
+
+    /**
      * Serialises every git-backed operation (`saveSettings`, `refresh`,
      * `applyImport`, `commitAndPush`, `recreateManagedClone`) on the same
      * repository, so two concurrent GUI requests can never run `git` commands
@@ -449,13 +478,13 @@ export class RepositoryInfoSyncOrchestrator {
      * @param mainFolder Absolute path to the repository's managed main
      *   folder — only read from when `usable` (never written to).
      */
-    private buildHealthReport(
+    private async buildHealthReport(
         repo: Repository,
         inspection: MainFolderInspection,
         usable: boolean,
         state: RepositoryInfoSyncState,
         mainFolder: string,
-    ): HealthReport {
+    ): Promise<HealthReport> {
         const issues: HealthIssue[] = [];
 
         for (const issue of deriveMainFolderIssues(inspection)) {
@@ -544,7 +573,7 @@ export class RepositoryInfoSyncOrchestrator {
         }
 
         const credentials = this.config.gitCredentials ?? [];
-        const authResolution = resolveRemoteAuth(repo, credentials);
+        const authResolution = await resolveRemoteAccess(repo, credentials, usable ? { repoPath: mainFolder } : {});
         if (!authResolution.ok) {
             issues.push({
                 type: 'info-sync-credential-missing',
@@ -804,7 +833,7 @@ export class RepositoryInfoSyncOrchestrator {
             });
         }
 
-        const health = this.buildHealthReport(repo, inspection, usable, state, mainFolder);
+        const health = await this.buildHealthReport(repo, inspection, usable, state, mainFolder);
 
         return {
             enabled: true,
@@ -875,13 +904,13 @@ export class RepositoryInfoSyncOrchestrator {
                 this.repositoryManager.setInfoSyncSettings(repositoryId, null);
             } else if (!currentlyEnabled) {
                 const credentials = this.config.gitCredentials ?? [];
-                const authResolution = resolveRemoteAuth(repo, credentials);
+                const authResolution = await resolveRemoteAccess(repo, credentials);
                 if (!authResolution.ok) {
                     throw new RemoteOperationError(authResolution.message);
                 }
 
                 try {
-                    const cloneResult = await createManagedClone(this.config, repo, authResolution.url);
+                    const cloneResult = await createManagedClone(this.config, repo, authResolution);
                     filterFallback = cloneResult.filterFallback;
                 } catch (err) {
                     if (err instanceof MainFolderPreconditionError) {
@@ -950,12 +979,12 @@ export class RepositoryInfoSyncOrchestrator {
             }
 
             const credentials = this.config.gitCredentials ?? [];
-            const authResolution = resolveRemoteAuth(repo, credentials);
+            const authResolution = await resolveRemoteAccess(repo, credentials);
             if (!authResolution.ok) {
                 throw new RemoteOperationError(authResolution.message);
             }
 
-            const setUrlResult = await setRemoteUrl(mainFolder, authResolution.url);
+            const setUrlResult = await applyRemoteAccess(mainFolder, authResolution);
             if (setUrlResult.exitCode !== 0) {
                 throw new RemoteOperationError(
                     `Failed to configure the remote for repository "${repositoryId}": ` +
@@ -967,6 +996,7 @@ export class RepositoryInfoSyncOrchestrator {
             const fetchResult = await fetchBranch(mainFolder, defaultBranch, {
                 filter: 'blob:none',
                 timeoutMs: FETCH_TIMEOUT_MS,
+                env: authResolution.env,
             });
             if (fetchResult.exitCode !== 0) {
                 throw new RemoteOperationError(
@@ -1366,14 +1396,14 @@ export class RepositoryInfoSyncOrchestrator {
             }
 
             const credentials = this.config.gitCredentials ?? [];
-            const authResolution = resolveRemoteAuth(repo, credentials);
+            const authResolution = await resolveRemoteAccess(repo, credentials);
             if (!authResolution.ok) {
                 throw new RemoteOperationError(authResolution.message);
             }
 
             const defaultBranch = inspection.defaultBranch;
 
-            const setUrlResult = await setRemoteUrl(mainFolder, authResolution.url);
+            const setUrlResult = await applyRemoteAccess(mainFolder, authResolution);
             if (setUrlResult.exitCode !== 0) {
                 throw new RemoteOperationError(
                     `Failed to configure the remote for repository "${repositoryId}": ` +
@@ -1384,6 +1414,7 @@ export class RepositoryInfoSyncOrchestrator {
             const fetchResult = await fetchBranch(mainFolder, defaultBranch, {
                 filter: 'blob:none',
                 timeoutMs: FETCH_TIMEOUT_MS,
+                env: authResolution.env,
             });
             if (fetchResult.exitCode !== 0) {
                 throw new RemoteOperationError(
@@ -1504,7 +1535,7 @@ export class RepositoryInfoSyncOrchestrator {
             const commitShaResult = await runGit(['rev-parse', 'HEAD'], mainFolder);
             const commitSha = commitShaResult.exitCode === 0 ? commitShaResult.stdout.trim() : undefined;
 
-            const pushResult = await pushHead(mainFolder, defaultBranch, PUSH_TIMEOUT_MS);
+            const pushResult = await pushHead(mainFolder, defaultBranch, { timeoutMs: PUSH_TIMEOUT_MS, env: authResolution.env });
             if (pushResult.exitCode !== 0) {
                 const strippedStderr = stripEmbeddedCredentials(pushResult.stderr.trim());
                 const isPermissionDenied = /\b403\b|permission denied|denied\b/i.test(strippedStderr);
@@ -1521,6 +1552,7 @@ export class RepositoryInfoSyncOrchestrator {
             const refetchResult = await fetchBranch(mainFolder, defaultBranch, {
                 filter: 'blob:none',
                 timeoutMs: FETCH_TIMEOUT_MS,
+                env: authResolution.env,
             });
             if (refetchResult.exitCode !== 0) {
                 this.errorLogManager?.append({
@@ -1592,14 +1624,14 @@ export class RepositoryInfoSyncOrchestrator {
             this.repositoryManager.setInfoSyncSettings(repositoryId, preservedSettings);
 
             const credentials = this.config.gitCredentials ?? [];
-            const authResolution = resolveRemoteAuth(repo, credentials);
+            const authResolution = await resolveRemoteAccess(repo, credentials);
             if (!authResolution.ok) {
                 throw new RemoteOperationError(authResolution.message);
             }
 
             let filterFallback = false;
             try {
-                const cloneResult = await createManagedClone(this.config, repo, authResolution.url);
+                const cloneResult = await createManagedClone(this.config, repo, authResolution);
                 filterFallback = cloneResult.filterFallback;
             } catch (err) {
                 if (err instanceof MainFolderPreconditionError) {

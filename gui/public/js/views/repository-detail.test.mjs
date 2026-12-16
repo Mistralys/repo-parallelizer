@@ -818,118 +818,82 @@ test('Credential section — "Credential" section is rendered in the detail view
     }
 });
 
-test('Credential section — dropdown is populated from credential options (None + each credential)', async () => {
-    mockCredentialOptions = [
-        { credentialId: 'cred-1', label: 'My Token', host: 'github.com', auto: false },
-        { credentialId: 'cred-2', label: 'Work Token', host: 'github.com', auto: false },
-    ];
+const tickN = async () => { for (let i = 0; i < 5; i += 1) await new Promise((r) => setTimeout(r, 0)); };
 
-    const container = await renderAndWait();
-    // Extra flush for the async credentialOptions fetch inside buildCredentialSection
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    await new Promise((resolve) => setTimeout(resolve, 0));
+const CRED_LIST = [
+    { id: 'cred-2', kind: 'ssh', label: 'GitLab SSH', host: 'gitlab.company' },
+];
 
-    try {
-        const select = container.querySelector('select.credential-select');
-        assert.ok(select, 'Credential <select> should exist');
-
-        const options = [...select.querySelectorAll('option')];
-        assert.ok(options.length >= 3, 'Select should have at least 3 options (None + two credentials)');
-
-        // First option should always be "None"
-        assert.strictEqual(options[0].value, '', 'First option value should be empty (None)');
-        assert.strictEqual(options[0].textContent, 'None', 'First option text should be "None"');
-
-        // Other options should correspond to the credentials
-        const credValues = options.slice(1).map((o) => o.value);
-        assert.ok(credValues.includes('cred-1'), 'Select should include cred-1 option');
-        assert.ok(credValues.includes('cred-2'), 'Select should include cred-2 option');
-    } finally {
-        mockCredentialOptions = [];
-        cleanupContainers();
-    }
-});
-
-test('Credential section — auto-matched credential is labeled but not pre-selected when no CredentialId is stored', async () => {
-    mockCredentialOptions = [
-        { credentialId: 'cred-1', label: 'My Token', host: 'github.com', auto: true },
-    ];
-
-    const container = await renderAndWait();
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    await new Promise((resolve) => setTimeout(resolve, 0));
-
-    try {
-        const select = container.querySelector('select.credential-select');
-        assert.ok(select, 'Credential <select> should exist');
-
-        const options = [...select.querySelectorAll('option')];
-        const autoOpt = options.find((o) => o.textContent.includes('(recommended match)'));
-        assert.ok(autoOpt, 'Auto-matched credential option should include "(recommended match)" in its label');
-        // No stored CredentialId → "None" must remain selected, matching the repositories list's badge.
-        assert.strictEqual(select.value, '', 'Auto-matched credential must not be pre-selected without a stored CredentialId');
-    } finally {
-        mockCredentialOptions = [];
-        cleanupContainers();
-    }
-});
-
-test('Credential section — stored CredentialId is pre-selected in the dropdown', async () => {
+test('Credential section — shows label, type and host as text, has no <select>, and a named button', async () => {
     mockRepoResponse = { Id: REPO_ID, Name: REPO_NAME, Url: REPO_URL, CredentialId: 'cred-2' };
-    mockCredentialOptions = [
-        { credentialId: 'cred-1', label: 'Token A', host: 'github.com', auto: false },
-        { credentialId: 'cred-2', label: 'Token B', host: 'github.com', auto: false },
-    ];
+    api.config.credentials.list = async () => CRED_LIST;
 
     const container = await renderAndWait();
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    await new Promise((resolve) => setTimeout(resolve, 0));
-
+    await tickN();
     try {
-        const select = container.querySelector('select.credential-select');
-        assert.ok(select, 'Credential <select> should exist');
-        assert.strictEqual(select.value, 'cred-2', 'Stored credentialId should be pre-selected');
+        const section = container.querySelector('.repository-credential-section');
+        assert.equal(section.querySelector('select'), null, 'no <select> in the Credential section');
+        assert.match(section.textContent, /GitLab SSH/);
+        assert.match(section.textContent, /SSH/);
+        assert.match(section.textContent, /gitlab\.company/);
+        const btn = section.querySelector('button');
+        assert.equal(btn.textContent, 'Change credential…');
+        assert.equal(btn.getAttribute('aria-label'), `Change credential for ${REPO_NAME}`);
     } finally {
         mockRepoResponse = { Id: REPO_ID, Name: REPO_NAME, Url: REPO_URL };
-        mockCredentialOptions = [];
         cleanupContainers();
     }
 });
 
-test('Credential section — changing dropdown calls api.repositories.updateCredential', async () => {
-    const updateCalls = [];
-    const originalUpdate = api.repositories.updateCredential;
-    api.repositories.updateCredential = async (id, credentialId) => {
-        updateCalls.push({ id, credentialId });
-        return {};
+test('Credential section — shows "None" when no credential is stored', async () => {
+    const container = await renderAndWait();
+    try {
+        assert.match(container.querySelector('.repository-credential-section .credential-summary').textContent, /None/);
+    } finally {
+        cleanupContainers();
+    }
+});
+
+test('Credential section — after the wizard closes with changes, sections refresh in place and the same button keeps focus', async () => {
+    mockRepoResponse = { Id: REPO_ID, Name: REPO_NAME, Url: REPO_URL };
+    api.config.credentials.list = async () => [
+        { id: 'cred-2', kind: 'ssh', label: 'GitLab SSH', host: 'gitlab.company' },
+    ];
+    const switchedRepo = { Id: REPO_ID, Name: REPO_NAME, Url: 'git@gitlab.company:org/my-repo.git', CredentialId: 'cred-2' };
+    api.repositories.credentialSwitch.preview = async () => ({
+        credentialId: 'cred-2',
+        rows: [{ repositoryId: REPO_ID, name: REPO_NAME, currentUrl: REPO_URL, proposedUrl: switchedRepo.Url, status: 'ready', urlChanges: ['transport'] }],
+    });
+    api.repositories.switchCredential = async () => {
+        mockRepoResponse = switchedRepo;
+        return { repository: switchedRepo, clones: [], skippedStores: [] };
     };
 
-    mockCredentialOptions = [
-        { credentialId: 'cred-1', label: 'My Token', host: 'github.com', auto: false },
-    ];
-
     const container = await renderAndWait();
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    await new Promise((resolve) => setTimeout(resolve, 0));
-
     try {
-        const select = container.querySelector('select.credential-select');
-        assert.ok(select, 'Credential <select> should exist');
+        const btn = container.querySelector('.repository-credential-section button');
+        btn.focus();
+        btn.click();
+        await tickN();
 
-        // Change selection to cred-1
-        select.value = 'cred-1';
-        select.dispatchEvent(new window.Event('change'));
+        const radio = document.querySelector('input[value="cred-2"]');
+        radio.click();
+        radio.dispatchEvent(new window.Event('change', { bubbles: true }));
+        const byText = (t) => [...document.querySelectorAll('.modal button')].find((b) => b.textContent.startsWith(t));
+        byText('Next').click();
+        await tickN();
+        byText('Apply').click();
+        await tickN();
+        byText('Close').click();
+        await tickN();
 
-        // Flush async handler
-        await new Promise((resolve) => setTimeout(resolve, 0));
-        await new Promise((resolve) => setTimeout(resolve, 0));
-
-        assert.ok(updateCalls.length > 0, 'updateCredential should have been called');
-        assert.strictEqual(updateCalls[0].id, REPO_ID, 'updateCredential should be called with repo ID');
-        assert.strictEqual(updateCalls[0].credentialId, 'cred-1', 'updateCredential should be called with selected credentialId');
+        const btnAfter = container.querySelector('.repository-credential-section button');
+        assert.equal(btnAfter, btn, 'the trigger node is never replaced');
+        assert.equal(document.activeElement, btn);
+        assert.match(container.querySelector('.repository-credential-section .credential-summary').textContent, /GitLab SSH/);
+        assert.ok(container.textContent.includes('git@gitlab.company:org/my-repo.git'), 'header shows the new URL');
     } finally {
-        api.repositories.updateCredential = originalUpdate;
-        mockCredentialOptions = [];
+        mockRepoResponse = { Id: REPO_ID, Name: REPO_NAME, Url: REPO_URL };
         cleanupContainers();
     }
 });

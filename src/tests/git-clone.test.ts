@@ -5,7 +5,7 @@ import * as os from 'os';
 import * as path from 'node:path';
 import { execSync } from 'node:child_process';
 import { cloneRepository, setSparseCheckout, isAllowedCloneUrl, FILTER_UNSUPPORTED_WARNING } from '../git/git-clone.js';
-import { setupFakeGit } from './test-helpers.js';
+import { setupConfigurableFakeGit, setupFakeGit } from './test-helpers.js';
 
 // ─── Fixture setup (runs synchronously before any test) ──────────────────────
 
@@ -446,4 +446,19 @@ test('isAllowedCloneUrl accepts the allowlisted schemes and rejects others', () 
     for (const url of ['', '   ', 'ext::sh -c id', 'rsh::x', 'relative/path', '-oProxyCommand=x']) {
         assert.equal(isAllowedCloneUrl(url), false, url);
     }
+});
+
+// ─── env pass-through ─────────────────────────────────────────────────────────
+
+test('cloneRepository passes options.env through to git', async () => {
+    const fakeGitDir = fs.mkdtempSync(path.join(tmpDir, 'fake-git-env-'));
+    const { envFile } = setupConfigurableFakeGit(fakeGitDir, { commands: { clone: { createGitDir: true } } });
+    const origPath = process.env.PATH ?? '';
+    process.env.PATH = `${fakeGitDir}:${origPath}`;
+    try {
+        await cloneRepository(originRepoPath, nextCloneDest(), { env: { GIT_SSH_COMMAND: 'ssh -o BatchMode=yes' } });
+    } finally {
+        process.env.PATH = origPath;
+    }
+    assert.equal(fs.readFileSync(envFile, 'utf8').trim(), 'clone GIT_SSH_COMMAND=ssh -o BatchMode=yes');
 });

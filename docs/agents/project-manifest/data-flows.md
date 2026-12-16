@@ -123,15 +123,18 @@ Browser → hash change (e.g. #/projects/my-app)
 
 ```
 Orchestrator receives a repo URL (e.g. https://github.com/org/private.git)
-  └→ resolveCredential(url, config.gitCredentials, repo.credentialId)?
-       │  # Looks up GitCredentialEntry[] by credentialId, or auto-selects
-       │  # the sole entry whose host matches extractHost(url)
-       ├→ found: injectCredentialToken(url, credential.token)
+  └→ resolveRemoteAccess(repo, config.gitCredentials, { repoPath? })  → GitRemoteAccess { url, env }
+       │  # resolveCredential(url, credentials, credentialId) selects by host + transport:
+       │  # token for HTTPS, ssh for SCP/ssh:// URLs; explicit-ID host/transport
+       │  # mismatches fail with a message naming both sides
+       ├→ HTTPS + token: injectCredentialToken(url, credential.token), env = {}
        │         # Returns https://ghp_token@github.com/org/private.git
        │         # Token injected via WHATWG URL API (percent-encoded, not string concat)
-       └→ absent: pass original URL (auth will fail fast — GIT_ASKPASS=echo)
-  └→ cloneRepository(injectedUrl, destination, options)
-       └→ runGit(['clone', injectedUrl, ...])
+       ├→ SSH: plain URL, env = resolveSshBatchEnv()  (GIT_SSH_COMMAND=ssh -o BatchMode=yes,
+       │         # empty value when a user-configured core.sshCommand exists)
+       └→ HTTPS without token: ok: false (auth would fail fast — GIT_ASKPASS=echo)
+  └→ cloneRepository(access.url, destination, { env: access.env, ...options })
+       └→ runGit(['clone', access.url, ...])
             └→ spawn() env: { GIT_TERMINAL_PROMPT:'0', GIT_ASKPASS:'echo' }
   └→ On error (result.stderr contains 'auth'):
        └→ stripEmbeddedCredentials(result.stderr)  ← REQUIRED before surfacing
@@ -416,7 +419,7 @@ This entry serves as a **badge-suppression signal** for `checkWorkspaceHealth()`
           └→ Severity: 'error' → surface credential-missing badge (badge shown)
 ```
 
-**SSH clones are excluded:** when `resolveCredential()` returns `null` (e.g. SSH URL, no matching credential), no credentials log entry is written for that repository. The badge-suppression mechanism only applies to repositories that have undergone at least one credential-based clone attempt.
+**SSH clones without a credential are excluded:** when `resolveRemoteAccess()` reports no credential (e.g. SSH URL, no matching `ssh` credential), no credentials log entry is written for that repository. The badge-suppression mechanism only applies to repositories that have undergone at least one credential-based clone attempt.
 
 ---
 
@@ -591,7 +594,7 @@ POST /api/repositories/:id/info-sync/commit-push { message? }             # comm
 
 **Health issues** (`fixAction` in parentheses), surfaced only on the repository detail page and the repositories-list Sync badge — never in the per-workspace health report (Open Question 10): `info-sync-main-folder-missing` (`recreate-main-folder`), `info-sync-remote-mismatch` (`recreate-main-folder`), `info-sync-wrong-branch` (`recreate-main-folder`), `info-sync-behind-remote` (`refresh`), `info-sync-pending-changes` (`commit-push`), `info-sync-import-available` (`import`), `info-sync-conflict` (`import`), `info-sync-invalid-file` (`none`), `info-sync-id-mismatch` (`none`), `info-sync-unsupported-schema` (`none`), `info-sync-credential-missing` (`configure-credential`). Milestone 2 adds three files-folder issues, raised by a read-only sweep (`buildFilesHealthIssues()`) that runs only when the main folder is usable: `info-sync-files-unsafe-entry` (`none`) for a symlink or other non-regular entry under `files/`, `info-sync-files-invalid-incoming` (`import`) for an incoming file carrying any problem (binary, oversized, unreadable, invalid/reserved path segment, metadata violation, or case collision), and `info-sync-files-write-skipped` (`none`) when the shared write-target guard refuses one of the repository's own files.
 
-**Credential handling:** `resolveRemoteAuth()` (`src/orchestration/remote-auth.ts`) resolves and injects the credential; the managed clone's `origin` keeps the token-injected URL (matching every other workspace clone), re-set before every fetch/push so credential rotation takes effect. See `constraints.md`'s "Repository Info Sync" section for the full set of content/security rules (no credentials in the file, write-only-if-changed, pathspec-limited commit, default-branch-only push, the 502 convention).
+**Credential handling:** `resolveRemoteAccess()` (`src/orchestration/remote-auth.ts`) resolves the credential and returns the URL plus env; `applyRemoteAccess()` (`src/orchestration/remote-access.ts`) re-sets the managed clone's `origin` before every fetch/push so credential rotation takes effect, and `access.env` is passed to `fetchBranch()`/`pushHead()`. For HTTPS the `origin` keeps the token-injected URL (matching every other workspace clone) and the plain URL is not restored afterwards. See `constraints.md`'s "Repository Info Sync" section for the full set of content/security rules (no credentials in the file, write-only-if-changed, pathspec-limited commit, default-branch-only push, the 502 convention).
 
 **Clone destination guard:** `createManagedClone()` and `removeManagedClone()` share one private guard (`guardedManagedFolderDestination()` in `repository-main-folder.ts`) — the same two-layer path-traversal check (strict-descendant lexical containment, then a realpath symlink-escape check) as `removeRepositoryFromProject()`'s clone-folder deletion guard (§15). `createManagedClone()` throws `MainFolderPreconditionError` on refusal before ever reaching git (mapped to `SyncPreconditionError`/409 the same way an empty-remote precondition is); `removeManagedClone()` keeps its pre-existing `false`-on-refusal, no-filesystem-touch behaviour. `createManagedClone()` additionally has the guard create the managed root directory first (it is about to create a folder under it anyway) — without that, the very first clone ever performed against a fresh `{storageFolder}/repositories/` would be falsely rejected whenever an ancestor directory sits behind a symlink (e.g. macOS's `/tmp` → `/private/tmp`), since `resolveRootRealPath()` cannot realpath a root that does not exist yet.
 
@@ -635,3 +638,15 @@ POST/PUT/DELETE .../files[/:fileId]  or  paralizer repo-files add|update|delete
 **Atomic validation and no-op write skip (WP-004):** `applyImport()` only calls `RepositoryFileManager.replaceAll()`, and only validates the resulting file set via `validateRepositoryFileSet()`, when at least one resolved file action is `add`/`overwrite`/`delete` (`filesMutated`) — see §16's apply flow above. That validation runs before the `Name`/`Description` field update, so a rejected set (400, naming the offending file — even one already stored and untouched by this import) leaves the repository's fields, file store, managed clone and recorded hash all unchanged. A field-only import (every file action `keep`/`discard`) never validates the stored set and never rewrites the file store, so a legacy row that already breaks a rule cannot block an unrelated field import.
 
 **Deletion cascade (§15):** `RepositoryOrchestrator.deleteRepositoryGlobally()` now also best-effort removes the repository's file store (`RepositoryFileManager.removeStore()`, `repository-files/{repoId}.json`) alongside the managed main folder, independently of whether sync was ever enabled — see §15's cascade diagram above.
+
+## 18. Clone Re-point (Remote Migration)
+
+`RemoteRepointOrchestrator.repointRepository(repositoryId, { verify? })` (`remote-repoint.ts`):
+
+1. Resolve the repository's access once via `resolveRemoteAccess()`; failure throws `RemoteOperationError` before any clone is touched.
+2. `enumerate()` the clones: workspace clones of every project referencing the repository (unavailable stores go to `skippedStores`) plus the managed main folder when info sync is enabled.
+3. For each clone, compare the raw `origin` with `access.url`. Unchanged: no write, no log. Otherwise `applyRemoteAccess()` sets `origin` (main folder: `RepositoryInfoSyncOrchestrator.repointMainFolder()` under `runLocked()`). A failure is recorded and the loop continues.
+4. Audit trail (`Source: 'remote-migration'`): `audit` entry per updated clone, `error` entry per failed clone; URLs are credential-stripped.
+5. With `verify`, `probeRemote()` (`git ls-remote`, `REPOINT_PROBE_TIMEOUT_MS`) runs against the access URL and its result is returned as `probe`.
+
+Only `remote.origin.url` is modified; working trees, branches and stashes are untouched.

@@ -69,6 +69,8 @@ export interface CloneOptions {
      * ever written to disk.
      */
     noCheckout?: boolean;
+    /** Extra environment variables for the git process (e.g. `GIT_SSH_COMMAND`). */
+    env?: Record<string, string>;
 }
 
 /**
@@ -97,4 +99,10 @@ export interface RunGitOptions {
      * stdout + stderr size exceeds this many bytes. Defaults to 10 MB.
      */
     maxBufferBytes?: number;
+    /**
+     * Extra environment variables for the git process, layered over the
+     * inherited environment. `GIT_TERMINAL_PROMPT` and `GIT_ASKPASS` are
+     * always forced by `runGit()` and cannot be overridden here.
+     */
+    env?: Record<string, string>;
 }

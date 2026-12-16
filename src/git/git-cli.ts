@@ -37,6 +37,10 @@ export function runGit(args: string[], cwd?: string, options?: RunGitOptions): P
         // Set up AbortController for optional timeout.
         const controller = options?.timeoutMs !== undefined ? new AbortController() : undefined;
 
+        // Caller-supplied `options.env` is merged between the inherited env and the
+        // two guards below, so a caller can add variables (e.g. GIT_SSH_COMMAND)
+        // but can never override the guards.
+        //
         // Disable all credential helpers and interactive auth prompts so that git
         // fails fast (exit 128) on unauthenticated remotes instead of hanging.
         //   GIT_TERMINAL_PROMPT=0  — suppresses TTY-based git prompts.
@@ -51,7 +55,7 @@ export function runGit(args: string[], cwd?: string, options?: RunGitOptions): P
             shell: false,
             cwd,
             stdio: ['ignore', 'pipe', 'pipe'],
-            env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_ASKPASS: 'echo' },
+            env: { ...process.env, ...options?.env, GIT_TERMINAL_PROMPT: '0', GIT_ASKPASS: 'echo' },
             ...(controller ? { signal: controller.signal } : {}),
         });
 

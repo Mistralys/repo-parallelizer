@@ -725,3 +725,56 @@ test('ID check: a non-kebab-case ID blocks the submit with a message; empty and 
     assert.equal(createCalls.length, 1);
     assert.equal('id' in createCalls[0], false);
 });
+
+// ---------------------------------------------------------------------------
+// Clone-drift note
+// ---------------------------------------------------------------------------
+
+const CLONE_NOTE = 'Existing clones keep their current remote. Use Update clones on the repository page after saving.';
+
+function getCloneNote() {
+    return Array.from(getForm().querySelectorAll('p')).find((p) => p.textContent === CLONE_NOTE);
+}
+
+test('Clone note: hidden initially, shown when the URL differs, hidden again when restored; plain text; payload unchanged', async () => {
+    api.repositories.credentialOptionsForUrl = async () => [
+        { credentialId: 'cred-1', label: 'One', host: 'github.com', auto: false },
+        { credentialId: 'cred-2', label: 'Two', host: 'github.com', auto: false },
+    ];
+    const promise = showRepositoryModal({ mode: 'edit', repo: EXISTING_REPO });
+    await wait(0);
+
+    const note = getCloneNote();
+    assert.ok(note, 'note element exists in edit mode');
+    assert.equal(note.hidden, true);
+    assert.equal(note.getAttribute('aria-live'), null);
+    assert.equal(note.closest('[aria-live], [role="status"], [role="alert"]'), null);
+
+    getUrlInput().value = 'git@gitlab.company:org/my-repo.git';
+    dispatchInput(getUrlInput());
+    assert.equal(note.hidden, false);
+
+    getUrlInput().value = EXISTING_REPO.url;
+    dispatchInput(getUrlInput());
+    assert.equal(note.hidden, true);
+
+    const select = getCredentialSelect();
+    select.value = 'cred-2';
+    select.dispatchEvent(new window.Event('change', { bubbles: true }));
+    assert.equal(note.hidden, false);
+
+    select.value = EXISTING_REPO.credentialId;
+    select.dispatchEvent(new window.Event('change', { bubbles: true }));
+    assert.equal(note.hidden, true);
+
+    submitForm();
+    await promise;
+    assert.deepEqual(Object.keys(updateCalls[0].data).sort(), ['description', 'name', 'url']);
+});
+
+test('Clone note: absent in create mode', async () => {
+    const promise = showRepositoryModal({ mode: 'create' });
+    assert.equal(getCloneNote(), undefined);
+    dispatchClick(getCancelBtn());
+    await promise.catch(() => {});
+});

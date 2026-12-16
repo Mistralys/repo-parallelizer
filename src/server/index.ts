@@ -10,6 +10,8 @@ import { WorkspaceArtifactsOrchestrator } from '../orchestration/workspace-artif
 import { RepositoryOrchestrator } from '../orchestration/repository-orchestrator.js';
 import { RepositoryInfoSyncOrchestrator } from '../orchestration/repository-info-sync.js';
 import { BranchOrchestrator } from '../orchestration/branch-orchestrator.js';
+import { RemoteRepointOrchestrator } from '../orchestration/remote-repoint.js';
+import { CredentialSwitchOrchestrator } from '../orchestration/credential-switch.js';
 import { ErrorLogManager } from '../error-log/error-log.manager.js';
 import { PollingManager } from './pollingManager.js';
 import { Router } from './router.js';
@@ -148,6 +150,20 @@ export function startServer(config: ServerConfig): Promise<void> {
         repositoryInfoSyncOrchestrator,
         repositoryFileManager,
     );
+    const remoteRepointOrchestrator = new RemoteRepointOrchestrator(
+        config.appConfig,
+        projectManager,
+        repoManager,
+        repositoryInfoSyncOrchestrator,
+        errorLogManager,
+    );
+    const credentialSwitchOrchestrator = new CredentialSwitchOrchestrator(
+        config.appConfig,
+        repoManager,
+        workspaceArtifactsOrchestrator,
+        remoteRepointOrchestrator,
+        errorLogManager,
+    );
     const storeOrchestrator = new StoreOrchestrator({
         registry: storeRegistry,
         projectManager,
@@ -208,7 +224,7 @@ export function startServer(config: ServerConfig): Promise<void> {
     // ------------------------------------------------------------------
     const router = new Router();
     router.setErrorLogManager(errorLogManager);
-    registerRepositoryRoutes(router, repoManager, config.appConfig, workspaceArtifactsOrchestrator, repositoryOrchestrator, errorLogManager);
+    registerRepositoryRoutes(router, repoManager, config.appConfig, workspaceArtifactsOrchestrator, repositoryOrchestrator, remoteRepointOrchestrator, credentialSwitchOrchestrator, errorLogManager);
     registerRepositoryInfoSyncRoutes(router, repoManager, repositoryInfoSyncOrchestrator, workspaceArtifactsOrchestrator, errorLogManager);
     registerRepositoryFileRoutes(router, repoManager, repositoryFileManager, repositoryInfoSyncOrchestrator, workspaceArtifactsOrchestrator, errorLogManager);
     registerProjectRoutes(router, projectManager, workspaceArtifactsOrchestrator, repositoryOrchestrator, errorLogManager, storeOrchestrator);

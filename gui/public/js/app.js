@@ -15,7 +15,7 @@
  *   #/settings/:tab                              → Settings tab deep link (`general`, `storage`)
  *   #/error-log                                  → Error Log           (WP-011)
  *   #/notes                                      → Notes Collected     (WP-008)
- *   #/docs/git-tokens                              → Git Token Setup Docs
+ *   #/docs/git-tokens                              → Git Credentials Setup Docs
  */
 
 import { Router }                                        from './router.js';
@@ -75,7 +75,7 @@ router.register('#/error-log', renderErrorLog);
 // Notes Collected (WP-008)
 router.register('#/notes', renderNotesCollected);
 
-// Documentation: Git Token Setup
+// Documentation: Git Credentials Setup
 router.register('#/docs/git-tokens', renderDocsGitTokens);
 
 // ---------------------------------------------------------------------------

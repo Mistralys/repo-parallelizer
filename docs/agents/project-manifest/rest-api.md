@@ -28,9 +28,20 @@ The GUI client always sends JSON, so it is unaffected; scripts calling the API m
 | `PUT` | `/api/repositories/:id` | 200 | 400, 404 | Update repository metadata. Body: `{ name, url?, description? }`. Best-effort regenerates every referencing project's workspace artefact sets so an edited description/URL is reflected without a manual regenerate step (see **Artefact Reconciliation** above). |
 | `DELETE` | `/api/repositories/:id` | 204 | 404, 500 | Delete a repository globally via `RepositoryOrchestrator.deleteRepositoryGlobally()`: removes the repository from every project that references it, deletes its clone folders on disk, and regenerates each affected workspace's `.code-workspace`/index-file artefact set. 404 when the ID does not exist (checked by the route before calling the orchestrator). 500 on any other orchestrator failure. |
 | `PUT` | `/api/repositories/:id/credential` | 200 | 400, 404 | Assign or clear a git credential for a repository. Body: `{ credentialId: string \| null }`. |
-| `GET` | `/api/repositories/:id/credential-options` | 200 | 404 | List credentials compatible with the repository's host, with tokens masked. |
+| `GET` | `/api/repositories/:id/credential-options` | 200 | 404 | List credentials compatible with the repository's host and transport, with tokens masked; each entry includes `kind`. |
 | `POST` | `/api/repositories/:id/refresh-timestamp` | 200 | 404 | Persist the repository's manual refresh timestamp to the current UTC time and return the updated `Repository` object. Used by the repository-detail view's Refresh button. |
-| `GET` | `/api/repositories/credential-options` | 200 | 400 | List credentials compatible with an arbitrary URL's host (no existing repository required), with tokens masked. Query: `?url=`. |
+| `GET` | `/api/repositories/credential-options` | 200 | 400 | List credentials compatible with an arbitrary URL's host and transport (no existing repository required), with tokens masked; each entry includes `kind`. Query: `?url=`. |
+| `GET` | `/api/repositories/:id/remotes` | 200 | 404, 409, 502 | List the repository's clones and their `origin` state. Response: `{ clones, skippedStores }`. |
+| `POST` | `/api/repositories/:id/repoint` | 200 | 400, 404, 409, 502 | Re-point clone `origin` remotes to the registered URL. Body: `{ target?, verify? }`. With `target` (`{ kind: "main" }` or `{ kind: "workspace", projectId, workspaceId }`) re-points that one clone and returns a `CloneRepointResult`; without it re-points every clone and returns a `RepointResult` (`verify: true` adds a connection probe). |
+| `POST` | `/api/repositories/:id/switch-credential` | 200 | 400, 404, 409, 502 | Switch the repository's credential and URL in one call, rewriting the registry and every local clone. Body: `{ credentialId, url }`. Response: `{ repository, clones, skippedStores }`. 400 (registry and clones untouched) for an unknown credential, unsafe URL, credential/URL mismatch or duplicate URL; per-clone failures are reported in `clones`. |
+| `POST` | `/api/repositories/credential-switch/preview` | 200 | 400, 404 | Dry-run of a credential switch for several repositories. Body: `{ repositoryIds, credentialId, pathRewrite? }` (`pathRewrite` is `{ from, to }`). Response: `{ rows }` from `planCredentialSwitch()` (the plan also echoes `credentialId`). |
+| `POST` | `/api/repositories/connection-test` | 200 | 400, 404 | Probe a remote with `git ls-remote` (20 s timeout, `CONNECTION_TEST_TIMEOUT_MS`). Body: `{ url, credentialId? }` or `{ repositoryId }`. Response: `{ ok, category?, hint?, message }`; a failed probe is a normal 200 with `ok: false`, and messages are credential-stripped. 400 for a missing/disallowed URL (only `isAllowedCloneUrl()` schemes, no embedded credentials) or unknown credential. |
+
+> **Route order:** the two static POST routes (`/credential-switch/preview`, `/connection-test`) are registered before every same-segment-count `:id` route; a regression test uses decoy repository IDs `credential-switch` and `connection-test`.
+>
+> **Error mapping (orchestrator-backed routes):** `NotFoundError` 404, `ConflictError` 409, `RemoteOperationError` 502, other errors 400 for `switch-credential` (rejected input) and 500 elsewhere. Unknown credential IDs are pre-checked as 400. All responses are credential-stripped.
+>
+> **Registry-only:** `PUT /:id` and `PUT /:id/credential` keep their request/response shapes and never touch clones; clone updates go through `/repoint` and `/switch-credential`.
 
 ### `PUT /api/repositories/:id` — Update Repository Metadata
 
@@ -54,7 +65,7 @@ Updates a repository's `Name` and, optionally, its `Url`.
 
 **200 Response:** the full updated `Repository` object.
 
-> **Host-incoherence auto-clear:** when `url` is provided and changes the repository's host (as computed by `extractHost()`), any existing `CredentialId` that no longer matches the new host is automatically cleared — the response reflects the repository with `CredentialId` removed. An audit log entry is appended with `Source: 'credential-audit'` and `Operation: 'clear-credential'` (same shape as `PUT /:id/credential`'s clear operation). The auto-clear is skipped when the URL edit keeps the same host, or when the new URL is an SSH URL (`extractHost()` returns `null`) — SSH auth is not handled by credential tokens, so the association is left untouched.
+> **Host-incoherence auto-clear:** when `url` is provided and changes the repository's host (as computed by `extractHost()`), any existing `CredentialId` that no longer matches the new host is automatically cleared — the response reflects the repository with `CredentialId` removed. An audit log entry is appended with `Source: 'credential-audit'` and `Operation: 'clear-credential'` (same shape as `PUT /:id/credential`'s clear operation). The check is transport-aware (host plus transport): an SSH URL clears a token credential, and an HTTPS URL clears an ssh-kind credential. It is skipped when the URL edit keeps a coherent host and transport.
 
 ### `PUT /api/repositories/:id/credential` — Assign or Clear a Credential
 
@@ -69,7 +80,7 @@ Associates a configured git credential with a repository, or clears any existing
 **400 cases:**
 - `credentialId` is not a string and not `null` (e.g. missing field, number, boolean, object).
 - `credentialId` is a string that does not match any configured credential ID.
-- `credentialId` references a credential whose `host` does not match the repository URL's hostname (host-coherence guard). Example error: `Credential "my-cred" is configured for host "gitlab.com" but repository URL resolves to "github.com".`
+- `credentialId` references a credential whose `host` or transport (`kind`) does not match the repository URL (host/transport coherence guard). Example error: `Credential "my-cred" is configured for host "gitlab.com" but repository URL resolves to "github.com".`
 
 **404:** repository not found.
 
@@ -77,7 +88,7 @@ Associates a configured git credential with a repository, or clears any existing
 
 > **Null-clear semantics:** when `credentialId` is `null`, the `CredentialId` field is **removed** from the persisted repository record entirely — it is not stored as `null`. A repository with no credential has no `CredentialId` key in its JSON.
 
-> **Host-coherence guard:** when assigning a credential, the API verifies that `credential.host` matches the hostname extracted from the repository URL. The check is skipped for SSH URLs (where `extractHost()` returns `null`) and when `credentialId` is `null` (clearing the association is always allowed). This prevents misrouted credential injection where a token for one host would be injected into git operations targeting a different host.
+> **Host-coherence guard:** when assigning a credential, the API verifies that `credential.host` matches the hostname extracted from the repository URL. The check covers both host and transport (a token credential for an SSH URL, or an ssh credential for an HTTPS URL, is rejected) and is skipped when `credentialId` is `null` (clearing the association is always allowed). This prevents misrouted credential injection where a token for one host would be injected into git operations targeting a different host.
 
 > **Audit logging:** each successful assign or clear operation emits an audit log entry with `Source: 'credential-audit'` and `Operation: 'assign-credential'` or `'clear-credential'`. The `Context` field includes `{ RepositoryId: id }`. The credential token is never included in the audit entry.
 
@@ -105,7 +116,7 @@ Associates a configured git credential with a repository, or clears any existing
 
 ### `GET /api/repositories/:id/credential-options` — List Compatible Credentials
 
-Returns the subset of configured git credentials whose `host` matches the repository's remote URL hostname. Tokens are always masked before being sent to the client.
+Returns the subset of configured git credentials whose `host` and transport match the repository's remote URL. Tokens are always masked before being sent to the client.
 
 **404:** repository not found.
 
@@ -114,7 +125,7 @@ Returns the subset of configured git credentials whose `host` matches the reposi
 ```json
 {
     "credentials": [
-        { "id": "github-personal", "label": "GitHub personal account", "host": "github.com", "token": "***" }
+        { "id": "github-personal", "label": "GitHub personal account", "host": "github.com", "kind": "token", "token": "***" }
     ],
     "autoSelected": "github-personal"
 }
@@ -122,10 +133,10 @@ Returns the subset of configured git credentials whose `host` matches the reposi
 
 | Field | Type | Description |
 |---|---|---|
-| `credentials` | `GitCredentialEntry[]` | Credentials whose `host` matches the repository URL's hostname. Tokens are replaced with `"***"`. Empty array `[]` when no credentials match or when the repository uses a non-HTTPS URL (e.g. SSH). |
+| `credentials` | `GitCredentialEntry[]` | Credentials whose `host` matches the repository URL's hostname. Tokens are replaced with `"***"`; ssh-kind entries carry no `token` field. Each entry includes `kind`. Empty array `[]` when no credentials match the URL's host and transport. |
 | `autoSelected` | `string` *(optional)* | ID of the sole matching credential. **Present only when `credentials` contains exactly one entry.** Omitted when zero or two-or-more credentials match. |
 
-> **SSH / non-HTTPS URLs:** repositories whose URL is not an HTTPS URL (e.g. `git@github.com:org/repo.git`) always return `{ "credentials": [] }` with no `autoSelected`. The host cannot be extracted from SSH URLs, so no credentials are ever shown for them.
+> **Transport filtering:** an HTTPS URL lists token credentials for its host; an SSH URL (e.g. `git@gitlab.example.com:org/repo.git`) lists ssh-kind credentials for its host.
 
 > **Known inconsistency — token mask format:** this endpoint masks tokens with the hardcoded string `"***"` (3 asterisks), while `GET /api/config/credentials` uses the `maskToken()` helper which produces `"****"` + last-4 characters (4 asterisks prefix, e.g. `"****abc1"`). Both surfaces guarantee the full token is never exposed; the format difference is a pre-existing inconsistency and will be unified in a future cleanup pass.
 
@@ -147,7 +158,7 @@ Returns the subset of configured git credentials whose `host` matches the hostna
 
 > **Shared computation:** this endpoint and `GET /:id/credential-options` both delegate the filter/mask/`autoSelected` computation to the same internal helper, so their behavior cannot drift apart. The only difference is how each derives the hostname to match against — from a repository's stored URL (`:id` variant) versus the raw `url` query parameter (this variant).
 
-> **SSH / non-HTTPS URLs:** as with the by-ID variant, a `url` from which no host can be extracted (e.g. an SSH URL) always returns `{ "credentials": [] }` with no `autoSelected`.
+> **Transport filtering:** as with the by-ID variant, matching uses host plus transport; a `url` from which no host can be resolved returns `{ "credentials": [] }`.
 
 > **Known inconsistency — token mask format:** same `"***"` masking convention and pre-existing inconsistency with `GET /api/config/credentials` noted above.
 
@@ -558,7 +569,9 @@ The `:id` segment must be a **positive integer** (digits only). The following re
 
 ## Credentials (`/api/config/credentials`)
 
-Manage named git credential entries stored in the `gitCredentials` array within `config.json`. Each entry has a unique `id`, a human-readable `label`, a `host`, and a `token`. Changes take effect immediately (no server restart required) and are persisted to disk.
+Manage named git credential entries stored in the `gitCredentials` array within `config.json`. Each entry has a unique `id`, a human-readable `label`, a `host`, and a `kind` (`token` or `ssh`). A `token` entry also carries a `token`; an `ssh` entry carries an optional `sshUser` and `sshPort` and no secret. Changes take effect immediately (no server restart required) and are persisted to disk.
+
+**Public shape:** every response is built with `credentialToPublic()` (via `buildMaskedCredentials()`): `{ id, label, host, kind, token? (masked), sshUser?, sshPort? }`. `ssh` entries expose no secret.
 
 **Token masking:** tokens are never returned in full. The response always shows `****` followed by the last 4 characters (e.g. `****abc1`). Tokens shorter than 4 characters are fully masked as `****`.
 
@@ -567,7 +580,7 @@ Manage named git credential entries stored in the `gitCredentials` array within 
 | Method | Path | Success | Error Codes | Description |
 |---|---|---|---|---|
 | `GET` | `/api/config/credentials` | 200 | — | List all configured credentials with masked tokens. |
-| `PUT` | `/api/config/credentials` | 200 | 400 | Add or update a single credential entry. Body: `{ id?, label, host?, token? }`. |
+| `PUT` | `/api/config/credentials` | 200 | 400 | Add or update a single credential entry. Body: `{ id?, kind?, label, host?, token?, sshUser?, sshPort? }`. |
 | `DELETE` | `/api/config/credentials/:id` | 200 | 404 | Remove a single entry by its `id`. |
 
 ### `PUT /api/config/credentials` — Request Body
@@ -577,9 +590,14 @@ Manage named git credential entries stored in the `gitCredentials` array within 
 | `id` | `string` | No | Unique identifier for the entry. When omitted, an ID is auto-generated from `label` as a kebab-case string (e.g. `"My Token"` → `"my-token"`). When the generated ID is already in use, a numeric suffix is appended (`-2`, `-3`, …). When provided and it matches an existing entry, that entry is **updated in-place** (upsert) — on this update path `host` and `token` are optional and default to the existing stored values. When provided and no existing entry matches, a new entry is created with that ID (create-with-explicit-id path — `host` and `token` are required). |
 | `label` | `string` | **Yes** | Human-readable display name (e.g. `"GitHub personal account"`). Must be a non-empty string. |
 | `host` | `string` | **Yes (create)** / No (update) | Hostname this credential applies to (e.g. `"github.com"`). Must be a non-empty string. Must not contain `/`, `\`, null bytes, or whitespace — these characters are rejected with HTTP 400. Omitting `host` on the update path retains the existing value. See [constraints § Hostname Format](constraints.md#hostname-format-host-field). |
-| `token` | `string` | **Yes (create)** / No (update) | Personal Access Token or other credential string. Must be a non-empty string. Omitting `token` on the update path retains the existing value. |
+| `kind` | `'token' \| 'ssh'` | No | Credential kind. Defaults to `token` on create and to the existing entry's kind on update. An update that supplies a different `kind` than the stored one is rejected with 400 (kind is immutable). |
+| `token` | `string` | **Yes (create, `token` kind)** / No (update) | Personal Access Token or other credential string. Must be a non-empty string. Omitting `token` on the update path retains the existing value. Not valid for `ssh` entries. |
+| `sshUser` | `string` | No (`ssh` kind only) | SSH login user. Must match `^[A-Za-z_][A-Za-z0-9_.-]*$` (no leading dash) and be within the length limit. Omitting it on update retains the stored value; `null` clears it. |
+| `sshPort` | `number` | No (`ssh` kind only) | SSH port, an integer from 1 to 65535. Omitting it on update retains the stored value; `null` clears it. |
 
-**400 cases:** missing or invalid `label`; missing `host` or `token` on the create path; `host` contains `/`, `\`, null bytes, or whitespace; `id` present but empty or not a string.
+Kind-specific fields are validated by the kind's `parseFields()` (`src/config/credential-kinds.ts`); failures are returned as field-specific 400 messages of the form `Invalid field "<name>": ...`.
+
+**400 cases:** missing or invalid `label`; unknown `kind`; `kind` differing from an existing entry's kind; invalid `sshUser`/`sshPort` or a field that does not belong to the entry's kind; missing `host` or (for `token` kind) `token` on the create path; `host` contains `/`, `\`, null bytes, or whitespace; `id` present but empty or not a string.
 
 ### `GET /api/config/credentials` Response
 
@@ -587,8 +605,9 @@ Returns a `GitCredentialEntry[]` array with tokens masked. An empty array `[]` i
 
 ```json
 [
-    { "id": "github-personal", "label": "GitHub personal account", "host": "github.com", "token": "****abc1" },
-    { "id": "gitlab-work",     "label": "GitLab work account",     "host": "gitlab.com", "token": "****xyz9" }
+    { "id": "github-personal", "label": "GitHub personal account", "host": "github.com", "kind": "token", "token": "****abc1" },
+    { "id": "gitlab-work",     "label": "GitLab work account",     "host": "gitlab.com", "kind": "token", "token": "****xyz9" },
+    { "id": "gitlab-ssh",      "label": "Internal GitLab (SSH)",   "host": "git.example.com", "kind": "ssh", "sshUser": "git", "sshPort": 22 }
 ]
 ```
 
@@ -604,6 +623,11 @@ Returns a `GitCredentialEntry[]` array with tokens masked. An empty array `[]` i
 { "id": "github-personal", "label": "GitHub personal account", "host": "github.com", "token": "ghp_newtoken" }
 ```
 
+**Request body (create an `ssh` credential — no secret):**
+```json
+{ "kind": "ssh", "label": "Internal GitLab (SSH)", "host": "git.example.com", "sshUser": "git", "sshPort": 22 }
+```
+
 **Request body (label-only update — retain existing host and token):**
 ```json
 { "id": "github-personal", "label": "My Renamed Token" }
@@ -612,7 +636,7 @@ Returns a `GitCredentialEntry[]` array with tokens masked. An empty array `[]` i
 **Response** (full masked array after update):
 ```json
 [
-    { "id": "github-personal", "label": "GitHub personal account", "host": "github.com", "token": "****oken" }
+    { "id": "github-personal", "label": "GitHub personal account", "host": "github.com", "kind": "token", "token": "****oken" }
 ]
 ```
 
@@ -635,7 +659,7 @@ When `ErrorLogManager` is present (always in production), each mutation emits an
 | `Source` | `"credential-audit"` |
 | `Operation` | `"create-credential"`, `"update-credential"`, or `"delete-credential"` |
 | `Context` | `{}` (empty — credential mutations are not scoped to a project or workspace) |
-| `Message` | Human-readable summary including `id`, `label`, and `host` — **never the token** |
+| `Message` | Human-readable summary including `id`, `kind`, `label`, and `host` — **never the token** |
 
 > **Filtering in the error log GUI:** audit entries use `Severity: 'audit'`. To isolate audit events, filter by `Source: 'credential-audit'` via `GET /api/error-log?source=credential-audit`, or filter by `?severity=audit` to retrieve all audit-severity entries across all sources.
 
