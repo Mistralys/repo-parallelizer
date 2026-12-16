@@ -1,5 +1,5 @@
 import { runGit } from './git-cli.js';
-import type { CloneOptions, GitResult } from './git.types.js';
+import type { CloneOptions, GitResult, RunGitOptions } from './git.types.js';
 
 /**
  * Substring that appears in a server's error response when it does not
@@ -97,7 +97,11 @@ export function cloneRepository(
 
     args.push(url, destination);
 
-    return runGit(args, undefined, options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : undefined);
+    const runOptions: RunGitOptions = {};
+    if (options.timeoutMs !== undefined) runOptions.timeoutMs = options.timeoutMs;
+    if (options.env !== undefined) runOptions.env = options.env;
+
+    return runGit(args, undefined, Object.keys(runOptions).length > 0 ? runOptions : undefined);
 }
 
 /**

@@ -132,13 +132,13 @@ test('stripEmbeddedCredentials() scrubs multiple embedded URLs in a single prose
 
 /** Shared fixture used across resolveCredential() tests. */
 const CREDS: GitCredentialEntry[] = [
-    { id: 'github-personal', label: 'GitHub Personal', host: 'github.com', token: 'ghp_abc' },
-    { id: 'gitlab-work',     label: 'GitLab Work',     host: 'gitlab.com', token: 'glpat_xyz' },
+    { kind: 'token', id: 'github-personal', label: 'GitHub Personal', host: 'github.com', token: 'ghp_abc' },
+    { kind: 'token', id: 'gitlab-work',     label: 'GitLab Work',     host: 'gitlab.com', token: 'glpat_xyz' },
 ];
 
 test('resolveCredential() returns the matching entry when credentialId matches', () => {
     const result = resolveCredential('https://github.com/org/repo.git', CREDS, 'github-personal');
-    assert.deepStrictEqual(result, CREDS[0]);
+    assert.deepStrictEqual(result, { credential: CREDS[0] });
 });
 
 test('resolveCredential() returns null when credentialId does not match any entry', () => {
@@ -148,7 +148,7 @@ test('resolveCredential() returns null when credentialId does not match any entr
 
 test('resolveCredential() auto-selects single host match when no credentialId is provided', () => {
     const result = resolveCredential('https://github.com/org/repo.git', CREDS);
-    assert.deepStrictEqual(result, CREDS[0]);
+    assert.deepStrictEqual(result, { credential: CREDS[0] });
 });
 
 test('resolveCredential() returns null when no credentials match the URL host', () => {
@@ -158,8 +158,8 @@ test('resolveCredential() returns null when no credentials match the URL host', 
 
 test('resolveCredential() returns null when multiple credentials match the URL host (ambiguous)', () => {
     const ambiguousCreds: GitCredentialEntry[] = [
-        { id: 'github-1', label: 'GitHub Acct 1', host: 'github.com', token: 'ghp_one' },
-        { id: 'github-2', label: 'GitHub Acct 2', host: 'github.com', token: 'ghp_two' },
+        { kind: 'token', id: 'github-1', label: 'GitHub Acct 1', host: 'github.com', token: 'ghp_one' },
+        { kind: 'token', id: 'github-2', label: 'GitHub Acct 2', host: 'github.com', token: 'ghp_two' },
     ];
     const result = resolveCredential('https://github.com/org/repo.git', ambiguousCreds);
     assert.strictEqual(result, null);
@@ -175,17 +175,70 @@ test('resolveCredential() returns null when credentials array is empty and crede
     assert.strictEqual(result, null);
 });
 
-test('resolveCredential() returns null for a non-HTTPS URL (auto-selection path)', () => {
+test('resolveCredential() returns null for an SSH URL when only token credentials exist (auto-selection path)', () => {
     const result = resolveCredential('git@github.com:org/repo.git', CREDS);
     assert.strictEqual(result, null);
 });
 
 test('resolveCredential() auto-selects a host match regardless of the stored host\'s casing', () => {
     const mixedCaseCreds: GitCredentialEntry[] = [
-        { id: 'github-personal', label: 'GitHub Personal', host: 'GitHub.COM', token: 'ghp_abc' },
+        { kind: 'token', id: 'github-personal', label: 'GitHub Personal', host: 'GitHub.COM', token: 'ghp_abc' },
     ];
     const result = resolveCredential('https://github.com/org/repo.git', mixedCaseCreds);
-    assert.deepStrictEqual(result, mixedCaseCreds[0]);
+    assert.deepStrictEqual(result, { credential: mixedCaseCreds[0] });
+});
+
+const SSH_CRED: GitCredentialEntry = { kind: 'ssh', id: 'gitlab-ssh', label: 'GitLab SSH', host: 'gitlab.example.com' };
+const TOKEN_CRED_SAME_HOST: GitCredentialEntry = {
+    kind: 'token', id: 'gitlab-token', label: 'GitLab Token', host: 'gitlab.example.com', token: 'glpat_1',
+};
+
+test('resolveCredential() auto-selects an ssh credential for SCP and ssh:// URLs', () => {
+    const creds = [CREDS[0], SSH_CRED];
+    assert.deepStrictEqual(resolveCredential('git@gitlab.example.com:g/r.git', creds), { credential: SSH_CRED });
+    assert.deepStrictEqual(resolveCredential('ssh://git@GitLab.Example.com/g/r.git', creds), { credential: SSH_CRED });
+});
+
+test('resolveCredential() auto-selects per transport when a host has both a token and an ssh credential', () => {
+    const creds = [TOKEN_CRED_SAME_HOST, SSH_CRED];
+    assert.deepStrictEqual(resolveCredential('https://gitlab.example.com/g/r.git', creds), { credential: TOKEN_CRED_SAME_HOST });
+    assert.deepStrictEqual(resolveCredential('git@gitlab.example.com:g/r.git', creds), { credential: SSH_CRED });
+});
+
+test('resolveCredential() is ambiguous only within a transport', () => {
+    const second: GitCredentialEntry = { ...SSH_CRED, id: 'gitlab-ssh-2' };
+    assert.strictEqual(resolveCredential('git@gitlab.example.com:g/r.git', [SSH_CRED, second]), null);
+    assert.deepStrictEqual(
+        resolveCredential('https://gitlab.example.com/g/r.git', [TOKEN_CRED_SAME_HOST, SSH_CRED, second]),
+        { credential: TOKEN_CRED_SAME_HOST },
+    );
+});
+
+test('resolveCredential() reports a transport mismatch for an explicit ID of the wrong kind', () => {
+    assert.deepStrictEqual(
+        resolveCredential('git@gitlab.example.com:g/r.git', [TOKEN_CRED_SAME_HOST], 'gitlab-token'),
+        { mismatch: { credential: TOKEN_CRED_SAME_HOST, reason: 'transport' } },
+    );
+    assert.deepStrictEqual(
+        resolveCredential('https://gitlab.example.com/g/r.git', [SSH_CRED], 'gitlab-ssh'),
+        { mismatch: { credential: SSH_CRED, reason: 'transport' } },
+    );
+});
+
+test('resolveCredential() reports a host mismatch for an explicit ID of another host', () => {
+    assert.deepStrictEqual(
+        resolveCredential('https://github.com/org/repo.git', CREDS, 'gitlab-work'),
+        { mismatch: { credential: CREDS[1], reason: 'host' } },
+    );
+    assert.deepStrictEqual(
+        resolveCredential('git@other.example.com:g/r.git', [SSH_CRED], 'gitlab-ssh'),
+        { mismatch: { credential: SSH_CRED, reason: 'host' } },
+    );
+});
+
+test('extractHost() still returns null for SSH URLs', () => {
+    assert.strictEqual(extractHost('git@gitlab.example.com:g/r.git'), null);
+    assert.strictEqual(extractHost('ssh://git@gitlab.example.com/g/r.git'), null);
 });
 
 // ─── hostsEqual() ──────────────────────────────────────────────────────────────

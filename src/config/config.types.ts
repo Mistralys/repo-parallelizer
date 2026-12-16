@@ -1,11 +1,8 @@
-/**
- * A single named Git credential entry used to authenticate against a remote host.
- *
- * Credentials are stored as an array so that multiple tokens can exist for the
- * same host (e.g. different accounts on github.com). Each repository references
- * the credential it needs via its `CredentialId` field.
- */
-export interface GitCredentialEntry {
+/** Discriminator of a Git credential: how the credential authenticates and how repositories are reached. */
+export type GitCredentialKind = 'token' | 'ssh';
+
+/** Fields shared by every credential kind. */
+interface GitCredentialBase {
     /** Unique identifier for this credential, used to reference it from repositories. */
     id: string;
 
@@ -17,10 +14,39 @@ export interface GitCredentialEntry {
      * Used for auto-selection when a repository's host has exactly one matching credential.
      */
     host: string;
+}
+
+/** HTTPS credential authenticated with a Personal Access Token or password. */
+export interface TokenCredentialEntry extends GitCredentialBase {
+    kind: 'token';
 
     /** Personal Access Token, password, or other credential string. */
     token: string;
 }
+
+/**
+ * SSH credential. Carries no secret: authentication is delegated to the
+ * user's SSH agent / keys.
+ */
+export interface SshCredentialEntry extends GitCredentialBase {
+    kind: 'ssh';
+
+    /** Optional SSH user (defaults to the user in the repository URL, typically `git`). */
+    sshUser?: string;
+
+    /** Optional SSH port (integer 1-65535). */
+    sshPort?: number;
+}
+
+/**
+ * A single named Git credential entry used to reach a remote host.
+ *
+ * Credentials are stored as an array so that multiple credentials can exist for the
+ * same host (e.g. different accounts on github.com). Each repository references
+ * the credential it needs via its `CredentialId` field. The `kind` field
+ * discriminates the union.
+ */
+export type GitCredentialEntry = TokenCredentialEntry | SshCredentialEntry;
 
 /**
  * A machine-local registration of a folder-based project store, held in the

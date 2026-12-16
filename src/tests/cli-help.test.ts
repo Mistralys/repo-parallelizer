@@ -31,6 +31,14 @@ test('T-43: `paralizer help` lists the repo-roles command', () => {
     assert.match(result.stdout, /paralizer repo-roles <subcommand>/);
 });
 
+test('`paralizer help` lists the remotes command', () => {
+    const result = spawnSync(process.execPath, [ENTRY, 'help'], { encoding: 'utf8' });
+
+    assert.strictEqual(result.status, 0);
+    assert.match(result.stdout, /^\s+remotes\s/m);
+    assert.match(result.stdout, /paralizer remotes <subcommand>/);
+});
+
 test('`paralizer help` lists the storage command', () => {
     const result = spawnSync(process.execPath, [ENTRY, 'help'], { encoding: 'utf8' });
 
@@ -43,7 +51,7 @@ test('`paralizer help` lists the storage command', () => {
 // Command-group runner behaviour (shared runCommandGroup)
 // ---------------------------------------------------------------------------
 
-const GROUPS = ['custom-files', 'directives', 'repo-files', 'repo-roles', 'storage', 'regenerate'];
+const GROUPS = ['custom-files', 'directives', 'repo-files', 'repo-roles', 'remotes', 'storage', 'regenerate'];
 const MISSING_CONFIG_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'paralizer-cli-help-'));
 process.on('exit', () => fs.rmSync(MISSING_CONFIG_DIR, { recursive: true, force: true }));
 

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as os from 'os';
 import * as path from 'node:path';
+import type { TokenCredentialEntry } from '../config/config.types.js';
 import { loadConfig, saveConfigField, parseStores } from '../config/config.js';
 import { MAX_CREDENTIAL_ID_LENGTH, MAX_STORE_DESCRIPTION_LENGTH } from '../config/config.constants.js';
 import { createTempDirTracker } from './test-helpers.js';
@@ -160,7 +161,7 @@ test('loadConfig() returns an empty array when gitCredentials is []', () => {
 
 test('loadConfig() returns parsed GitCredentialEntry[] when new-format array is provided', () => {
     const dir = makeTempDir();
-    const entry = { id: 'github-com', label: 'GitHub', host: 'github.com', token: 'ghp_token123' };
+    const entry = { kind: 'token' as const, id: 'github-com', label: 'GitHub', host: 'github.com', token: 'ghp_token123' };
     const configPath = writeConfig(dir, {
         projectsFolder: '/tmp/projects',
         storageFolder: '/tmp/storage',
@@ -173,8 +174,8 @@ test('loadConfig() returns parsed GitCredentialEntry[] when new-format array is 
 test('loadConfig() returns multiple GitCredentialEntry objects for the same host', () => {
     const dir = makeTempDir();
     const entries = [
-        { id: 'work-account', label: 'Work GitHub', host: 'github.com', token: 'ghp_work' },
-        { id: 'personal-account', label: 'Personal GitHub', host: 'github.com', token: 'ghp_personal' },
+        { kind: 'token' as const, id: 'work-account', label: 'Work GitHub', host: 'github.com', token: 'ghp_work' },
+        { kind: 'token' as const, id: 'personal-account', label: 'Personal GitHub', host: 'github.com', token: 'ghp_personal' },
     ];
     const configPath = writeConfig(dir, {
         projectsFolder: '/tmp/projects',
@@ -322,12 +323,12 @@ test('loadConfig() migrates old Record<string,string> gitCredentials to GitCrede
     assert.ok(github, 'expected an entry for github.com');
     assert.strictEqual(github!.id, 'github-com');
     assert.strictEqual(github!.label, 'github.com');
-    assert.strictEqual(github!.token, 'ghp_token123');
+    assert.strictEqual((github! as TokenCredentialEntry).token, 'ghp_token123');
     const gitlab = entries.find(e => e.host === 'gitlab.com');
     assert.ok(gitlab, 'expected an entry for gitlab.com');
     assert.strictEqual(gitlab!.id, 'gitlab-com');
     assert.strictEqual(gitlab!.label, 'gitlab.com');
-    assert.strictEqual(gitlab!.token, 'glpat_abc');
+    assert.strictEqual((gitlab! as TokenCredentialEntry).token, 'glpat_abc');
 });
 
 test('loadConfig() migration: id is derived from hostname in kebab-case', () => {
@@ -463,7 +464,7 @@ test('loadConfig() trims leading/trailing whitespace from all four fields in new
     assert.strictEqual(entry.id, 'github-com');
     assert.strictEqual(entry.label, 'GitHub');
     assert.strictEqual(entry.host, 'github.com');
-    assert.strictEqual(entry.token, 'ghp_token123');
+    assert.strictEqual((entry as TokenCredentialEntry).token, 'ghp_token123');
 });
 
 test('loadConfig() lowercases the host field in new-format entries (hostnames are case-insensitive)', () => {
@@ -509,16 +510,16 @@ test('loadConfig() trims all four fields across multiple new-format entries inde
     assert.strictEqual(e1.id, 'work');
     assert.strictEqual(e1.label, 'Work GitHub');
     assert.strictEqual(e1.host, 'github.com');
-    assert.strictEqual(e1.token, 'tok1');
+    assert.strictEqual((e1 as TokenCredentialEntry).token, 'tok1');
     assert.strictEqual(e2.id, 'personal');
     assert.strictEqual(e2.label, 'Personal');
     assert.strictEqual(e2.host, 'gitlab.com');
-    assert.strictEqual(e2.token, 'tok2');
+    assert.strictEqual((e2 as TokenCredentialEntry).token, 'tok2');
 });
 
 test('loadConfig() new-format entries with already-trimmed values are unaffected', () => {
     const dir = makeTempDir();
-    const entry = { id: 'github-com', label: 'GitHub', host: 'github.com', token: 'ghp_token' };
+    const entry = { kind: 'token' as const, id: 'github-com', label: 'GitHub', host: 'github.com', token: 'ghp_token' };
     const configPath = writeConfig(dir, {
         projectsFolder: '/tmp/projects',
         storageFolder: '/tmp/storage',
@@ -538,7 +539,7 @@ test('loadConfig() trims host and token in legacy-format entries', () => {
     const config = loadConfig(configPath);
     const entry = config.gitCredentials![0];
     assert.strictEqual(entry.host, 'github.com');
-    assert.strictEqual(entry.token, 'ghp_token123');
+    assert.strictEqual((entry as TokenCredentialEntry).token, 'ghp_token123');
 });
 
 test('loadConfig() trims label in legacy-format entries', () => {
@@ -574,7 +575,7 @@ test('loadConfig() legacy-format entries with already-trimmed values are unaffec
     const config = loadConfig(configPath);
     const entry = config.gitCredentials![0];
     assert.strictEqual(entry.host, 'github.com');
-    assert.strictEqual(entry.token, 'ghp_token');
+    assert.strictEqual((entry as TokenCredentialEntry).token, 'ghp_token');
 });
 
 // --- saveConfigField() ---

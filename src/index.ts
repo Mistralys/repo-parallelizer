@@ -14,6 +14,7 @@
  *   paralizer directives <subcommand> → Manage agent directives (non-interactive)
  *   paralizer repo-files <subcommand> → Manage a repository's files (non-interactive)
  *   paralizer repo-roles <subcommand> → Manage per-project repository roles (non-interactive)
+ *   paralizer remotes <subcommand> → Inspect, re-point and switch repository remotes (non-interactive)
  *   paralizer storage <subcommand> → Manage project stores (non-interactive)
  *   paralizer regenerate [<project-id>] → Re-render generated workspace files (non-interactive)
  *   paralizer help      → Print the full command documentation and exit with code 0
@@ -49,6 +50,11 @@ import {
     createDefaultRepoRolesDeps,
     runRepoRolesCommand,
 } from './cli/repo-roles.js';
+import {
+    REMOTES_HELP,
+    createDefaultRemotesDeps,
+    runRemotesCommand,
+} from './cli/remotes.js';
 import {
     STORAGE_HELP,
     createDefaultStorageDeps,
@@ -117,6 +123,15 @@ const command = process.argv[2] ?? 'menu';
                 help: REPO_ROLES_HELP,
                 createDeps: createDefaultRepoRolesDeps,
                 run: runRepoRolesCommand,
+                emptyArgsShowsHelp: true,
+            });
+            break;
+
+        case 'remotes':
+            await runCommandGroup({
+                help: REMOTES_HELP,
+                createDeps: createDefaultRemotesDeps,
+                run: runRemotesCommand,
                 emptyArgsShowsHelp: true,
             });
             break;
@@ -260,6 +275,7 @@ function printFullHelp(): void {
     console.log(`\n${DIRECTIVES_HELP}`);
     console.log(`\n${REPO_FILES_HELP}`);
     console.log(`\n${REPO_ROLES_HELP}`);
+    console.log(`\n${REMOTES_HELP}`);
     console.log(`\n${STORAGE_HELP}`);
     console.log(`\n${REGENERATE_HELP}`);
 }
@@ -279,6 +295,7 @@ Commands:
   directives    Manage agent directives (list, add, update, delete)
   repo-files    Manage a repository's files (list, show, add, update, delete)
   repo-roles    Manage per-project repository roles (list, set, clear)
+  remotes       Inspect, re-point and switch repository remotes (list, repoint, test, switch-credential)
   storage       Manage project stores (list, show, create, connect, edit, disconnect, materialize, ...)
   regenerate    Re-render the generated workspace files of all or one project/workspace
   help    Show this help including the full command documentation

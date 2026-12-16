@@ -2,7 +2,10 @@
  * Repositories View — Repo Parallelizer GUI.
  *
  * Renders a full CRUD management page for all registered repositories:
- *   - Table listing all repositories (ID, Name, URL, Description, Credential).
+ *   - Table listing all repositories (selection checkbox, ID, Name, URL, Description, Credential).
+ *   - Leading checkbox column with a tri-state select-all; the selection survives refreshes.
+ *   - "Change credential… ({count})" toolbar button opening the credential switch wizard
+ *     for the selected repositories.
  *   - "+ Add Repository" button opening the create/edit modal in create mode.
  *   - Edit button per row opening the same modal in edit mode.
  *   - Delete per row with a confirmation dialog.
@@ -15,6 +18,7 @@ import { api } from '../api.js';
 import { showToast } from '../components/toast.js';
 import { showConfirm } from '../components/confirm-dialog.js';
 import { showRepositoryModal } from '../components/repository-modal.js';
+import { showCredentialSwitchWizard } from '../components/credential-switch-wizard.js';
 import { normaliseRepo } from '../utils/normalise.js';
 import { clearElement, buildCredentialBadge } from '../utils/dom.js';
 import { APP_NAME_SHORT } from '../utils/constants.js';
@@ -26,11 +30,17 @@ import { APP_NAME_SHORT } from '../utils/constants.js';
 /**
  * Build the `<thead>` element for the repository table.
  *
+ * @param {HTMLInputElement} selectAllCheckbox - Tri-state select-all checkbox for the leading column.
  * @returns {HTMLElement}
  */
-function buildTableHead() {
+function buildTableHead(selectAllCheckbox) {
     const thead = document.createElement('thead');
     const tr    = document.createElement('tr');
+
+    const selectTh = document.createElement('th');
+    selectTh.className = 'repo-select-cell';
+    selectTh.appendChild(selectAllCheckbox);
+    tr.appendChild(selectTh);
 
     ['ID', 'Name', 'URL', 'Description', 'Credential', 'Sync', 'Actions'].forEach((label) => {
         const th = document.createElement('th');
@@ -98,11 +108,25 @@ function buildSyncBadge(enabled) {
  *
  * @param {{ id: string, name: string, url: string, description: string }} repo
  * @param {function(): void} onChanged - Callback to refresh the table after a change (edit save or delete).
+ * @param {{ checked: boolean, onToggle: function(boolean): void }} selection - Selection state and callback for the row checkbox.
  * @returns {HTMLTableRowElement}
  */
-function buildRepoRow(repo, onChanged) {
+function buildRepoRow(repo, onChanged, selection) {
     const tr = document.createElement('tr');
     tr.dataset.repoId = repo.id;
+
+    // ---- Selection cell ----
+    const selectCell = document.createElement('td');
+    selectCell.className = 'repo-select-cell';
+    const checkbox = document.createElement('input');
+    checkbox.type      = 'checkbox';
+    checkbox.className = 'repo-select-checkbox';
+    checkbox.checked   = selection.checked;
+    checkbox.setAttribute('aria-label', `Select ${repo.name || repo.id}`);
+    checkbox.addEventListener('change', () => selection.onToggle(checkbox.checked));
+    checkbox.addEventListener('click', (e) => e.stopPropagation());
+    selectCell.appendChild(checkbox);
+    tr.appendChild(selectCell);
 
     // ---- ID cell (read-only) ----
     const idCell = document.createElement('td');
@@ -237,13 +261,62 @@ function showLoading(tableContainer) {
     `;
 }
 
+/** Visible reason shown next to the toolbar button while nothing is selected. */
+const CHANGE_CREDENTIAL_REASON = 'Select one or more repositories';
+
+/**
+ * Build the toolbar holding the "Change credential… (n)" button. The button is
+ * created once and never replaced; `update(count)` only changes its label and
+ * `aria-disabled` state, so it stays focusable and keeps focus across refreshes.
+ *
+ * @param {function(): void} onClick - Invoked when clicked with a non-empty selection.
+ * @returns {{ element: HTMLElement, button: HTMLButtonElement, update: function(number): void }}
+ */
+function buildSelectionToolbar(onClick) {
+    const element = document.createElement('div');
+    element.className = 'repositories-toolbar';
+
+    const button = document.createElement('button');
+    button.type      = 'button';
+    button.className = 'btn btn-secondary';
+    element.appendChild(button);
+
+    const reason = document.createElement('span');
+    reason.className = 'text-muted repositories-toolbar-reason';
+    reason.id        = 'repositories-change-credential-reason';
+    element.appendChild(reason);
+
+    button.addEventListener('click', () => {
+        if (button.getAttribute('aria-disabled') === 'true') return;
+        onClick();
+    });
+
+    function update(count) {
+        button.textContent = `Change credential… (${count})`;
+        if (count === 0) {
+            button.setAttribute('aria-disabled', 'true');
+            button.setAttribute('aria-describedby', reason.id);
+            reason.textContent = CHANGE_CREDENTIAL_REASON;
+        } else {
+            button.removeAttribute('aria-disabled');
+            button.removeAttribute('aria-describedby');
+            reason.textContent = '';
+        }
+    }
+    update(0);
+
+    return { element, button, update };
+}
+
 /**
  * Fetch all repositories and render them into `tableContainer`.
  * On success renders a `<table>`; on failure shows an error state.
  *
  * @param {HTMLElement} tableContainer - Element to render the table into.
+ * @param {Set<string>} selected       - Selected repository IDs; pruned of IDs that no longer exist.
+ * @param {function(): void} onSelectionChange - Called whenever the selection changes or is pruned.
  */
-async function renderRepoTable(tableContainer) {
+async function renderRepoTable(tableContainer, selected, onSelectionChange) {
     showLoading(tableContainer);
 
     let repos;
@@ -262,6 +335,8 @@ async function renderRepoTable(tableContainer) {
     clearElement(tableContainer);
 
     if (!Array.isArray(repos) || repos.length === 0) {
+        selected.clear();
+        onSelectionChange();
         const empty = document.createElement('div');
         empty.className = 'empty-state';
         empty.textContent = 'No repositories registered. Use the "Add Repository" button to add one.';
@@ -269,18 +344,55 @@ async function renderRepoTable(tableContainer) {
         return;
     }
 
+    const normalised = repos.map((raw) => normaliseRepo(raw));
+    const existingIds = new Set(normalised.map((r) => r.id));
+    for (const id of [...selected]) {
+        if (!existingIds.has(id)) selected.delete(id);
+    }
+
+    const selectAll = document.createElement('input');
+    selectAll.type      = 'checkbox';
+    selectAll.className = 'repo-select-all';
+    selectAll.setAttribute('aria-label', 'Select all repositories');
+
+    const rowCheckboxes = [];
+
+    function syncSelectAll() {
+        const count = selected.size;
+        selectAll.checked       = count > 0 && count === normalised.length;
+        selectAll.indeterminate = count > 0 && count < normalised.length;
+    }
+
+    selectAll.addEventListener('change', () => {
+        const check = selectAll.checked;
+        normalised.forEach((r) => { if (check) selected.add(r.id); else selected.delete(r.id); });
+        rowCheckboxes.forEach((cb) => { cb.checked = check; });
+        syncSelectAll();
+        onSelectionChange();
+    });
+
     const table = document.createElement('table');
     table.className = 'data-table repositories-table';
-    table.appendChild(buildTableHead());
+    table.appendChild(buildTableHead(selectAll));
 
     const tbody = document.createElement('tbody');
-    repos.forEach((raw) => {
-        const repo = normaliseRepo(raw);
-        tbody.appendChild(buildRepoRow(repo, () => renderRepoTable(tableContainer)));
+    normalised.forEach((repo) => {
+        const tr = buildRepoRow(repo, () => renderRepoTable(tableContainer, selected, onSelectionChange), {
+            checked: selected.has(repo.id),
+            onToggle: (checked) => {
+                if (checked) selected.add(repo.id); else selected.delete(repo.id);
+                syncSelectAll();
+                onSelectionChange();
+            },
+        });
+        rowCheckboxes.push(tr.querySelector('.repo-select-checkbox'));
+        tbody.appendChild(tr);
     });
 
     table.appendChild(tbody);
     tableContainer.appendChild(table);
+    syncSelectAll();
+    onSelectionChange();
 }
 
 // ---------------------------------------------------------------------------
@@ -340,6 +452,28 @@ export async function renderRepositories(container, _params) {
     container.appendChild(header);
 
     // -----------------------------------------------------------------------
+    // Selection toolbar
+    // -----------------------------------------------------------------------
+    /** @type {Set<string>} */
+    const selected = new Set();
+
+    const toolbar = buildSelectionToolbar(() => {
+        showCredentialSwitchWizard({
+            repositoryIds: [...selected],
+            onClosed: async ({ applied }) => {
+                if (applied) selected.clear();
+                await renderRepoTable(tableContainer, selected, onSelectionChange);
+                toolbar.button.focus();
+            },
+        });
+    });
+    container.appendChild(toolbar.element);
+
+    function onSelectionChange() {
+        toolbar.update(selected.size);
+    }
+
+    // -----------------------------------------------------------------------
     // Table container
     // -----------------------------------------------------------------------
     const tableContainer = document.createElement('div');
@@ -350,12 +484,12 @@ export async function renderRepositories(container, _params) {
     // Add Repository button
     // -----------------------------------------------------------------------
     const addBtn = buildAddRepoButton(() => {
-        renderRepoTable(tableContainer);
+        renderRepoTable(tableContainer, selected, onSelectionChange);
     });
     container.appendChild(addBtn);
 
     // -----------------------------------------------------------------------
     // Initial load
     // -----------------------------------------------------------------------
-    await renderRepoTable(tableContainer);
+    await renderRepoTable(tableContainer, selected, onSelectionChange);
 }

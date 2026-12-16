@@ -102,7 +102,7 @@ test('createManagedClone() creates a partial clone with cone sparse-checkout of 
     const config = makeTestConfig(tmpDir);
     const repo = fakeRepo(nextRepoId(), `file://${originPath}`);
 
-    const result = await createManagedClone(config, repo, `file://${originPath}`);
+    const result = await createManagedClone(config, repo, { url: `file://${originPath}`, env: {} });
 
     assert.strictEqual(result.path, resolveMainFolderPath(config, repo.Id));
     assert.strictEqual(result.defaultBranch, 'main');
@@ -137,7 +137,7 @@ test('createManagedClone() reports filterFallback: true (without throwing) when 
     const config = makeTestConfig(tmpDir);
     const repo = fakeRepo(nextRepoId(), `file://${originPath}`);
 
-    const result = await createManagedClone(config, repo, `file://${originPath}`);
+    const result = await createManagedClone(config, repo, { url: `file://${originPath}`, env: {} });
 
     assert.strictEqual(result.filterFallback, true);
     assert.ok(fs.existsSync(path.join(result.path, '.git')), 'a full clone should still have been created');
@@ -153,7 +153,7 @@ test('createManagedClone() throws MainFolderPreconditionError for an empty remot
     const destination = resolveMainFolderPath(config, repo.Id);
 
     await assert.rejects(
-        () => createManagedClone(config, repo, `file://${originPath}`),
+        () => createManagedClone(config, repo, { url: `file://${originPath}`, env: {} }),
         MainFolderPreconditionError,
     );
     assert.ok(!fs.existsSync(destination), 'no destination folder should remain after a precondition failure');
@@ -165,7 +165,7 @@ test('createManagedClone() throws MainFolderGitError for an unreachable remote a
     const destination = resolveMainFolderPath(config, repo.Id);
 
     await assert.rejects(
-        () => createManagedClone(config, repo, 'https://example.invalid/does-not-exist.git'),
+        () => createManagedClone(config, repo, { url: 'https://example.invalid/does-not-exist.git', env: {} }),
         MainFolderGitError,
     );
     assert.ok(!fs.existsSync(destination), 'no destination folder should remain after a clone failure');
@@ -180,7 +180,7 @@ test('createManagedClone() throws MainFolderGitError (without touching the files
     fs.writeFileSync(path.join(destination, 'marker.txt'), 'pre-existing');
 
     await assert.rejects(
-        () => createManagedClone(config, repo, `file://${originPath}`),
+        () => createManagedClone(config, repo, { url: `file://${originPath}`, env: {} }),
         MainFolderGitError,
     );
     // The guard must not have deleted the pre-existing folder it did not create.
@@ -202,7 +202,7 @@ test('createManagedClone() refuses a destination pre-planted as a symlink escapi
     fs.symlinkSync(outsideTarget, destination, 'dir');
 
     await assert.rejects(
-        () => createManagedClone(config, repo, `file://${originPath}`),
+        () => createManagedClone(config, repo, { url: `file://${originPath}`, env: {} }),
         MainFolderPreconditionError,
     );
     // The guard must refuse before touching git or the symlink target.
@@ -298,7 +298,7 @@ test('inspectMainFolder() reports a remote mismatch, the wrong branch, ahead/beh
     const originPath = buildOrigin(true);
     const config = makeTestConfig(tmpDir);
     const repo = fakeRepo(nextRepoId(), `file://${originPath}`);
-    const { path: managedPath, defaultBranch } = await createManagedClone(config, repo, `file://${originPath}`);
+    const { path: managedPath, defaultBranch } = await createManagedClone(config, repo, { url: `file://${originPath}`, env: {} });
 
     // Wrong branch: create and switch to a feature branch.
     git('switch -c feature-branch', managedPath);
@@ -325,7 +325,7 @@ test('inspectMainFolder() reports remoteMatches: true and correct ahead/behind c
     const originPath = buildOrigin(true);
     const config = makeTestConfig(tmpDir);
     const repo = fakeRepo(nextRepoId(), `file://${originPath}`);
-    const { path: managedPath, defaultBranch } = await createManagedClone(config, repo, `file://${originPath}`);
+    const { path: managedPath, defaultBranch } = await createManagedClone(config, repo, { url: `file://${originPath}`, env: {} });
 
     const result = await inspectMainFolder(managedPath, `file://${originPath}`);
 
@@ -342,7 +342,7 @@ test('inspectMainFolder() strips embedded credentials from the reported remoteUr
     const destination = resolveMainFolderPath(config, repoId);
     fs.mkdirSync(path.dirname(destination), { recursive: true });
 
-    const result0 = await createManagedClone(config, fakeRepo(repoId, `file://${originPath}`), `file://${originPath}`);
+    const result0 = await createManagedClone(config, fakeRepo(repoId, `file://${originPath}`), { url: `file://${originPath}`, env: {} });
     // Simulate an authenticated URL being configured as origin, as createManagedClone() does in production.
     git(`remote set-url origin https://user:token123@example.invalid/repo.git`, result0.path);
 
@@ -379,7 +379,7 @@ test('deriveMainFolderIssues() reports main-folder-remote-mismatch and isMainFol
     const originPath = buildOrigin(true);
     const config = makeTestConfig(tmpDir);
     const repo = fakeRepo(nextRepoId(), `file://${originPath}`);
-    const { path: managedPath } = await createManagedClone(config, repo, `file://${originPath}`);
+    const { path: managedPath } = await createManagedClone(config, repo, { url: `file://${originPath}`, env: {} });
 
     const inspection = await inspectMainFolder(managedPath, 'https://example.invalid/some-other-repo.git');
     const issues = deriveMainFolderIssues(inspection);
@@ -392,7 +392,7 @@ test('deriveMainFolderIssues() reports main-folder-wrong-branch but isMainFolder
     const originPath = buildOrigin(true);
     const config = makeTestConfig(tmpDir);
     const repo = fakeRepo(nextRepoId(), `file://${originPath}`);
-    const { path: managedPath } = await createManagedClone(config, repo, `file://${originPath}`);
+    const { path: managedPath } = await createManagedClone(config, repo, { url: `file://${originPath}`, env: {} });
     git('switch -c feature-branch', managedPath);
 
     const inspection = await inspectMainFolder(managedPath, `file://${originPath}`);
@@ -406,7 +406,7 @@ test('deriveMainFolderIssues() reports no issues and isMainFolderUsable() is tru
     const originPath = buildOrigin(true);
     const config = makeTestConfig(tmpDir);
     const repo = fakeRepo(nextRepoId(), `file://${originPath}`);
-    const { path: managedPath } = await createManagedClone(config, repo, `file://${originPath}`);
+    const { path: managedPath } = await createManagedClone(config, repo, { url: `file://${originPath}`, env: {} });
 
     const inspection = await inspectMainFolder(managedPath, `file://${originPath}`);
     const issues = deriveMainFolderIssues(inspection);

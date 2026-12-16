@@ -5,7 +5,7 @@ import type { ProjectManager } from '../models/project/project.manager.js';
 import type { RepositoryManager } from '../models/repository/repository.manager.js';
 import { cloneRepository } from '../git/git-clone.js';
 import { stripEmbeddedCredentials } from '../git/git-credentials.js';
-import { resolveRemoteAuth } from './remote-auth.js';
+import { resolveRemoteAccess } from './remote-auth.js';
 import type { WorkspaceArtifactsOrchestrator } from './workspace-artifacts.js';
 import { CLONE_TIMEOUT_MS } from './orchestration.types.js';
 import type { AddRepositoryResult, WorkspaceCloneResult } from './orchestration.types.js';
@@ -140,7 +140,7 @@ export class RepositoryOrchestrator {
                 }
 
                 const credentials = this.config.gitCredentials ?? [];
-                const authResolution = resolveRemoteAuth(repo, credentials);
+                const authResolution = await resolveRemoteAccess(repo, credentials);
 
                 // When no credential resolves for an HTTPS URL, report a descriptive
                 // error rather than attempting an unauthenticated clone that would
@@ -160,11 +160,12 @@ export class RepositoryOrchestrator {
                     };
                 }
 
-                const { url: cloneUrl, credential } = authResolution;
+                const { url: cloneUrl, env: cloneEnv, credential } = authResolution;
 
                 const gitResult = await cloneRepository(cloneUrl, destination, {
                     depth: this.config.cloneDepth > 0 ? this.config.cloneDepth : undefined,
                     timeoutMs: CLONE_TIMEOUT_MS,
+                    env: cloneEnv,
                 });
 
                 if (gitResult.exitCode !== 0) {

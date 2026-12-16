@@ -1,5 +1,43 @@
 # Changelog
 
+## v1.8.0 - **WIP; UNRELEASED**
+
+**Git credentials can now be either an access token or an SSH credential.**
+Credentials are matched to each repository by host and connection type, so SSH repositories now
+work across setup, cloning, syncing, and pushing. Existing configurations keep working unchanged.
+New API calls let you inspect remotes, re-point clones, switch a repository's credential and URL
+together, and test a connection before saving. The GUI now offers a credential-change wizard on the
+repository page and from the repositories list.
+
+- Credentials: Git credentials are now either a token or an SSH kind; the kind is saved explicitly.
+- Credentials: Automatic selection matches host and transport: tokens for HTTPS, SSH for SSH URLs.
+- Credentials: An explicit credential with a mismatched host or transport is rejected, naming both.
+- Credentials: Existing configs load unchanged; a missing kind or legacy host map means token.
+- Credentials: SSH entries accept an optional user and port, validated on save.
+- Credentials: Invalid values, unknown kinds, and a token on an SSH entry are rejected per field.
+- Credentials: Duplicate IDs are now rejected across kinds.
+- Credentials: Public views still mask tokens and expose no secret for SSH entries.
+- Credentials: Setting a credential or editing a URL clears one that no longer fits, with audit entry.
+- Credentials: Credential options are filtered by host and transport and now include the kind.
+- REST: Added an endpoint listing each clone's remotes and any skipped stores.
+- REST: Added re-pointing of one or all clones to the registered URL, with optional verify.
+- REST: Added a combined credential-and-URL switch; a rejected switch changes nothing.
+- REST: Added a dry-run preview of a credential switch across repositories.
+- REST: Added a connection test with a 20 s timeout and categorised failures with hints.
+- CLI: New `remotes` group: `list`, `repoint [--verify]`, `test`, and bulk `switch-credential` (previews unless `--apply`).
+- GUI: Repository page shows the credential as text with a "Change credential..." wizard button.
+- GUI: Repository page header, Credential and "Clones & remotes" sections refresh after the wizard.
+- GUI: Repositories list gained select checkboxes with tri-state select-all.
+- GUI: "Change credential... (N)" opens the wizard for all selected repositories.
+- GUI: Repository selection survives refreshes and clears once changes are applied.
+- GUI: Repository edit dialog notes that existing clones keep their remote; use Update clones.
+- GUI: Git credentials help page gained an SSH and switching section; Settings link renamed.
+- Git: SSH repositories now work in workspace setup, add-to-project, managed clones, info-sync, and push.
+- Git: HTTPS token behaviour is unchanged.
+- Code: Info-sync refresh and commit & push share one origin-setting routine with credential-stripped failures.
+- Git: Clones, fetches, status polling, and pushes over SSH no longer hang on a password or host-key prompt; they fail fast instead.
+- Git: A user's own `GIT_SSH_COMMAND` or `core.sshCommand` setting is respected and never overridden.
+
 ## v1.7.0 - Project Stores & Directives
 
 **Projects can now live in shared project stores, connected through an explicit trust check.**

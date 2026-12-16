@@ -8,7 +8,10 @@
  *     `settings-storage.js`. Built lazily on first activation; it has no Save footer.
  *
  * The General tab renders four settings sections:
- *   1. **Git Credentials** — table of labeled per-host PATs (Label, Host, Token, Actions) with add/inline-edit/delete controls.
+ *   1. **Git Credentials** — table of labeled per-host credentials (Label, Host, Type,
+ *      Details, Actions) with add/inline-edit/delete controls. The add form has a Type
+ *      selector: Token (PAT field) or SSH (SSH user and Port fields, no secret). Details
+ *      shows a masked token or `user@host[:port]`; the type is plain text in edit mode.
  *   2. **Repositories Refresh Delay** — number input for `gitPollingIntervalSeconds`
  *      with client-side validation (min 10) and save/feedback.
  *   3. **Webserver URL** — text input for the base URL of the local webserver
@@ -34,6 +37,72 @@ import { buildStorageTab } from './settings-storage.js';
 import { buildTabs } from '../components/tabs.js';
 
 // ---------------------------------------------------------------------------
+// Credential kind helpers
+// ---------------------------------------------------------------------------
+
+/** Display text per credential kind (shown as plain text in the table). */
+const KIND_LABELS = { token: 'Token', ssh: 'SSH' };
+
+/** Helper text shown under the SSH fields. */
+const SSH_HELPER_TEXT = 'No secret is stored. Git uses your ~/.ssh keys and ssh-agent.';
+
+/** Default SSH user shown as placeholder; the server applies it when omitted. */
+const DEFAULT_SSH_USER = 'git';
+
+/**
+ * Resolve the kind of a credential; a missing `kind` is a legacy token entry.
+ *
+ * @param {{ kind?: string }} cred
+ * @returns {'token'|'ssh'}
+ */
+function credentialKind(cred) {
+    return cred.kind === 'ssh' ? 'ssh' : 'token';
+}
+
+/**
+ * Build the Details text for a credential: masked token, or `user@host[:port]`.
+ *
+ * @param {{ kind?: string, host: string, token?: string, maskedToken?: string, sshUser?: string, sshPort?: number }} cred
+ * @returns {string}
+ */
+function formatCredentialDetails(cred) {
+    if (credentialKind(cred) === 'ssh') {
+        const port = cred.sshPort ? `:${cred.sshPort}` : '';
+        return `${cred.sshUser || DEFAULT_SSH_USER}@${cred.host}${port}`;
+    }
+    return cred.maskedToken ?? cred.token ?? '';
+}
+
+/**
+ * Parse a Port input value into a valid port number.
+ *
+ * @param {string} raw
+ * @returns {number|null|undefined} `null` when blank, `undefined` when invalid.
+ */
+function parsePort(raw) {
+    const text = raw.trim();
+    if (text === '') return null;
+    if (!/^\d+$/.test(text)) return undefined;
+    const n = Number(text);
+    return n >= 1 && n <= 65535 ? n : undefined;
+}
+
+/**
+ * Create a Port `<input>` with numeric constraints.
+ *
+ * @returns {HTMLInputElement}
+ */
+function createPortInput() {
+    const input = document.createElement('input');
+    input.type = 'number';
+    input.className = 'form-input';
+    input.setAttribute('inputmode', 'numeric');
+    input.min = '1';
+    input.max = '65535';
+    return input;
+}
+
+// ---------------------------------------------------------------------------
 // Table rendering
 // ---------------------------------------------------------------------------
 
@@ -46,7 +115,7 @@ function buildTableHead() {
     const thead = document.createElement('thead');
     const tr = document.createElement('tr');
 
-    ['Label', 'Host', 'Token', 'Actions'].forEach((label) => {
+    ['Label', 'Host', 'Type', 'Details', 'Actions'].forEach((label) => {
         const th = document.createElement('th');
         th.textContent = label;
         tr.appendChild(th);
@@ -60,11 +129,12 @@ function buildTableHead() {
  * Build a single `<tr>` for one credential entry.
  *
  * The row starts in read mode. Clicking "Edit" switches the Label cell to an
- * `<input>` and reveals a Token `<input type="password">`. Host is always
- * read-only. Clicking "Save" calls PUT /api/config/credentials with the
- * credential id and updated fields.
+ * `<input>` and reveals the kind's fields (Token `<input type="password">`, or
+ * SSH user and Port inputs). Host and Type are always read-only. Clicking "Save"
+ * calls PUT /api/config/credentials with the credential id, `kind` and the
+ * updated fields of that kind only.
  *
- * @param {{ id: string, label: string, host: string, maskedToken: string }} cred
+ * @param {{ id: string, kind?: 'token'|'ssh', label: string, host: string, maskedToken?: string, token?: string, sshUser?: string, sshPort?: number }} cred
  * @param {function(): void} onDeleted  - Callback invoked after a successful
  *   credential deletion. Triggers a full re-render of the credentials table by
  *   calling `renderCredentialsTable()` internally. Not called on error or when
@@ -100,24 +170,60 @@ function buildCredentialRow(cred, onDeleted) {
     hostCell.textContent = cred.host;
     tr.appendChild(hostCell);
 
-    // ---- Token cell ----
-    const tokenCell = document.createElement('td');
-    tokenCell.className = 'cred-token-cell text-muted';
+    // ---- Type cell (always plain text) ----
+    const kind = credentialKind(cred);
+    const typeCell = document.createElement('td');
+    typeCell.className = 'cred-type-cell';
+    typeCell.textContent = KIND_LABELS[kind];
+    tr.appendChild(typeCell);
 
-    const maskedTokenDisplay = document.createElement('span');
-    maskedTokenDisplay.className = 'cred-token-display';
-    maskedTokenDisplay.textContent = cred.maskedToken;
-    tokenCell.appendChild(maskedTokenDisplay);
+    // ---- Details cell ----
+    const detailsCell = document.createElement('td');
+    detailsCell.className = 'cred-details-cell text-muted';
 
-    const tokenInput = document.createElement('input');
-    tokenInput.type = 'password';
-    tokenInput.className = 'form-input cred-token-input';
-    tokenInput.placeholder = 'New token (leave blank to keep current)';
-    tokenInput.hidden = true;
-    tokenInput.setAttribute('aria-label', `Token for credential ${cred.id}`);
-    tokenCell.appendChild(tokenInput);
+    const detailsDisplay = document.createElement('span');
+    detailsDisplay.className = 'cred-details-display';
+    detailsDisplay.textContent = formatCredentialDetails(cred);
+    detailsCell.appendChild(detailsDisplay);
 
-    tr.appendChild(tokenCell);
+    const editFields = document.createElement('div');
+    editFields.className = 'cred-edit-fields';
+    editFields.hidden = true;
+
+    let tokenInput = null;
+    let sshUserInput = null;
+    let sshPortInput = null;
+
+    if (kind === 'ssh') {
+        sshUserInput = document.createElement('input');
+        sshUserInput.type = 'text';
+        sshUserInput.className = 'form-input cred-ssh-user-input';
+        sshUserInput.placeholder = DEFAULT_SSH_USER;
+        sshUserInput.setAttribute('aria-label', `SSH user for credential ${cred.id}`);
+        editFields.appendChild(sshUserInput);
+
+        sshPortInput = createPortInput();
+        sshPortInput.classList.add('cred-ssh-port-input');
+        sshPortInput.placeholder = '22';
+        sshPortInput.setAttribute('aria-label', `Port for credential ${cred.id}`);
+        editFields.appendChild(sshPortInput);
+    } else {
+        tokenInput = document.createElement('input');
+        tokenInput.type = 'password';
+        tokenInput.className = 'form-input cred-token-input';
+        tokenInput.placeholder = 'New token (leave blank to keep current)';
+        tokenInput.setAttribute('aria-label', `Token for credential ${cred.id}`);
+        editFields.appendChild(tokenInput);
+    }
+    detailsCell.appendChild(editFields);
+
+    tr.appendChild(detailsCell);
+
+    /** Show or hide the edit-mode fields in place of the read-only details. */
+    const setFieldsEditing = (editing) => {
+        detailsDisplay.hidden = editing;
+        editFields.hidden = !editing;
+    };
 
     // ---- Actions cell ----
     const actionsCell = document.createElement('td');
@@ -163,9 +269,10 @@ function buildCredentialRow(cred, onDeleted) {
         labelInput.focus();
         labelInput.select();
 
-        maskedTokenDisplay.hidden = true;
-        tokenInput.hidden = false;
-        tokenInput.value = '';
+        if (tokenInput) tokenInput.value = '';
+        if (sshUserInput) sshUserInput.value = cred.sshUser || '';
+        if (sshPortInput) sshPortInput.value = cred.sshPort ? String(cred.sshPort) : '';
+        setFieldsEditing(true);
 
         editBtn.hidden = true;
         deleteBtn.hidden = true;
@@ -178,8 +285,7 @@ function buildCredentialRow(cred, onDeleted) {
         labelInput.hidden = true;
         labelDisplay.hidden = false;
 
-        tokenInput.hidden = true;
-        maskedTokenDisplay.hidden = false;
+        setFieldsEditing(false);
 
         editBtn.hidden = false;
         deleteBtn.hidden = false;
@@ -189,28 +295,44 @@ function buildCredentialRow(cred, onDeleted) {
 
     // Save inline edit
     saveBtn.addEventListener('click', async () => {
+        const updatedLabel = labelInput.value.trim();
+
+        // Payload carries only the fields of this credential's kind.
+        const updateData = { kind, label: updatedLabel };
+        if (kind === 'ssh') {
+            const port = parsePort(sshPortInput.value);
+            if (port === undefined) {
+                showToast('Port must be a whole number between 1 and 65535.', 'error');
+                return;
+            }
+            // `null` clears an optional field on the server.
+            updateData.sshUser = sshUserInput.value.trim() || null;
+            updateData.sshPort = port;
+        } else {
+            const updatedToken = tokenInput.value.trim();
+            if (updatedToken) {
+                updateData.token = updatedToken;
+            }
+        }
+
         saveBtn.disabled = true;
         saveBtn.textContent = 'Saving…';
-
-        const updatedLabel = labelInput.value.trim();
-        const updatedToken = tokenInput.value.trim();
-
-        const updateData = { label: updatedLabel };
-        if (updatedToken) {
-            updateData.token = updatedToken;
-        }
 
         try {
             await api.config.credentials.update(cred.id, updateData);
             cred.label = updatedLabel;
             labelDisplay.textContent = updatedLabel;
+            if (kind === 'ssh') {
+                cred.sshUser = updateData.sshUser || undefined;
+                cred.sshPort = updateData.sshPort || undefined;
+                detailsDisplay.textContent = formatCredentialDetails(cred);
+            }
             showToast(`Credential "${updatedLabel}" updated.`, 'success');
 
             // Return to read mode
             labelInput.hidden = true;
             labelDisplay.hidden = false;
-            tokenInput.hidden = true;
-            maskedTokenDisplay.hidden = false;
+            setFieldsEditing(false);
             editBtn.hidden = false;
             deleteBtn.hidden = false;
             saveBtn.hidden = true;
@@ -385,10 +507,56 @@ function buildAddCredentialForm(tableContainer) {
         required: true,
     }));
 
-    form.appendChild(createFormField('Token', 'password', 'token', {
+    form.appendChild(createFormField('Type', 'select', 'kind', {
+        choices: [
+            { value: 'token', label: 'Token' },
+            { value: 'ssh', label: 'SSH (uses your ~/.ssh keys)' },
+        ],
+    }));
+
+    // ---- Token fields ----
+    const tokenFields = document.createElement('div');
+    tokenFields.className = 'cred-kind-fields cred-kind-token';
+    tokenFields.appendChild(createFormField('Token', 'password', 'token', {
         placeholder: 'Personal access token',
         required: true,
     }));
+    form.appendChild(tokenFields);
+
+    // ---- SSH fields ----
+    const sshFields = document.createElement('div');
+    sshFields.className = 'cred-kind-fields cred-kind-ssh';
+    sshFields.hidden = true;
+    sshFields.appendChild(createFormField('SSH user', 'text', 'sshUser', {
+        placeholder: DEFAULT_SSH_USER,
+    }));
+
+    const portGroup = document.createElement('div');
+    portGroup.className = 'form-group';
+    const portLabel = document.createElement('label');
+    portLabel.textContent = 'Port';
+    const portInput = createPortInput();
+    portInput.name = 'sshPort';
+    portInput.id = `field-sshPort-${Math.random().toString(36).slice(2, 7)}`;
+    portInput.placeholder = '22';
+    portLabel.htmlFor = portInput.id;
+    portGroup.appendChild(portLabel);
+    portGroup.appendChild(portInput);
+    sshFields.appendChild(portGroup);
+
+    const sshHelper = document.createElement('span');
+    sshHelper.className = 'hint';
+    sshHelper.textContent = SSH_HELPER_TEXT;
+    sshFields.appendChild(sshHelper);
+    form.appendChild(sshFields);
+
+    const kindSelect = form.querySelector('[name="kind"]');
+    const syncKindFields = () => {
+        const isSsh = kindSelect.value === 'ssh';
+        tokenFields.hidden = isSsh;
+        sshFields.hidden = !isSsh;
+    };
+    kindSelect.addEventListener('change', syncKindFields);
 
     const actions = document.createElement('div');
     actions.className = 'form-actions';
@@ -423,25 +591,42 @@ function buildAddCredentialForm(tableContainer) {
 
     cancelBtn.addEventListener('click', () => {
         form.reset();
+        syncKindFields();
         formWrapper.hidden = true;
     });
 
     form.addEventListener('submit', async (e) => {
         e.preventDefault();
 
-        if (!validateRequired(form, ['label', 'host', 'token'])) return;
+        const kind = kindSelect.value === 'ssh' ? 'ssh' : 'token';
+        if (!validateRequired(form, kind === 'ssh' ? ['label', 'host'] : ['label', 'host', 'token'])) return;
 
         const label = form.querySelector('[name="label"]').value.trim();
         const host  = form.querySelector('[name="host"]').value.trim();
-        const token = form.querySelector('[name="token"]').value.trim();
+
+        // Payload carries only the selected kind's fields.
+        const payload = { kind, label, host };
+        if (kind === 'ssh') {
+            const sshUser = form.querySelector('[name="sshUser"]').value.trim();
+            const port = parsePort(form.querySelector('[name="sshPort"]').value);
+            if (port === undefined) {
+                showToast('Port must be a whole number between 1 and 65535.', 'error');
+                return;
+            }
+            if (sshUser) payload.sshUser = sshUser;
+            if (port !== null) payload.sshPort = port;
+        } else {
+            payload.token = form.querySelector('[name="token"]').value.trim();
+        }
 
         submitBtn.disabled = true;
         submitBtn.textContent = 'Saving…';
 
         try {
-            await api.config.credentials.add({ label, host, token });
+            await api.config.credentials.add(payload);
             showToast(`Credential "${label}" added.`, 'success');
             form.reset();
+            syncKindFields();
             formWrapper.hidden = true;
             renderCredentialsTable(tableContainer);
         } catch (err) {
@@ -463,7 +648,7 @@ function buildAddCredentialForm(tableContainer) {
  * Build the "Git Credentials" settings section.
  *
  * Renders the section heading, description, credentials table (columns:
- * Label, Host, Token, Actions), the "Add / Update Credential" form, and
+ * Label, Host, Type, Details, Actions), the "Add / Update Credential" form, and
  * per-row inline edit / delete controls. Kicks off the initial table load.
  *
  * Unlike other `build*Section()` factories, this one does **not** expose a
@@ -495,8 +680,8 @@ function buildCredentialsSection() {
     const helpLink = document.createElement('a');
     helpLink.href = '#/docs/git-tokens';
     helpLink.className = 'settings-help-link';
-    helpLink.textContent = 'How to set up tokens →';
-    helpLink.setAttribute('aria-label', 'How to set up Git tokens — documentation');
+    helpLink.textContent = 'How to set up Git credentials →';
+    helpLink.setAttribute('aria-label', 'How to set up Git credentials — documentation');
     credHeadingRow.appendChild(helpLink);
 
     credSection.appendChild(credHeadingRow);

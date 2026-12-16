@@ -34,13 +34,30 @@ class StoreConflictError extends ConflictError {}     // duplicate project ID ac
 ### Types (`config.types.ts`)
 
 ```typescript
-/** A single named Git credential entry used to authenticate against a remote host. */
-interface GitCredentialEntry {
-    id: string;     // unique identifier; referenced by Repository.CredentialId
+/** Credential kind: how a repository is reached. */
+type GitCredentialKind = 'token' | 'ssh';
+
+interface GitCredentialBase {
+    id: string;     // unique identifier across all kinds; referenced by Repository.CredentialId
     label: string;  // human-readable display name shown in the UI
-    host: string;   // hostname this credential applies to (e.g. "github.com")
+    host: string;   // hostname this credential applies to (e.g. "github.com"); lowercased and trimmed
+}
+
+/** HTTPS transport with a Personal Access Token. */
+interface TokenCredentialEntry extends GitCredentialBase {
+    kind: 'token';
     token: string;  // Personal Access Token, password, or other credential string
 }
+
+/** SSH transport; authentication is left to the user's ssh-agent / ssh config (no secret stored). */
+interface SshCredentialEntry extends GitCredentialBase {
+    kind: 'ssh';
+    sshUser?: string;  // matches /^[A-Za-z_][A-Za-z0-9_.-]*$/, max MAX_CREDENTIAL_SSH_USER_LENGTH (64)
+    sshPort?: number;  // integer 1-65535
+}
+
+/** Discriminated union on `kind`. */
+type GitCredentialEntry = TokenCredentialEntry | SshCredentialEntry;
 
 /** Machine-local registration of a folder project store (config.json `stores`). */
 interface StoreRegistrationConfig {
@@ -84,6 +101,32 @@ function parseStores(value: unknown): StoreRegistrationConfig[] | undefined  // 
 function saveConfigField(field: string, value: unknown, configPath?: string): void
 ```
 
+### Credential kinds (`credential-kinds.ts`)
+
+Shared kind registry used by config parsing (and, in a later work package, the REST route). The config layer sits below git: this module must not import from `src/git`.
+
+```typescript
+const CREDENTIAL_KINDS: {
+    token: CredentialKindDefinition<TokenCredentialEntry>;
+    ssh:   CredentialKindDefinition<SshCredentialEntry>;
+};
+
+interface CredentialKindDefinition<E extends GitCredentialEntry> {
+    kind: E['kind'];
+    transport: 'https' | 'ssh';
+    parseFields(raw: Record<string, unknown>, prefix: string): Omit<E, 'id' | 'label' | 'host'>; // throws 'Configuration error: {prefix}.{field} ...'
+    toPublic(entry: E): PublicCredentialEntry;  // token kind: masks token via maskToken(); ssh kind: no secret to expose
+}
+
+function credentialToPublic(entry: GitCredentialEntry): PublicCredentialEntry  // dispatches on entry.kind
+function maskToken(token: string): string   // '****' + last 4 chars; < 4 chars -> '****' (moved here from routes/config.ts)
+function isGitCredentialKind(value: unknown): value is GitCredentialKind
+const GIT_CREDENTIAL_KINDS: ReadonlyArray<GitCredentialKind>  // ['token', 'ssh']
+const SSH_USER_PATTERN: RegExp
+```
+
+`parseGitCredentials()` dispatches on `kind`: a missing `kind` (and every entry of the legacy host-to-token map) is treated as `token`; unknown kinds are rejected; a `token` field on an `ssh` entry, or `sshUser`/`sshPort` on a `token` entry, is rejected with a field-specific error; IDs must be unique across kinds. `saveConfigField('gitCredentials', ...)` writes `kind` explicitly for every entry. Adding optional fields needs no config schema-version bump.
+
 > **Security note — `saveConfigField` caller guard:** The `field` parameter is **not validated** inside `saveConfigField`. Any caller that passes user-supplied input for `field` (e.g. from an HTTP request body) **must** validate it against an explicit allowlist before calling this function. Example: `if (!['gitCredentials'].includes(field)) throw new Error('Invalid field')`. This guard belongs in the route handler, not in `saveConfigField` itself.
 
 ---
@@ -122,6 +165,7 @@ interface CloneOptions {
     timeoutMs?: number;
     filter?: 'blob:none';     // partial clone; omits blobs, fetched lazily on demand
     noCheckout?: boolean;     // skip working-tree population; pair with setSparseCheckout()
+    env?: Record<string, string>;  // extra env for the git child (e.g. GIT_SSH_COMMAND from resolveSshBatchEnv())
 }
 
 interface PathStatusEntry {
@@ -132,8 +176,11 @@ interface PathStatusEntry {
 interface RunGitOptions {
     timeoutMs?: number;
     maxBufferBytes?: number;
+    env?: Record<string, string>;  // merged as { ...process.env, ...options.env, GIT_TERMINAL_PROMPT: '0', GIT_ASKPASS: 'echo' }
 }
 ```
+
+> **`RunGitOptions.env`:** caller env reaches the git child, but `GIT_TERMINAL_PROMPT=0` and `GIT_ASKPASS=echo` are applied last and cannot be overridden, so git never prompts interactively.
 
 > **`CloneOptions.filter`/`noCheckout`:** a server that does not support partial clone (`uploadpack.allowFilter` unset) rejects a `filter`-bearing clone with a message containing `FILTER_UNSUPPORTED_WARNING` (exported from `git-clone.ts`). `noCheckout` is intended to be paired with `setSparseCheckout()` (below) so only the desired paths are ever written to disk.
 
@@ -146,31 +193,59 @@ function runGitOrThrow(args: string[], cwd?: string): Promise<string>
 
 > **`runGitOrThrow()` credential stripping:** applies `stripEmbeddedCredentials()` (from `git-credentials.ts`) to `stderr` before interpolating it into the thrown `Error` message, so a credential-embedded URL that git echoes back in a failure message (e.g. `fatal: repository https://ghp_token@host/... not found`) is never exposed to a caller that surfaces the thrown message in logs or an API response.
 
+### Remote URL parser (`remote-url.ts`)
+
+```typescript
+type RemoteTransport = 'https' | 'ssh' | 'file'
+type RemoteStyle = 'url' | 'scp' | 'path'
+interface ParsedRemoteUrl { transport: RemoteTransport; style: RemoteStyle; user?: string; host: string; port?: string; path: string }
+
+function parseRemoteUrl(url: string): ParsedRemoteUrl | null
+function formatRemoteUrl(parsed: ParsedRemoteUrl): string
+function extractRemoteHost(url: string): string | null
+```
+
+Shared parser/formatter for remote URLs. Pure string handling (no filesystem or process access). Recognised forms: `https://[user@]host[:port]/path`, `ssh://[user@]host[:port]/path`, SCP `[user@]host:path`, `file://` URLs and absolute local paths. `parseRemoteUrl()` returns `null` for everything else: empty input, input containing whitespace or control characters, `ext::` style transports, plain `http`/`git`, IPv6-bracket SCP hosts, relative paths, and a malformed percent-escape in URL userinfo (it never throws).
+
+- `host` is lowercased (empty string for `file`); `path` is kept as written, including any `.git` suffix. Passwords are never retained, only a user name.
+- SCP parsing rejects a leading `-` in the user or host. `ssh://` userinfo with a leading `-` is **still accepted**, so any code spawning `ssh`/`git` with a parsed value must still pass `--` and re-validate (e.g. before `setRemoteUrl()`).
+- `formatRemoteUrl(parseRemoteUrl(u))` round-trips well-formed `https`, `ssh://` (with port and user) and SCP URLs. Lossy cases: default ports are dropped, passwords are dropped, and a bare `https://host` gains a trailing `/`. Windows-style `C:\x` parses as SCP host `c`.
+- `extractRemoteHost()` returns the host of `https`/`ssh` remotes (URL or SCP style), `null` for `file`, paths and unparseable input. Contrast with `extractHost()` in `git-credentials.ts`, which is HTTPS-only.
+- Consumers: `normalizeRemoteUrl()` (behind `remoteUrlsMatch()`), the SCP branch of `isSafeStoreRepositoryUrl()` (`models/store/repository-reference.ts`, which still requires a user) and `extractHost()`. `inferSlugFromUrl()` in `utils/slug.ts` deliberately does not use it.
+
 ### Credentials (`git-credentials.ts`)
 
 ```typescript
 function extractHost(url: string): string | null
 function hostsEqual(a: string, b: string): boolean
-function resolveCredential(url: string, credentials: GitCredentialEntry[], credentialId?: string): GitCredentialEntry | null
+function resolveCredential(url: string, credentials: GitCredentialEntry[], credentialId?: string): CredentialResolution
 function injectCredentialToken(url: string, token: string): string
 function hasEmbeddedCredentials(url: string): boolean
 function stripEmbeddedCredentials(input: string): string
+
+type CredentialMismatchReason = 'host' | 'transport'
+type CredentialResolution =
+    | { credential: GitCredentialEntry }
+    | { mismatch: { credential: GitCredentialEntry; reason: CredentialMismatchReason } }
+    | null
 ```
 
 > **Note:** The legacy `injectCredentials()` function was removed. All call sites use the `resolveCredential()` + `injectCredentialToken()` pipeline.
 
-**Credential resolution pipeline** — the standard call sequence for authenticated git operations:
+**Credential resolution pipeline** — orchestrators do not call these directly; they go through `resolveRemoteAccess()` (see "Remote Access" below), which wraps the sequence:
 
 ```ts
-const entry = resolveCredential(repoUrl, config.gitCredentials, repo.credentialId);
-const authenticatedUrl = entry ? injectCredentialToken(repoUrl, entry.token) : repoUrl;
+const resolution = resolveCredential(repoUrl, config.gitCredentials, repo.credentialId);
+// { credential } | { mismatch: { credential, reason } } | null
 ```
 
-`resolveCredential` applies two strategies in order:
-1. **Explicit ID** (`credentialId` provided) — returns the entry whose `id` matches, or `null` for a stale reference.
-2. **Auto-selection** (`credentialId` omitted) — filters by URL hostname; returns the single match, or `null` for zero or multiple matches (ambiguous).
+`resolveCredential` is transport-aware: `token` credentials serve HTTPS URLs and `ssh` credentials serve SCP-style and `ssh://` URLs. It applies two strategies in order:
+1. **Explicit ID** (`credentialId` provided) — returns `{ credential }` for the entry whose `id` matches, `null` for a stale reference, or `{ mismatch }` when the credential does not fit the URL: `reason: 'transport'` (credential kind differs from the URL transport) or `reason: 'host'` (credential host differs from the URL host, compared via `hostsEqual()`).
+2. **Auto-selection** (`credentialId` omitted) — filters by credential kind for the URL's transport plus host; returns the single match, or `null` for zero or multiple matches (ambiguous, evaluated per transport).
 
-> **SECURITY — `resolveCredential` with explicit `credentialId`:** When a `credentialId` is supplied, no host cross-validation is performed. The caller is responsible for ensuring the URL's host is consistent with the credential's configured `host` before using the resolved token (enforce this in orchestrators, not in the utility itself).
+`extractHost()` still returns `null` for SSH URLs; use `extractRemoteHost()` (`remote-url.ts`) where an SSH host is needed.
+
+> **Mismatches are typed, not silently accepted:** the former contract (no host cross-validation for an explicit `credentialId`) no longer applies. A mismatch is reported to the caller instead of returning the credential, and `resolveRemoteAccess()` turns it into a failure message that names both sides.
 
 > **Host matching is case-insensitive:** `hostsEqual(a, b)` compares hostnames ignoring case (hostnames are case-insensitive per RFC 4343). `resolveCredential`'s auto-selection path and every host-comparison site in `server/routes/repositories.ts` (`buildCredentialOptionsResponse`, the host-incoherence auto-clear, and the `PUT /:id/credential` host-coherence guard) use `hostsEqual` rather than `===`, since `extractHost()` always returns a lowercased hostname while a stored `GitCredentialEntry.host` is only trimmed. `host` is additionally lowercased at storage time (`parseGitCredentials`, `PUT /api/config/credentials`) so newly-configured credentials are canonical; the case-insensitive comparison remains as defense-in-depth for any already-persisted mixed-case data.
 
@@ -195,12 +270,18 @@ function setSparseCheckout(repoPath: string, paths: string[]): Promise<GitResult
 ```typescript
 function getRemoteUrl(repoPath: string, remote?: string): Promise<string | null>                 // remote defaults to "origin"
 function setRemoteUrl(repoPath: string, url: string, remote?: string): Promise<GitResult>         // remote defaults to "origin"
-function fetchBranch(repoPath: string, branch: string, options?: { filter?: 'blob:none'; timeoutMs?: number }): Promise<GitResult>
-function pushHead(repoPath: string, branch: string, timeoutMs?: number): Promise<GitResult>
+function fetchBranch(repoPath: string, branch: string, options?: { filter?: 'blob:none'; timeoutMs?: number; env?: Record<string, string> }): Promise<GitResult>
+function pushHead(repoPath: string, branch: string, options?: { timeoutMs?: number; env?: Record<string, string> }): Promise<GitResult>  // options object replaced the old positional timeoutMs
 function mergeFastForward(repoPath: string, branch: string): Promise<GitResult>
 function countAheadBehind(repoPath: string, branch: string): Promise<{ ahead: number; behind: number }>
 function changedPathsBetween(repoPath: string, fromRef: string, toRef: string): Promise<string[]>
 function remoteUrlsMatch(a: string, b: string): boolean
+function probeRemote(url: string, options?: { timeoutMs?: number; env?: Record<string, string> }): Promise<RemoteProbeResult>
+function classifyRemoteProbeFailure(stderr: string, host?: string): RemoteProbeFailure          // pure, no I/O
+
+type RemoteProbeFailureCategory = 'host-key-unknown' | 'host-key-changed' | 'permission-denied' | 'not-found' | 'unreachable' | 'timeout' | 'other'
+interface RemoteProbeFailure { category: RemoteProbeFailureCategory; hint: string }             // hint is always non-empty
+interface RemoteProbeResult { ok: boolean; exitCode: number; stderr: string; failure?: RemoteProbeFailure }  // failure present only when ok is false
 ```
 
 > **Safe-refname validation:** every `branch`/`fromRef`/`toRef` argument above is validated against a shared pattern (`^[A-Za-z0-9._/-]+$`, rejecting a leading `-` and any `..` segment) before being interpolated into a refspec or passed as a positional ref argument. An invalid value resolves immediately (`GitResult` with `exitCode: 128`, or `{ ahead: 0, behind: 0 }` / `[]` for the non-`GitResult` functions) without invoking git.
@@ -209,7 +290,11 @@ function remoteUrlsMatch(a: string, b: string): boolean
 >
 > **`setRemoteUrl()` — SECURITY:** when `url` embeds a credential token, that token is written to `.git/config` on disk for as long as the URL remains configured. A caller that temporarily points `origin` at an authenticated URL (to pair with `fetchBranch()`/`pushHead()`) must restore the plain URL via a second `setRemoteUrl()` call immediately afterward.
 >
-> **`remoteUrlsMatch()`:** normalises both URLs before comparing — strips embedded credentials, lowercases the hostname, and drops a trailing `/` and/or `.git` suffix. Handles both WHATWG-parseable URLs and SCP-style SSH URLs (`git@host:org/repo.git`).
+> **`remoteUrlsMatch()`:** normalises both URLs before comparing — strips embedded credentials, lowercases the hostname, and drops a trailing `/` and/or `.git` suffix. Built on `parseRemoteUrl()` (`remote-url.ts`), so it handles HTTPS, `ssh://` and SCP-style SSH URLs (`git@host:org/repo.git`); forms the parser rejects (plain `http`/`git`, relative paths) fall back to a lowercased, suffix-trimmed string comparison.
+>
+> **`probeRemote()`:** runs `git ls-remote --heads -- <url>` through `runGit()` (argv spawn, no shell). The URL is validated with `isAllowedCloneUrl()` (`git-clone.ts`) first; a disallowed URL resolves as `{ ok: false, exitCode: 128, failure.category: 'other' }` without spawning git. Spawn-level failures (e.g. git missing from PATH) reject. `options.env` is passed to git (e.g. `GIT_SSH_COMMAND`); `timeoutMs` is optional. On success the result is `{ ok: true, exitCode: 0, stderr: '' }`. On failure `stderr` is passed through `stripEmbeddedCredentials()` and classified with the host parsed from the credential-stripped URL.
+>
+> **`classifyRemoteProbeFailure()`:** pure stderr-to-category mapper. Checks run most-specific-first because messages overlap (a changed host key also ends in "Host key verification failed"): `host-key-changed`, `host-key-unknown`, `timeout`, `permission-denied` (SSH publickey and HTTPS authentication failures), `not-found`, `unreachable`, then the `other` fallback. The optional `host` makes the `host-key-unknown` and `permission-denied` hints concrete (`ssh -T git@{host}`); when omitted, a `<host>` placeholder is used. **Hints interpolate the remote host, so GUI consumers must escape them when rendering.**
 
 ### Branch (`git-branch.ts`)
 
@@ -220,8 +305,20 @@ function getDefaultBranch(repoPath: string): Promise<string>
 function createBranch(repoPath: string, branchName: string): Promise<GitResult>
 function switchBranch(repoPath: string, branchName: string): Promise<GitResult>
 function branchExists(repoPath: string, branchName: string, remote?: string): Promise<boolean>
-function fetchRemote(repoPath: string, remote?: string, timeoutMs?: number): Promise<GitResult>
+function fetchRemote(repoPath: string, remote?: string, timeoutMs?: number): Promise<GitResult>  // resolves the BatchMode env itself via resolveRepoSshBatchEnv()
 ```
+
+### Non-interactive SSH (`git-ssh.ts`)
+
+Single rule for every remote-reaching git call (clone, `fetchBranch()`, `pushHead()`, `fetchRemote()` incl. status polling): for an SSH remote, set `GIT_SSH_COMMAND=ssh -o BatchMode=yes` so ssh never prompts on `/dev/tty` and blocks until timeout. It is never set over a user-configured ssh command.
+
+```typescript
+const SSH_BATCH_MODE_COMMAND = 'ssh -o BatchMode=yes'
+function resolveSshBatchEnv(url: string, opts?: { repoPath?: string }): Promise<Record<string, string>>
+function resolveRepoSshBatchEnv(repoPath: string, remote: string): Promise<Record<string, string>>
+```
+
+> Both return `{ GIT_SSH_COMMAND: SSH_BATCH_MODE_COMMAND }` only for SSH URLs (SCP-style and `ssh://`) when `process.env.GIT_SSH_COMMAND` is unset and no effective `core.sshCommand` exists; otherwise `{}` (HTTPS, `file://`, either already set, or any config-lookup failure other than git's "not set" exit 1; an empty `core.sshCommand` value counts as unset). `resolveSshBatchEnv()` without `repoPath` reads only the `--global` scope (use before a clone); with `repoPath` it reads all scopes in that repository. `resolveRepoSshBatchEnv()` reads `remote.<remote>.url` and `core.sshcommand` in one `git config --get-regexp` call (remote name regex-escaped) and returns `{}` for a non-repository or missing remote.
 
 ### Status (`git-status.ts`)
 
@@ -370,6 +467,7 @@ class RepositoryManager {
     update(id: string, params: { name: string; url?: string; description?: string }): Repository
     remove(id: string): void
     updateCredential(id: string, credentialId: string | null): Repository
+    updateRemote(id: string, remote: { url: string; credentialId: string | null }): Repository
     touchRefreshTimestamp(id: string): Repository
     setInfoSyncSettings(id: string, settings: RepositoryInfoSyncSettings | null): Repository
     recordInfoSyncWrite(id: string, hash: string): Repository
@@ -387,6 +485,8 @@ class RepositoryManager {
 > **`Description` handling in `add()`/`.update()`:** `params.description` is trimmed via the shared `normalizeDescription()` helper (`src/utils/description.ts`) and validated against `MAX_REPOSITORY_DESCRIPTION_LENGTH` (500, `config.constants.ts`), throwing a plain `Error` naming the limit when exceeded. In `add()`, the field is set on the new record only when the trimmed value is non-empty; omitting `description` leaves it unset. In `update()`, supplying `description` trims and stores it when non-empty, but supplying an empty or whitespace-only string **removes** the `Description` key from the record entirely (not persisted as `""`); omitting `description` leaves the existing stored value untouched. Wired through the REST layer (`POST`/`PUT /api/repositories(/:id)`, see `rest-api.md`) with a route-level `validateDescription()` pre-check, and surfaced in the GUI's repository modal, list, and detail views (`normaliseRepo()`, `showRepositoryModal`, `repositories.js`, `repository-detail.js` — see `gui-frontend.md`).
 
 > **`updateCredential()`:** Associates or removes a named credential on a repository. Pass a `credentialId` string to pin the repository to a specific `GitCredentialEntry`; pass `null` to clear the association and revert to host-based auto-selection at runtime. When `null` is passed, the `CredentialId` key is removed entirely from `repositories.json` (not set to `undefined`) so the JSON remains clean. Throws `NotFoundError` if the repository ID does not exist. See `Repository.CredentialId` for the auto-selection fallback behaviour.
+
+> **`updateRemote()`:** sets `Url` and `CredentialId` together in one `mutate()` transaction (label `update remote`, so the not-found message follows the usual pattern). The URL is trimmed and embedded credentials are stripped (`credentialsStripped: true` on the returned record when that happened); a duplicate of another repository's `Url` is rejected in the same transaction by strict `===` comparison. `credentialId: null` removes the `CredentialId` key. Used by `CredentialSwitchOrchestrator`; `update()` and `updateCredential()` stay registry-only.
 
 > **`update()`'s optional `url`:** When `url` is provided, it is trimmed and any embedded credentials are stripped (mirroring `add()`'s URL-handling pattern), then checked for duplicates against every other repository's `Url`, self-excluded by `Id`. Returns the repository spread with `credentialsStripped: true` when stripping occurred (transient, not persisted). Throws `NotFoundError` if the ID does not exist, or a plain `Error` if the cleaned URL duplicates another repository's URL. When `url` is omitted, behavior is unchanged (name-only update). **Known gap:** an empty or whitespace-only `url` is silently persisted with no rejection, unlike `add()`'s empty-slug guard — callers passing raw form input should validate non-empty before calling.
 
@@ -717,21 +817,46 @@ class ProjectOrchestrator {
 }
 ```
 
-### Remote Auth (`remote-auth.ts`)
+### Remote Access (`remote-auth.ts`, `remote-access.ts`)
 
-Shared credential resolve/inject/explain helper, extracted from the duplicated inline block formerly in `WorkspaceOrchestrator.createWorkspace()` and `RepositoryOrchestrator.addRepositoryToProject()`, so both orchestrators (and future managed-clone git operations) resolve a repository's git-ready remote URL through one place.
+Shared, transport-aware helper that decides how a repository's remote is reached. It replaced the URL-only `resolveRemoteAuth()`: a bare URL cannot carry process environment, so the resolver now returns an access object (`url` plus `env`). Every clone, info-sync and managed-clone call site consumes it, so new auth behaviour lives in one resolver.
 
 ```typescript
-type RemoteAuthResolution =
-    | { ok: true; url: string; credential: GitCredentialEntry | null }
+// remote-auth.ts
+interface GitRemoteAccess { url: string; env: Record<string, string> }
+
+type RemoteAccessResolution =
+    | ({ ok: true; credential: GitCredentialEntry | null } & GitRemoteAccess)
     | { ok: false; host: string; message: string };
 
-function resolveRemoteAuth(repo: Repository, credentials: GitCredentialEntry[]): RemoteAuthResolution
+async function resolveRemoteAccess(
+    repo: Repository,
+    credentials: GitCredentialEntry[],
+    opts?: { repoPath?: string },
+): Promise<RemoteAccessResolution>
+
+// remote-access.ts
+async function applyRemoteAccess(repoPath: string, access: GitRemoteAccess): Promise<GitResult>
 ```
 
-> **SECURITY — `url` must not be persisted:** the success variant's `url` may carry an embedded credential token (via `injectCredentialToken()`). It must be consumed immediately by the single git call it was resolved for (`git clone`, `git remote set-url`, etc.) and never stored on disk, logged, or returned across an API/HTTP boundary. See the `RemoteAuthResolution` JSDoc in `remote-auth.ts` for the full contract.
+Resolution rules:
+- **HTTPS + `token` credential:** token-injected URL, empty `env`.
+- **HTTPS without a resolvable token credential:** `ok: false` with a message naming the required host.
+- **SSH (SCP-style or `ssh://`):** the plain URL plus the non-interactive `BatchMode` env from `resolveSshBatchEnv()` (`git-ssh.ts`), with or without an `ssh` credential. `opts.repoPath` lets the resolver consult an existing clone's git config for `core.sshCommand`; otherwise only the global config is read. A user-configured ssh command is never overridden (the env value is empty then).
+- **Credential/URL mismatch** (`host` or `transport`): `ok: false` with a message naming both the repository side and the credential side.
+- **`file`/local paths:** unchanged URL, empty `env`.
 
-> **Consumers:** `WorkspaceOrchestrator.createWorkspace()` and `RepositoryOrchestrator.addRepositoryToProject()` (both below) call `resolveRemoteAuth()` instead of inlining `resolveCredential()`/`extractHost()`/`injectCredentialToken()`; behavior, error message text, and error-log entries are unchanged from the former inline block.
+`RemoteAccessResolution`'s success variant is flat, so it satisfies `GitRemoteAccess` structurally and can be passed to consumers as-is while still carrying `credential` for success logging. `resolveRemoteAccess()` is async because SSH resolution reads git config.
+
+`applyRemoteAccess()` is the single primitive for re-authenticating a clone: it sets `origin` to `access.url` and returns a `GitResult` whose `stderr` is credential-stripped. The caller keeps `access.env` and passes it to the following `fetchBranch()` / `pushHead()` call.
+
+> **Extension point:** a future per-credential SSH key path (Deferred Items #1 of the git-host-migration plan) would add `GIT_SSH_COMMAND -i <key>` to `env` inside `resolveRemoteAccess()`; callers consume only `GitRemoteAccess` and need no change.
+
+> **SECURITY — `url` must not be persisted:** for HTTPS + token access `url` embeds the token. It must be consumed immediately by the git call it was resolved for (`git clone`, `git remote set-url`) and never stored on disk (other than as a clone's `origin`), logged, or returned across an API/HTTP boundary. See the `GitRemoteAccess` JSDoc in `remote-auth.ts`.
+
+> **Consumers:** `WorkspaceOrchestrator.createWorkspace()`, `RepositoryOrchestrator.addRepositoryToProject()`, `createManagedClone(config, repo, access)` in `repository-main-folder.ts`, and the info-sync health, enable, rebuild, refresh and commit & push paths in `repository-info-sync.ts`. Clone sites pass `access.url` and `access.env`; the info-sync refresh and commit & push paths call `applyRemoteAccess()` instead of inlining `setRemoteUrl`. `buildHealthReport()` is async as a consequence.
+
+> **Known gap:** the REST routes in `server/routes/repositories.ts` still use `extractHost()`-based host checks that ignore SSH credentials.
 
 ### Repository Info Sync File (`repository-info.ts`)
 
@@ -962,6 +1087,7 @@ class RepositoryInfoSyncOrchestrator {
     commitAndPush(repositoryId: string, options?: { message?: string }): Promise<CommitPushResult>
     recreateManagedClone(repositoryId: string, options?: { discardPendingChanges?: boolean }): Promise<RepositoryInfoSyncRemoteStatus>
     removeManagedFolder(repositoryId: string): void                                // synchronous; used by the deletion cascade
+    repointMainFolder(repositoryId: string, access: GitRemoteAccess): Promise<void>  // runs applyRemoteAccess() on the managed clone inside runLocked()
 }
 ```
 
@@ -994,6 +1120,61 @@ class RepositoryInfoSyncOrchestrator {
 > **Files-folder health sweep (`buildFilesHealthIssues()`, private, Milestone 2):** called only when the main folder is usable, and is purely read-only (no write, not even a dry-run `mkdir`), so calling it from `getStatus()` on every poll never mutates the managed clone. Raises `info-sync-files-unsafe-entry` for a symlink or other non-regular entry under `files/` (from `readRepositoryFilesFolder()`'s `unsafeEntries`), `info-sync-files-invalid-incoming` for a regular file under `files/` that carries any `RepositoryFolderFile` `problem` (binary, oversized, unreadable, an invalid/reserved path segment, a metadata violation, or a case collision with another folder file — `fixAction: 'import'`, since resolving it requires looking at the incoming change), and `info-sync-files-write-skipped` when one of the repository's own files (`RepositoryFileManager.list()`) resolves to a write target the shared guard chain (`guardedFileTarget()`) refuses — the same check `writeRepositoryFiles()` itself applies before writing, run here without writing so a refusal surfaces even outside a sync. Every method that evaluates sync state (not just `syncRepository()`) — `getStatus()`, `getImportPreview()`, `applyImport()`, `commitAndPush()` — reconstructs its `dataHash`/`folderHash` from real file content via module-private helpers (`toFolderFiles()`, `buildLocalPayload()`, `withFolderFileHashes()`), since `info.json` never stores file content and so cannot supply a hash on its own.
 
 > **Commit constants (`src/config/config.constants.ts`):** `INFO_COMMIT_AUTHOR_NAME = 'Paralizer'` and `INFO_COMMIT_AUTHOR_EMAIL = 'paralizer@mistralys.eu'` are the fixed identity `commitAndPush()` always passes to `commitStaged()` (`git-commit.ts`, Milestone 2 — `commitPaths()` before it), independent of any machine's git config. `MAX_INFO_COMMIT_MESSAGE_LENGTH = 500` bounds the trimmed `message` body field on `POST .../commit-push` (`rest-api.md`) and the commit dialog's own client-side validation (`info-commit-dialog.js`, below) — both enforce the identical limit so the dialog never accepts a message the route would reject.
+
+### RemoteRepointOrchestrator (`remote-repoint.ts`)
+
+Rewrites each local clone's `origin` to match the repository's resolved access (see "Remote Access" above). A re-point is a local `git remote set-url` per clone, so it returns almost immediately; the credential switch, REST endpoint, "Update clones" and CLI are meant to share this one flow. Instantiated in `src/server/index.ts` (not yet consumed by routes).
+
+```typescript
+// orchestration.types.ts
+const REPOINT_PROBE_TIMEOUT_MS = 15_000;   // timeout of the optional post-re-point `git ls-remote` probe
+type CloneTarget = { kind: 'workspace'; projectId: string; workspaceId: string } | { kind: 'main' };
+interface CloneRemoteState { target: CloneTarget; location: string; currentUrl: string | null; matches: boolean }
+interface CloneRepointResult { target: CloneTarget; location: string; outcome: 'updated' | 'unchanged' | 'failed'; oldUrl: string | null; newUrl: string | null; error?: string }
+interface RepointResult { clones: CloneRepointResult[]; skippedStores: string[]; probe?: RemoteProbeResult }
+
+class RemoteRepointOrchestrator {
+    listClones(repositoryId: string): Promise<{ clones: CloneRemoteState[]; skippedStores: string[] }>
+    repointClone(repositoryId: string, target: CloneTarget): Promise<CloneRepointResult>
+    repointRepository(repositoryId: string, options?: { verify?: boolean }): Promise<RepointResult>
+}
+```
+
+> **Enumeration and addressing:** a single private `enumerate()` backs listing, target validation and applying: workspace clones (projects referencing the repository x workspaces with a `.git`) plus the managed main folder when info sync is enabled. Unavailable stores are reported in `skippedStores`, not thrown. Targets are addressed by ID, never by path; `repointClone()` throws `NotFoundError` for any target `listClones()` would not report.
+>
+> **Apply semantics:** only `remote.origin.url` changes (working trees, branches and stashes are untouched). Unchanged detection compares the raw `origin` with `access.url`, so a rotated token alone triggers a rewrite; HTTPS writes the token, SSH removes it. The main folder is re-pointed via `RepositoryInfoSyncOrchestrator.repointMainFolder()` (under `runLocked()`). `repointRepository()` continues past a failing clone and, with `verify`, adds a credential-stripped `probe`. Unresolvable access throws `RemoteOperationError` up front rather than failing per clone. All returned URLs and errors are credential-stripped. `listClones()` does not catch `getRemoteUrl` failures, so one corrupt clone can fail the whole listing (known; `repointRepository()` isolates per-clone failures).
+>
+> **Audit log:** one `Severity: 'audit'`, `Source: 'remote-migration'` entry per updated clone (repository, location, credential-stripped old and new URL), one `Severity: 'error'` entry of the same source per failed clone, none for unchanged clones.
+
+### CredentialSwitchOrchestrator (`credential-switch.ts`)
+
+Makes the credential decide how a repository is reached: a switch rewrites the registered `Url` and `CredentialId` together, then re-points every local clone through `RemoteRepointOrchestrator.repointRepository()`, in one server call per repository. Instantiated in `src/server/index.ts` after the re-point orchestrator (not yet consumed by routes).
+
+```typescript
+// orchestration.types.ts
+type CredentialSwitchUrlPart = 'transport' | 'user' | 'host' | 'port' | 'path';
+interface CredentialSwitchPathRewrite { from: string; to: string }   // leading-prefix rewrite of the repository path
+interface CredentialSwitchRow { repositoryId: string; name: string; currentUrl: string; proposedUrl: string | null; status: 'ready' | 'unchanged' | 'conflict' | 'invalid'; urlChanges: CredentialSwitchUrlPart[]; conflictWith?: string }
+interface CredentialSwitchPreview { credentialId: string; rows: CredentialSwitchRow[] }
+interface CredentialSwitchResult { repository: Repository; clones: CloneRepointResult[]; skippedStores: string[] }
+
+// credential-switch.ts
+function proposeUrlForCredential(currentUrl: string, credential: GitCredentialEntry, pathRewrite?: CredentialSwitchPathRewrite): string | null
+function planCredentialSwitch(repositories: ReadonlyArray<Repository>, credential: GitCredentialEntry, pathRewrite?: CredentialSwitchPathRewrite, allRepositories?: ReadonlyArray<Repository>): CredentialSwitchPreview
+
+class CredentialSwitchOrchestrator {
+    constructor(config: AppConfig, repositoryManager: RepositoryManager, workspaceArtifacts: WorkspaceArtifactsOrchestrator, remoteRepoint: RemoteRepointOrchestrator, errorLogManager?: ErrorLogManager)
+    switchCredential(repositoryId: string, target: { url: string; credentialId: string }): Promise<CredentialSwitchResult>
+}
+```
+
+> **`proposeUrlForCredential()` URL forms:** token credential gives `https://{host}/{path}`; SSH credential without a port gives the SCP form `git@{host}:{path}`; SSH credential with a port gives `ssh://{user}@{host}:{port}/{path}`. The SSH user is the credential's `sshUser`, else the current URL's user, else `git`. **Deviation from SCP form:** a user other than `git` without a port yields `ssh://{user}@{host}/{path}`, because `isSafeStoreRepositoryUrl()` admits only the `git@` SCP prefix and the allowlist is deliberately not widened. The path is kept, with an optional leading-prefix `{ from, to }` rewrite (returned unchanged when the prefix does not match). Returns `null` for an unparseable or `file`/local current URL.
+>
+> **`planCredentialSwitch()` statuses:** `invalid` (no proposal, or the proposal fails `isSafeStoreRepositoryUrl()`), `unchanged` (URL and pinned `CredentialId` both already match), `conflict` (proposal duplicates another repository's URL, checked with `remoteUrlsMatch()` against `allRepositories`, which defaults to `repositories`; the other ID is in `conflictWith`), else `ready`. `urlChanges` names exactly the differing parts (an SCP URL has implicit transport `ssh`; a missing SSH user counts as `git`) and is empty when nothing differs. Pure: nothing is changed.
+>
+> **`switchCredential()` flow:** the caller supplies the URL (so a user can edit the proposal) and coherence is re-validated server-side. Throws `NotFoundError` for an unknown repository or credential, and a plain `Error` for an unsafe or credential-bearing URL, or a URL that does not fit the credential's host/transport. It then runs `updateRemote()` (duplicate check in the same mutation), writes a `credential-audit` entry (`Operation: 'switch-credential'`, credential-stripped URLs), regenerates workspace artefacts best effort (failure logged as a warning, not thrown) and finally calls `repointRepository()`. Any validation or registry failure throws before a clone is touched; a clone failure is reported in `clones` and never rolls back the registry change.
+>
+> **Known gap:** plan-time duplicate detection uses `remoteUrlsMatch()` whereas `updateRemote()` compares strictly, so a `ready` row can still be rejected at switch time for an equivalent URL spelling.
 
 ### RepositoryOrchestrator (`repository-orchestrator.ts`)
 
@@ -1842,6 +2023,20 @@ createDefaultRepoRolesDeps(): RepoRolesCliDeps                              // l
 - **Subcommands:** `list <project-id> [repo-id]` reports every repository of the project (or only `repo-id`), showing `(no role)` for an empty role; `--json` prints `[{ repositoryId, role }]`. `set <project-id> <repo-id> --text <text>` requires a non-blank `--text`; `clear <project-id> <repo-id>` removes the role (stores an empty text).
 - **Validation:** the project must exist and `repo-id` must be listed in it (checked before mutating); role text is validated by `ProjectManager.setRepositoryRole()` (single paragraph, max 500 characters, no generated-marker text).
 - **Sync and exit codes:** every `set`/`clear` is followed by `refreshProjectIndexes()`. 0 = success, 1 = error (nothing changed), 2 = saved but sync failed. `help` exits 0; calling with no subcommand prints help and exits 1.
+
+#### `src/cli/remotes.ts`
+
+Non-interactive `paralizer remotes <list|repoint|test|switch-credential|help>` command group. Calls the re-point and credential-switch orchestrators in-process (independent of the REST routes). `runRemotesCommand()` wraps its raw writers with `terminalSafeWriters()`, so `RemotesCliDeps` must supply `stdoutIsTerminal`.
+
+```typescript
+const REMOTES_TEST_TIMEOUT_MS = 20_000
+const REMOTES_HELP: string                                                  // shown by `paralizer help` / `remotes help`
+runRemotesCommand(args: string[], rawDeps: RemotesCliDeps): Promise<number>  // args after "remotes"; returns exit code
+createDefaultRemotesDeps(): RemotesCliDeps                                  // built from createCoreServices()
+```
+
+- **Subcommands:** `list <repo-id>`; `repoint <repo-id> [--verify]`; `test <repo-id|url> [--credential <id>]` (probe, 20 s timeout); `switch-credential <repo-id>...|--all-on-host <host> --credential <id> [--path-from <p> --path-to <p>] [--url <repo-id>=<url>]... [--apply]`.
+- **`switch-credential`:** without `--apply` prints the preview table (from `planCredentialSwitch()`) and exits 0; with `--apply` calls `switchCredential()` once per repository, prints one line per repository and per clone, continues past failures and exits non-zero when any repository or clone failed.
 - `paralizer help` prints `REPO_ROLES_HELP` alongside the other command groups.
 
 ## File Command Helpers (`src/cli/file-command-helpers.ts`)
@@ -1921,7 +2116,8 @@ createDefaultStorageDeps(): StorageCliDeps                                  // b
 
 // store-services.ts
 interface CoreServices { config: AppConfig; repositoryManager: RepositoryManager; repositoryFileManager: RepositoryFileManager; registry: StoreRegistry;
-    projectManager: ProjectManager; errorLogManager: ErrorLogManager; repositoryInfoSync: RepositoryInfoSyncOrchestrator; artifacts: WorkspaceArtifactsOrchestrator }
+    projectManager: ProjectManager; errorLogManager: ErrorLogManager; repositoryInfoSync: RepositoryInfoSyncOrchestrator; artifacts: WorkspaceArtifactsOrchestrator;
+    remoteRepoint: RemoteRepointOrchestrator; credentialSwitch: CredentialSwitchOrchestrator }
 interface StoreServices extends CoreServices { storeOrchestrator: StoreOrchestrator; materializeOrchestrator: StoreMaterializeOrchestrator }
 createCoreServices(): CoreServices     // loads config once, builds StoreRegistry with configPath = getConfigPath(); used by every CLI group; throws if config cannot be loaded; no orchestrators for stores
 createStoreServices(): StoreServices   // createCoreServices() plus both store orchestrators (storage and regenerate only)
@@ -2260,8 +2456,12 @@ function registerRepositoryRoutes(
     appConfig: AppConfig,
     workspaceArtifactsOrchestrator: WorkspaceArtifactsOrchestrator,  // consulted by PUT /:id (regenerateForRepository()) after a successful update
     repositoryOrchestrator: RepositoryOrchestrator,  // consulted by DELETE /:id (deleteRepositoryGlobally())
+    remoteRepointOrchestrator: RemoteRepointOrchestrator,  // consulted by GET /:id/remotes and POST /:id/repoint
+    credentialSwitchOrchestrator: CredentialSwitchOrchestrator,  // consulted by POST /:id/switch-credential
     errorLogManager?: ErrorLogManager,  // optional — when provided, credential assign/clear ops and artefact-regeneration warnings emit audit/log entries
 ): void
+
+// also exported: const CONNECTION_TEST_TIMEOUT_MS = 20_000  (probe timeout of POST /connection-test)
 
 // projects.ts
 function registerProjectRoutes(
@@ -2356,6 +2556,36 @@ api.repositories.touchRefreshTimestamp(id)       // POST /api/repositories/:id/r
 api.repositories.credentialOptions(id)           // GET /api/repositories/:id/credential-options
 api.repositories.credentialOptionsForUrl(url)    // GET /api/repositories/credential-options?url=
 api.repositories.updateCredential(id, credentialId) // PUT /api/repositories/:id/credential
+api.repositories.remotes(id)                     // GET  /api/repositories/:id/remotes
+api.repositories.repoint(id, { target?, verify? }) // POST /api/repositories/:id/repoint
+api.repositories.switchCredential(id, { credentialId, url }) // POST /api/repositories/:id/switch-credential
+api.repositories.connectionTest(data)            // POST /api/repositories/connection-test
+api.repositories.credentialSwitch.preview(data)  // POST /api/repositories/credential-switch/preview
+```
+
+Remote re-pointing and credential switching (repository ID is `encodeURIComponent`-encoded in the path):
+
+```js
+// List clones and their origin state.
+// Returns: Promise<{ clones: Array<Object>, skippedStores: string[] }>
+api.repositories.remotes(id)
+
+// Re-point origin remotes to the registered URL. With options.target
+// ({ kind: 'main' } or { kind: 'workspace', projectId, workspaceId }) only
+// that clone is re-pointed and a single CloneRepointResult is returned;
+// without it every clone is and { clones, skippedStores, probe? } is returned.
+// `target`/`verify` are left out of the body when undefined.
+api.repositories.repoint(id, { target, verify })
+
+// Switch credential and URL together (registry + every clone).
+api.repositories.switchCredential(id, { credentialId, url })
+
+// Probe a remote: data is { url, credentialId? } or { repositoryId }.
+api.repositories.connectionTest(data)
+
+// Dry-run of a credential switch: data is { repositoryIds, credentialId, pathRewrite? }.
+// Returns: Promise<{ rows: Array<Object> }>
+api.repositories.credentialSwitch.preview(data)
 ```
 
 Credential-matching and association detail:
@@ -2416,22 +2646,27 @@ api.repositories.files.remove(id, fileId)            // DELETE /api/repositories
 
 ### `api.config.credentials`
 
-Manages named git credentials. Each credential has a unique `id`, a human-readable `label`, a `host`, and a `token`. All tokens are **always returned masked** by the API (e.g. `****abc1`) — the plaintext token is never surfaced in any response.
+Manages named git credentials. Each credential has a unique `id`, a human-readable `label`, a `host`, and a `kind` (`token` or `ssh`). A `token` credential also has a `token`; an `ssh` credential holds no secret and may carry an optional `sshUser` and `sshPort` (git uses the user's `~/.ssh` keys and ssh-agent). All tokens are **always returned masked** by the API (e.g. `****abc1`) — the plaintext token is never surfaced in any response. The server exposes the masked value as `token`; the client treats a missing `kind` (legacy entry) as `token`.
 
 ```js
+// Public credential shape (JSDoc typedef in api.js):
+// { id, label, host, kind?: 'token'|'ssh', token?: string (masked), sshUser?: string, sshPort?: number }
+
 // List all configured credentials.
-// Returns: Promise<Array<{ id: string, label: string, host: string, maskedToken: string }>>
+// Returns: Promise<Array<GitCredentialPublic>>
 api.config.credentials.list()
 
-// Add a new credential (no id in the request body).
-// data: { label: string, host: string, token: string }
-// Returns: Promise<Array<{ id: string, label: string, host: string, maskedToken: string }>>
+// Add a new credential (no id in the request body). Send only the selected kind's fields.
+// data: { kind: 'token', label, host, token } | { kind: 'ssh', label, host, sshUser?, sshPort? }
+// Returns: Promise<Array<GitCredentialPublic>>
 api.config.credentials.add(data)
 
 // Update an existing credential by ID.
 // id: string — the credential ID to update
-// data: { label?: string, token?: string } — omit token to leave the existing token unchanged
-// Returns: Promise<Array<{ id: string, label: string, host: string, maskedToken: string }>>
+// data: { kind?, label, host?, token?, sshUser?, sshPort? } — `kind` must match the existing
+//   credential (a kind change is rejected); omit token to leave the existing token unchanged;
+//   for ssh, null sshUser/sshPort clears the optional field
+// Returns: Promise<Array<GitCredentialPublic>>
 api.config.credentials.update(id, data)
 
 // Remove a credential by ID.
@@ -2591,6 +2826,8 @@ shell.close();
 ```
 
 > **Caller responsibility:** the shell has no knowledge of which buttons a caller built — callers remain responsible for disabling their own Confirm/Cancel/Submit buttons in response to `setBusy()`.
+
+> **Tab trap re-queries focusables:** the trap recomputes the focusable set on every Tab/Shift+Tab keydown, so content replaced after `mount()` (e.g. a multi-stage dialog) is wrapped correctly between its new first and last focusables. `aria-disabled` buttons stay in the cycle (only the real `disabled` attribute removes an element), and Escape is ignored while busy. Pinned by `modal-shell.test.mjs`; no API change.
 
 ### `showRepositoryModal` (`components/repository-modal.js`)
 

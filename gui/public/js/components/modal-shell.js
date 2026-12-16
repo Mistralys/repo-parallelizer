@@ -8,6 +8,13 @@
  * identical accessibility behavior by construction and cannot silently
  * drift apart.
  *
+ * Focus trap: the Tab trap re-queries the focusable elements on every
+ * keydown (it never caches them), so content replaced after `mount()` (for
+ * example a multi-stage wizard swapping its body) is wrapped correctly using
+ * the new first and last focusables. Disabled controls (`:disabled`) are
+ * skipped, but `aria-disabled` buttons stay in the Tab cycle. `setBusy()`
+ * only gates Escape and backdrop cancel; it does not affect Tab.
+ *
  * Usage:
  *   import { createModalShell } from './components/modal-shell.js';
  *

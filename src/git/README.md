@@ -16,18 +16,19 @@ Stateless functions wrapping Git CLI subprocess calls. All operations spawn `git
 
 | File | Responsibility |
 |---|---|
-| `git.types.ts` | Type definitions: GitResult, GitStatusInfo, BranchInfo, CloneOptions, PathStatusEntry |
-| `git-cli.ts` | Low-level `runGit()` and `runGitOrThrow()` subprocess execution; `runGitOrThrow()` strips embedded credential tokens from `stderr` (via `stripEmbeddedCredentials()`) before building its thrown error message |
+| `git.types.ts` | Type definitions: GitResult, GitStatusInfo, BranchInfo, CloneOptions, PathStatusEntry, RunGitOptions (`CloneOptions.env`/`RunGitOptions.env` give a per-call env seam) |
+| `git-cli.ts` | Low-level `runGit()` and `runGitOrThrow()` subprocess execution (`options.env` is merged over `process.env`, with `GIT_TERMINAL_PROMPT=0` and `GIT_ASKPASS=echo` forced last); `runGitOrThrow()` strips embedded credential tokens from `stderr` (via `stripEmbeddedCredentials()`) before building its thrown error message |
+| `git-ssh.ts` | Non-interactive SSH rule: `SSH_BATCH_MODE_COMMAND`, `resolveSshBatchEnv()`, `resolveRepoSshBatchEnv()` — yield `GIT_SSH_COMMAND=ssh -o BatchMode=yes` for SSH remotes unless the user already configured an ssh command; applied on every remote-reaching call (clone, `fetchBranch()`, `pushHead()`, `fetchRemote()`) |
 | `git-credentials.ts` | URL credential utilities: `resolveCredential()`, `injectCredentialToken()`, `extractHost()`, `hasEmbeddedCredentials()`, `stripEmbeddedCredentials()`. |
 | `git-clone.ts` | `isAllowedCloneUrl()` (exported clone-URL allowlist), `cloneRepository()` with depth, timeout, partial-clone (`filter: 'blob:none'`), and `noCheckout` options; `FILTER_UNSUPPORTED_WARNING`; `setSparseCheckout()` |
-| `git-remote.ts` | Remote URL read/set (`getRemoteUrl()`, `setRemoteUrl()`), branch-scoped fetch/push (`fetchBranch()`, `pushHead()`), fast-forward merge (`mergeFastForward()`), ahead/behind counting (`countAheadBehind()`), changed-path diffing (`changedPathsBetween()`), and URL equivalence comparison (`remoteUrlsMatch()`) |
+| `git-remote.ts` | Remote URL read/set (`getRemoteUrl()`, `setRemoteUrl()`), branch-scoped fetch/push (`fetchBranch()`, `pushHead()` — takes an options object `{ timeoutMs?, env? }`), fast-forward merge (`mergeFastForward()`), ahead/behind counting (`countAheadBehind()`), changed-path diffing (`changedPathsBetween()`), and URL equivalence comparison (`remoteUrlsMatch()`) |
 | `git-commit.ts` | Pathspec-scoped status/staging/commit: `getPathStatus()`, `stagePaths()`, `commitPaths()` (with a one-off `CommitIdentity`, never touching the repo's persisted `user.name`/`user.email`); plus (Milestone 2) `getIndexModes()`, `setIndexExecutable()`, `getStagedPaths()`, and the pathspec-free `commitStaged()` — used together to commit the executable bit reliably by fixing up and committing the staged index directly instead of a pathspec |
 | `git-branch.ts` | Branch listing, creation, switching, existence checks |
 | `git-status.ts` | Repository status: current branch, uncommitted changes, conflicts |
 
 ## Remote URL Lifecycle (`git-remote.ts`)
 
-`setRemoteUrl()` can be used to temporarily point `origin` at a credential-embedded URL (produced by `injectCredentialToken()`) for a single `fetchBranch()`/`pushHead()` call. **The embedded token is written to the repository's `.git/config` on disk for as long as that URL remains configured** — a caller that does this must restore the plain URL via a second `setRemoteUrl()` call immediately afterward, rather than leaving the authenticated URL configured. This mirrors the non-persistence contract on `resolveRemoteAuth()`'s `url` (see `src/orchestration/remote-auth.ts`), extended to cover on-disk git config as well as in-memory/log/API exposure.
+`setRemoteUrl()` can be used to temporarily point `origin` at a credential-embedded URL (produced by `injectCredentialToken()`) for a single `fetchBranch()`/`pushHead()` call. **The embedded token is written to the repository's `.git/config` on disk for as long as that URL remains configured** — a caller that does this must restore the plain URL via a second `setRemoteUrl()` call immediately afterward, rather than leaving the authenticated URL configured. This mirrors the non-persistence contract on `GitRemoteAccess.url` (see `src/orchestration/remote-auth.ts`), extended to cover on-disk git config as well as in-memory/log/API exposure.
 
 `fetchBranch()`/`pushHead()`/`mergeFastForward()`/`countAheadBehind()`/`changedPathsBetween()` all operate against an explicit branch/ref name (validated via the shared refname guard) rather than git's default "whatever is configured" behavior — this is a deliberate departure from `fetchRemote()`/the branch-wide operations in `git-branch.ts`, chosen so the managed-clone sync flow only ever touches the one branch it is responsible for.
 
@@ -43,12 +44,12 @@ Stateless functions wrapping Git CLI subprocess calls. All operations spawn `git
 
 `git-credentials.ts` implements a two-step pipeline for injecting HTTPS credentials into clone URLs:
 
-1. **`resolveCredential(url, credentials, credentialId?)`** — selects the correct `GitCredentialEntry` from the configured credential array. When `credentialId` is supplied it performs an exact ID lookup; otherwise it auto-selects the single credential whose `host` matches the URL's hostname (returns `null` if zero or multiple matches are found).
+1. **`resolveCredential(url, credentials, credentialId?)`** — selects the correct `GitCredentialEntry` from the configured credential array and returns a `CredentialResolution`: `{ credential }`, `{ mismatch: { credential, reason: 'host' | 'transport' } }` or `null`. Selection is transport-aware (`token` for HTTPS, `ssh` for SCP-style/`ssh://` URLs). When `credentialId` is supplied it performs an exact ID lookup and reports a typed mismatch if the credential's kind or host does not fit the URL; otherwise it auto-selects the single credential matching host and transport via `hostsEqual()` (`null` if zero or multiple matches are found).
 2. **`injectCredentialToken(url, token)`** — embeds the resolved token into the URL as the WHATWG URL username (`https://<token>@<host>/...`). Token characters are automatically percent-encoded; no string concatenation is used.
 
-SSH URLs (`git@…`, `ssh://…`) return `null` from `extractHost()` and are bypassed by both steps — authentication is delegated to the SSH agent.
+SSH URLs (`git@…`, `ssh://…`) return `null` from `extractHost()` and are never token-injected; they are resolved with the plain URL and the `BatchMode` env from `git-ssh.ts` (`resolveSshBatchEnv()`) by `resolveRemoteAccess()` in the orchestration layer, and authentication is delegated to the SSH agent. Orchestrators should call `resolveRemoteAccess()` rather than this pipeline directly.
 
-**Security note:** When `credentialId` is explicit, `resolveCredential()` does not cross-validate the credential's `host` against the URL's hostname. Callers (i.e. the orchestrators) are responsible for ensuring coherence — see the `@remarks` block in `resolveCredential()`.
+**Security note:** An explicit `credentialId` is cross-validated against the URL's host and transport; a failure is returned as a typed `mismatch` rather than the credential, and `resolveRemoteAccess()` turns it into a failing resolution.
 
 ## Integration Points
 

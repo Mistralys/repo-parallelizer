@@ -7,6 +7,7 @@
 import { isAllowedCloneUrl } from '../../git/git-clone.js';
 import { hasEmbeddedCredentials, stripEmbeddedCredentials } from '../../git/git-credentials.js';
 import { remoteUrlsMatch } from '../../git/git-remote.js';
+import { parseRemoteUrl } from '../../git/remote-url.js';
 import type { RepositoryAliasMap } from './repository-alias.js';
 import type { LocalRepositoryLookup } from './store.types.js';
 
@@ -126,10 +127,9 @@ export function isSafeStoreRepositoryUrl(url: string): boolean {
     }
 
     // SCP-style: git@host:path (isAllowedCloneUrl admits the `git@` prefix only).
-    const scp = /^([^@/:]+)@([^:/]+):(.+)$/.exec(url);
-    if (!scp) return false;
-    const [, user, host] = scp;
-    return !startsWithDash(user) && !startsWithDash(host) && HOST_RE.test(host);
+    const scp = parseRemoteUrl(url);
+    if (scp === null || scp.style !== 'scp' || scp.user === undefined) return false;
+    return !startsWithDash(scp.user) && !startsWithDash(scp.host) && HOST_RE.test(scp.host);
 }
 
 /** Maximum suffix tried when deriving a free local ID. */

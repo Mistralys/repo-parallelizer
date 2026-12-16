@@ -197,3 +197,21 @@ test('runGit() with maxBufferBytes kills process when output exceeds limit and r
         `expected buffer-limit message in stderr, got: ${result.stderr}`,
     );
 });
+
+// ─── env seam ─────────────────────────────────────────────────────────────────
+
+test('runGit() passes caller env to the child process', async () => {
+    const result = await runGit(['var', 'GIT_EDITOR'], tmpDir, { env: { GIT_EDITOR: 'my-test-editor' } });
+    assert.strictEqual(result.exitCode, 0, result.stderr);
+    assert.strictEqual(result.stdout.trim(), 'my-test-editor');
+});
+
+test('runGit() caller env cannot override GIT_TERMINAL_PROMPT or GIT_ASKPASS', async () => {
+    const result = await runGit(['-c', 'alias.showenv=!env', 'showenv'], tmpDir, {
+        env: { GIT_ASKPASS: 'evil-askpass', GIT_TERMINAL_PROMPT: '1' },
+    });
+    assert.strictEqual(result.exitCode, 0, result.stderr);
+    const lines = result.stdout.split('\n');
+    assert.ok(lines.includes('GIT_ASKPASS=echo'), 'GIT_ASKPASS must stay "echo"');
+    assert.ok(lines.includes('GIT_TERMINAL_PROMPT=0'), 'GIT_TERMINAL_PROMPT must stay "0"');
+});

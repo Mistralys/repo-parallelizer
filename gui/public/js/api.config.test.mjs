@@ -589,3 +589,25 @@ test('api.repositories.updateCredential(id, credentialId) throws when response i
         },
     );
 });
+
+// ---------------------------------------------------------------------------
+// kind-carrying payloads
+// ---------------------------------------------------------------------------
+
+test('api.config.credentials.add() passes an ssh payload with kind and without token', async () => {
+    const payload = { kind: 'ssh', label: 'GitLab', host: 'gitlab.corp', sshUser: 'git', sshPort: 2222 };
+    nextResponse = { status: 200, body: [], contentType: 'application/json' };
+
+    await api.config.credentials.add(payload);
+
+    assert.deepEqual(calls[0].body, payload);
+    assert.equal(calls[0].body.token, undefined);
+});
+
+test('api.config.credentials.update() carries kind and null-clears ssh fields', async () => {
+    nextResponse = { status: 200, body: [], contentType: 'application/json' };
+
+    await api.config.credentials.update('gl', { kind: 'ssh', label: 'GitLab', sshUser: null, sshPort: null });
+
+    assert.deepEqual(calls[0].body, { id: 'gl', kind: 'ssh', label: 'GitLab', sshUser: null, sshPort: null });
+});

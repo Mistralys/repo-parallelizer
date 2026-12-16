@@ -923,6 +923,10 @@ td.mono {
     .modal {
         animation-duration: 0.01ms;
     }
+
+    .spinner {
+        animation: none;
+    }
 }
 
 /* --------------------------------------------------------------------------
@@ -2710,4 +2714,59 @@ input.notes-display-input {
     outline: 2px solid var(--color-primary);
     outline-offset: -2px;
     border-radius: var(--radius-sm, 4px);
+}
+
+
+/* --------------------------------------------------------------------------
+   Clones & remotes (repository detail) and shared clone results table
+   -------------------------------------------------------------------------- */
+
+/* Credential-stripped URLs: monospace, wrap anywhere instead of overflowing. */
+.url-text {
+    font-family: var(--font-mono);
+    font-size: var(--font-size-xs);
+    overflow-wrap: anywhere;
+}
+
+.clone-table td,
+.clone-table th {
+    font-variant-numeric: tabular-nums;
+    text-align: left;
+}
+
+/* Horizontally scrollable region; focusable so keyboard users can scroll it. */
+.scroll-region {
+    overflow-x: auto;
+}
+
+.scroll-region:focus-visible {
+    outline: 2px solid var(--color-primary);
+    outline-offset: 2px;
+}
+
+/* Bounded clone list: long lists scroll instead of stretching the page. */
+.clone-list {
+    max-height: 320px;
+    overflow-y: auto;
+}
+
+.remotes-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    margin: 8px 0;
+}
+
+.copy-button {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+}
+
+@media (max-width: 768px) {
+    .modal--wide {
+        min-width: 0;
+        width: 100%;
+    }
 }
