@@ -37,6 +37,7 @@ repository page and from the repositories list.
 - Code: Info-sync refresh and commit & push share one origin-setting routine with credential-stripped failures.
 - Git: Clones, fetches, status polling, and pushes over SSH no longer hang on a password or host-key prompt; they fail fast instead.
 - Git: A user's own `GIT_SSH_COMMAND` or `core.sshCommand` setting is respected and never overridden.
+- GUI: The Workspace directives section now shows the project's directives read-only above the editable list, with a link to the project page.
 
 ## v1.7.0 - Project Stores & Directives
 

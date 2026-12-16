@@ -2503,6 +2503,30 @@ input.notes-display-input {
     white-space: nowrap;
 }
 
+.project-directives-readonly {
+    margin-bottom: 24px;
+    padding: 12px 16px;
+    border: 1px solid var(--color-border);
+    border-left-width: 4px;
+    border-radius: 6px;
+    background: var(--color-surface);
+}
+
+.project-directives-readonly-heading,
+.workspace-directives-own-heading {
+    margin: 0 0 8px;
+    font-size: var(--font-size-base);
+}
+
+.project-directive-item {
+    padding: 8px 0;
+    border-bottom: 1px solid var(--color-border);
+}
+
+.project-directive-item:last-child {
+    border-bottom: 0;
+}
+
 .directive-toolbar {
     margin-top: 16px;
 }
