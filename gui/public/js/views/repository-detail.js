@@ -47,6 +47,7 @@ import { buildRepositoryInfoSyncSection } from './repository-info-sync-section.j
 import { buildRepositoryFilesSection } from './repository-files-section.js';
 import { buildRepositoryRemotesSection } from './repository-remotes-section.js';
 import { showCredentialSwitchWizard } from '../components/credential-switch-wizard.js';
+import { buildBreadcrumb } from '../components/breadcrumb.js';
 
 // ---------------------------------------------------------------------------
 // Router reference — injected from app.js via setRouter()
@@ -338,23 +339,11 @@ function buildHeader(repo) {
     const header = document.createElement('div');
     header.className = 'repository-detail-header';
 
-    // Back link
-    const backNav = document.createElement('nav');
-    backNav.className = 'breadcrumb back-link text-muted';
-    backNav.setAttribute('aria-label', 'Breadcrumb');
-
-    const backLink = document.createElement('a');
-    backLink.href      = '#/repositories';
-    backLink.className = 'breadcrumb-link';
-    backLink.textContent = '← Repositories';
-    if (_router) {
-        backLink.addEventListener('click', (e) => {
-            e.preventDefault();
-            _router.navigate('#/repositories');
-        });
-    }
-    backNav.appendChild(backLink);
-    header.appendChild(backNav);
+    // Breadcrumb: Repositories / {repository}
+    header.appendChild(buildBreadcrumb([
+        { label: 'Repositories', href: '#/repositories' },
+        { label: repo.name || repo.id },
+    ], _router));
 
     // Title row
     const titleRow = document.createElement('div');

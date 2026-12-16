@@ -1261,10 +1261,58 @@ td.mono {
     margin-bottom: 20px;
 }
 
-.back-link {
-    display: inline-block;
+/* Breadcrumb trail (components/breadcrumb.js). Separators are CSS-only (trailing, so a
+   wrapped line never starts with one) and are not announced by screen readers. Uses the secondary text colour: the
+   muted token falls below 4.5:1 on the light theme. */
+.breadcrumb {
     margin-bottom: 12px;
     font-size: var(--font-size-sm);
+}
+
+.breadcrumb-list {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 2px 0;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+}
+
+.breadcrumb-item {
+    display: inline-flex;
+    align-items: baseline;
+    margin: 0;
+    padding: 0;
+    min-width: 0;
+    color: var(--color-text-secondary);
+}
+
+.breadcrumb-item:not(:last-child)::after {
+    content: "/";
+    margin: 0 0.5em;
+    color: var(--color-text-secondary);
+    opacity: 0.7;
+}
+
+.breadcrumb-link {
+    color: var(--color-primary);
+    text-decoration: none;
+    border-radius: var(--border-radius-sm);
+}
+
+.breadcrumb-link:hover {
+    text-decoration: underline;
+}
+
+.breadcrumb-link:focus-visible {
+    outline: 2px solid var(--color-primary);
+    outline-offset: 2px;
+}
+
+.breadcrumb-current {
+    font-weight: 600;
+    overflow-wrap: anywhere;
 }
 
 .project-meta-top-row {
@@ -1473,18 +1521,6 @@ input.notes-display-input {
 
 .docs-page-header {
     margin-bottom: 2rem;
-}
-
-.docs-back-link {
-    display: inline-block;
-    font-size: var(--font-size-sm);
-    color: var(--color-primary);
-    text-decoration: none;
-    margin-bottom: 0.75rem;
-}
-
-.docs-back-link:hover {
-    text-decoration: underline;
 }
 
 .docs-intro {

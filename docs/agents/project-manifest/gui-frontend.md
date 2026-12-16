@@ -591,6 +591,12 @@ The project detail view organises content into tabs (**Workspaces**, **Repositor
 
 `buildTabs({ tabs, activeId?, idPrefix?, ariaLabel?, onSelect? })` returns `{ nav, panels, select(id) }`: a `nav.tab-nav[role=tablist]` and one `.tab-panel[role=tabpanel]` per tab; the caller fills the panels and appends the strip, then the panels. Element IDs are `{idPrefix}-btn-{id}` and `{idPrefix}-panel-{id}`; tabs carry `aria-controls`, panels `aria-labelledby`, and `data-tab` holds the tab id. Keyboard: roving tabindex (only the active tab is tabbable), ArrowLeft/ArrowRight (wrapping), Home and End move **and activate** (automatic activation) and move focus. `onSelect` fires only for user-initiated switches; `select(id)` is programmatic and silent. Used by `project-detail.js` (`tab-panel-*` IDs), `workspace-detail.js` and `settings.js` (`settings-tab-*`, where `onSelect` also builds the Storage tab lazily and updates the URL hash with `history.replaceState`). A visible `:focus-visible` outline is defined for `.tab-btn`. Tests: `tabs.test.mjs`.
 
+### Breadcrumb component (`components/breadcrumb.js`)
+
+`buildBreadcrumb(items, router?)` returns a `nav.breadcrumb[aria-label="Breadcrumb"]` containing an `ol.breadcrumb-list`. `items` is `[{ label, href? }, ...]`, ordered from the top level to the current page. Every item but the last is an `a.breadcrumb-link` (or plain text when it has no `href`); the last item is always a `span.breadcrumb-current[aria-current="page"]`. Separators are drawn by CSS (`.breadcrumb-item:not(:last-child)::after`), so they are not in the DOM and not announced. With a `router`, plain clicks call `router.navigate(href)`; Ctrl/Cmd/Shift/Alt/middle clicks keep the browser default so open-in-new-tab works.
+
+It replaces the former single "← back" links. Trails in use (labels are IDs/names, not translated): project detail `Projects / {project}`; workspace detail `Projects / {project} / {workspace}`; branch switch `Projects / {project} / {workspace} / Switch Branches`; repository detail `Repositories / {repository}`; Git tokens docs `Settings / Setting Up Git Credentials`. New detail views should build their trail with this component instead of a bespoke back link. The workspace-detail *load-error* state still shows its own "← Back to Project" link (not a breadcrumb).
+
 ### Error Log View (`error-log.js`)
 
 The error log view (`#/error-log`) renders a paginated, filterable table of error log entries fetched from `GET /api/error-log`.

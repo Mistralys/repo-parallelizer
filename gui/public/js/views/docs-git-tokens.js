@@ -15,13 +15,14 @@
 
 import { APP_NAME_SHORT } from '../utils/constants.js';
 import { createCopyButton } from '../components/copy-button.js';
+import { buildBreadcrumb } from '../components/breadcrumb.js';
 
 // ---------------------------------------------------------------------------
 // Section builders
 // ---------------------------------------------------------------------------
 
 /**
- * Build the page header with an `<h1>` and a back-link to Settings.
+ * Build the page header with a breadcrumb (Settings / this page) and an `<h1>`.
  *
  * @returns {HTMLElement}
  */
@@ -29,11 +30,10 @@ function buildPageHeader() {
     const header = document.createElement('div');
     header.className = 'docs-page-header';
 
-    const backLink = document.createElement('a');
-    backLink.href = '#/settings';
-    backLink.className = 'docs-back-link';
-    backLink.textContent = '← Back to Settings';
-    header.appendChild(backLink);
+    header.appendChild(buildBreadcrumb([
+        { label: 'Settings', href: '#/settings' },
+        { label: 'Setting Up Git Credentials' },
+    ]));
 
     const h1 = document.createElement('h1');
     h1.textContent = 'Setting Up Git Credentials';
