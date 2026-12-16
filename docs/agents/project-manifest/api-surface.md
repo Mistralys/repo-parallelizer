@@ -581,6 +581,7 @@ class ProjectManager {
     addWorkspaceCustomFile(projectId: string, workspaceId: string, input: CustomFileInput): CustomFile
     updateWorkspaceCustomFile(projectId: string, workspaceId: string, fileId: string, input: CustomFileInput): { previous: CustomFile; updated: CustomFile }
     removeWorkspaceCustomFile(projectId: string, workspaceId: string, fileId: string): CustomFile
+    transferCustomFile(source: CustomFileOwner, fileId: string, target: CustomFileOwner, mode: CustomFileTransferMode, overrides?: { Directory?: string; FileName?: string }): { created: CustomFile; removed?: CustomFile }  // copy|move to another owner of the SAME level (project→project, workspace→workspace of one project); target validated like an add; a move = add to target, then remove source (failure leaves the source intact); throws on level mismatch / same-owner move / bad mode
     listDirectives(projectId: string, scope: DirectiveScope): AgentDirective[]        // [] when the scope has none
     addDirective(projectId: string, scope: DirectiveScope, input: AgentDirectiveInput): AgentDirective   // validates via validateDirectiveInput(); UUID Id
     updateDirective(projectId: string, scope: DirectiveScope, directiveId: string, input: AgentDirectiveInput): AgentDirective
@@ -1782,13 +1783,13 @@ function getToolVersion(): string
 
 ## Custom Files CLI (`src/cli/custom-files.ts`)
 
-Non-interactive `paralizer custom-files <list|show|add|update|delete|help>` command group. Dependency-injected for tests; mirrors the REST handlers (validate via `ProjectManager`, purge previous copies on move/rename/delete, then `regenerateProject()`).
+Non-interactive `paralizer custom-files <list|show|add|update|delete|copy|move|help>` command group. Dependency-injected for tests; mirrors the REST handlers (validate via `ProjectManager`, purge previous copies on move/rename/delete, then `regenerateProject()`).
 
 ```typescript
 const EXIT_OK = 0; const EXIT_ERROR = 1; const EXIT_SYNC_FAILED = 2;   // 2 = saved, workspace sync failed
 interface CustomFilesCliDeps {
-    projectManager: Pick<ProjectManager, 'listCustomFiles' | 'addCustomFile' | 'updateCustomFile' | 'removeCustomFile'>;
-    artifacts: Pick<WorkspaceArtifactsOrchestrator, 'regenerateProject' | 'removeCustomFileCopies'>;
+    projectManager: Pick<ProjectManager, 'listCustomFiles' | 'addCustomFile' | 'updateCustomFile' | 'removeCustomFile' | 'listWorkspaceCustomFiles' | 'transferCustomFile'>;
+    artifacts: Pick<WorkspaceArtifactsOrchestrator, 'regenerateProject' | 'removeCustomFileCopies' | 'regenerateWorkspace' | 'removeWorkspaceCustomFileCopy'>;
     readStdin: () => Promise<string>; out: (text: string) => void; err: (text: string) => void;   // raw writers: runCustomFilesCommand wraps them once with terminalSafeWriters()
     stdoutIsTerminal: boolean;   // required; default factory sets process.stdout.isTTY === true; only false makes `show` content byte-exact
 }
@@ -1800,6 +1801,7 @@ createDefaultCustomFilesDeps(): CustomFilesCliDeps                          // l
 > **`createDefaultCustomFilesDeps()` also wires `RepositoryInfoSyncOrchestrator`:** it constructs one (config + `RepositoryManager` + the same `RepositoryFileManager` the CLI uses, no `errorLogManager` — the CLI has none) and passes it as the 4th constructor argument to `WorkspaceArtifactsOrchestrator`, so `paralizer custom-files add/update/delete`'s `regenerateProject()` call also syncs each affected repository's `.workspace/info.json` and `.workspace/files/` via the same `safeSync()` choke-point described above.
 
 - `<file>` references resolve by exact ID, then workspace-relative path (case-insensitive, `\` accepted), then unique ID prefix (>= 4 chars).
+- `copy`/`move <project-id> <file> --to <target> [--workspace <ID>] [--directory <dir>] [--file-name <name>]` call `ProjectManager.transferCustomFile` and then sync like the REST transfer routes. Without `--workspace` the owners are projects (`--to` = project ID); with it they are workspaces of `<project-id>` (`--to` = workspace ID). `--workspace` is also accepted by `list`/`show` so agents can discover workspace-level files. Levels are never mixed.
 - Content sources for `add`/`update`: `--content-file <path>` (`-` = stdin), `--stdin`, `--content <text>` (mutually exclusive). `update` changes only the given fields.
 - `paralizer help` (`src/index.ts`) prints the general usage plus `CUSTOM_FILES_HELP`; it needs no `config.json`. Workspace `AGENTS.md` files point agents at this command instead of duplicating the docs.
 

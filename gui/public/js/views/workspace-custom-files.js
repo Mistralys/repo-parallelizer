@@ -15,6 +15,7 @@
  */
 
 import { api } from '../api.js';
+import { normaliseWorkspace } from '../utils/normalise.js';
 import { buildCustomFilesSection } from './project-custom-files.js';
 
 /**
@@ -49,6 +50,14 @@ export function buildWorkspaceCustomFilesSection(projectId, wid) {
         create: (payload) => api.workspaces.customFiles.create(projectId, wid, payload),
         update: (fileId, payload) => api.workspaces.customFiles.update(projectId, wid, fileId, payload),
         remove: (fileId) => api.workspaces.customFiles.remove(projectId, wid, fileId),
+        targetLabel: 'Target workspace',
+        loadTargets: async () => {
+            const list = await api.workspaces.list(projectId);
+            return list.map(normaliseWorkspace).map((w) => ({ value: w.id, label: w.id, self: w.id === wid }));
+        },
+        transfer: (fileId, t) => api.workspaces.customFiles.transfer(projectId, wid, fileId, {
+            mode: t.mode, targetWorkspaceId: t.targetId, directory: t.directory, fileName: t.fileName,
+        }),
     };
 
     /** Re-reads the list and replaces the body; a load failure is shown inline. */

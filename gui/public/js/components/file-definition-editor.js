@@ -46,6 +46,9 @@ import { createFormField, validateRequired } from './form-helpers.js';
  *   rendered between the path and actions columns (e.g. the project view's "In AGENTS.md" state).
  *   Omit it for a table that has no such per-file status concept.
  * @property {function(Object): void} onEdit - Called with the file when its Edit button is clicked.
+ * @property {function(Object): void} [onTransfer] - When provided, each row gets a "Copy / Move"
+ *   button that calls it with the file (the caller opens its own dialog). Omit it for a table
+ *   whose files cannot be transferred.
  * @property {function(Object): (void|Promise<void>)} onDelete - Called with the file when its Delete
  *   button is clicked. The row's Delete button is disabled for the duration of the returned promise
  *   and re-enabled only if it rejects — a resolution is assumed to be followed by the caller removing
@@ -66,6 +69,7 @@ export function buildFileDefinitionTable({
     pathColumnHeader = 'Path',
     statusColumn,
     onEdit,
+    onTransfer,
     onDelete,
 }) {
     const table = document.createElement('table');
@@ -132,6 +136,16 @@ export function buildFileDefinitionTable({
         editBtn.setAttribute('aria-label', `Edit ${file.label}`);
         editBtn.addEventListener('click', () => onEdit(file));
 
+        let transferBtn = null;
+        if (onTransfer) {
+            transferBtn = document.createElement('button');
+            transferBtn.type = 'button';
+            transferBtn.className = 'btn btn-secondary btn-sm';
+            transferBtn.textContent = 'Copy / Move';
+            transferBtn.setAttribute('aria-label', `Copy or move ${file.label}`);
+            transferBtn.addEventListener('click', () => onTransfer(file));
+        }
+
         const delBtn = document.createElement('button');
         delBtn.type = 'button';
         delBtn.className = 'btn btn-danger btn-sm';
@@ -147,6 +161,7 @@ export function buildFileDefinitionTable({
         });
 
         actionsCell.appendChild(editBtn);
+        if (transferBtn) actionsCell.appendChild(transferBtn);
         actionsCell.appendChild(delBtn);
         tr.appendChild(actionsCell);
         tbody.appendChild(tr);

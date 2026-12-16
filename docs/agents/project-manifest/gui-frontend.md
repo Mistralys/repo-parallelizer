@@ -42,7 +42,7 @@ The `Router` class (`gui/public/js/router.js`) manages view lifecycle:
 `api.js` exports a namespaced `api` object with the following top-level groups:
 
 - `api.repositories` — `list()`, `get(id)`, `create(data)`, `update(id, data)`, `delete(id)`, `touchRefreshTimestamp(id)`, `credentialOptions(id)`, `credentialOptionsForUrl(url)`, `updateCredential(id, credentialId)`
-- `api.projects` — `list()`, `get(id)`, `create(data)`, `update(id, data)`, `rename(id, newId)`, `delete(id)`, `addRepository(pid, rid)`, `removeRepository(pid, rid)`, `setRepositoryRole(pid, rid, role)`, `moveToStore(id, storeId)`, `customFiles.{list,create,update,remove}`, `directives.{list,create,update,remove}`
+- `api.projects` — `list()`, `get(id)`, `create(data)`, `update(id, data)`, `rename(id, newId)`, `delete(id)`, `addRepository(pid, rid)`, `removeRepository(pid, rid)`, `setRepositoryRole(pid, rid, role)`, `moveToStore(id, storeId)`, `customFiles.{list,create,update,remove,transfer}`, `directives.{list,create,update,remove}`
 - `api.workspaces` — `list(pid)`, `get(pid, wid)`, `create(pid, data)`, `update(pid, wid, data)`, `rename(pid, wid, newId)`, `delete(pid, wid)`, `setup(pid, wid)`, `health(pid, wid)`, `regenerateFile(pid, wid)`, `launch.vscode(pid, wid)`, `launch.githubDesktop(pid, wid, rid)`, `launch.terminal(pid, wid)`, `directives.{list,create,update,remove}`
 - `api.branches` — `list(pid, wid)`, `switch(pid, wid, assignments)`
 - `api.status` — `get(pid, wid)`, `refresh(pid, wid)`
@@ -109,7 +109,7 @@ Owner-defined agent directives, rendered into the generated `AGENTS.md`. Request
 |---|---|---|
 | `api.projects.directives.list(pid)` / `create(pid, text)` / `update(pid, directiveId, text)` / `remove(pid, directiveId)` | project-wide (every workspace) | `GET`/`POST` `/api/projects/:id/directives`, `PUT`/`DELETE` `/api/projects/:id/directives/:directiveId`. `create` returns the created directive (HTTP 201). |
 | `api.workspaces.directives.list(pid, wid)` / `create(pid, wid, text)` / `update(pid, wid, directiveId, text)` / `remove(pid, wid, directiveId)` | one workspace | Same shapes under `/api/projects/:id/workspaces/:wid/directives`. |
-| `api.workspaces.customFiles.list(pid, wid)` / `create(pid, wid, data)` / `update(pid, wid, fileId, data)` / `remove(pid, wid, fileId)` | one workspace | Same shapes as `api.projects.customFiles` under `/api/projects/:id/workspaces/:wid/custom-files`. |
+| `api.workspaces.customFiles.list(pid, wid)` / `create(pid, wid, data)` / `update(pid, wid, fileId, data)` / `remove(pid, wid, fileId)` / `transfer(pid, wid, fileId, data)` | one workspace | Same shapes as `api.projects.customFiles` under `/api/projects/:id/workspaces/:wid/custom-files`. |
 
 > **Naming rule (documented in the `api.js` header):** a top-level entity (project, workspace, repository) is removed with `delete(id)`; an item of a nested collection (custom files, directives, aliases, credentials, files) with `remove(...)`. `api.projects.customFiles.delete` was renamed to `remove` to follow it. Exception by meaning: `api.stores.disconnect(id)` only unregisters a store and leaves its folder untouched, so it is not a delete.
 
@@ -404,6 +404,10 @@ Like `views/project-custom-files.js`, it wraps the shared `buildFileDefinitionTa
 Tests: `gui/public/js/views/repository-files-section.test.mjs`.
 
 ---
+
+### Custom file copy / move (`components/custom-file-transfer-dialog.js`)
+
+Shared by the project tab and the workspace section through the `CustomFilesScope` of `project-custom-files.js`: the scope gained `targetLabel`, `loadTargets()` (`[{ value, label, self? }]`, same hierarchy level only; the file's own owner is flagged `self`) and `transfer(fileId, { mode, targetId, directory, fileName })` (bound to the source owner; project scope → `api.projects.customFiles.transfer` with `targetProjectId`, workspace scope → `api.workspaces.customFiles.transfer` with `targetWorkspaceId`, targets limited to the same project's workspaces). `buildFileDefinitionTable` takes an optional `onTransfer(file)`; when present each row gets a **Copy / Move** button (`aria-label` "Copy or move <label>"), which opens `showCustomFileTransferDialog({ file, targetLabel, targets, transfer })` (built on `modal-shell.js`, `modal--form`): Action select (Copy keeps / Move removes the original), target select (defaults to the first owner that is not the file's own; a move hides the own owner and, with no other target, disables submit with an explanatory alert), editable Directory and File name (prefilled), inline `role="alert"` for server rejections (dialog stays open). Resolves with the performed mode or `null` when cancelled; the view then toasts and calls `onRefresh`. Another source (e.g. a template) only needs its own `loadTargets`/`transfer` pair. Tests: `custom-file-transfer-dialog.test.mjs`. `.modal--form` now drops its `min-width` below 640px and scrolls internally when taller than the viewport.
 
 ### Custom Files tab (`views/project-custom-files.js`)
 

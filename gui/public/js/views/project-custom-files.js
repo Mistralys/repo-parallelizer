@@ -27,6 +27,7 @@ import { api } from '../api.js';
 import { showToast } from '../components/toast.js';
 import { showConfirm } from '../components/confirm-dialog.js';
 import { buildFileDefinitionTable, buildFileDefinitionEditor } from '../components/file-definition-editor.js';
+import { showCustomFileTransferDialog } from '../components/custom-file-transfer-dialog.js';
 
 /** Extensions that the server marks executable (mirror of `isExecutableFile`). */
 const EXECUTABLE_EXTENSIONS = ['.sh', '.bash', '.zsh', '.ksh', '.command'];
@@ -87,6 +88,11 @@ export function isExecutableHint(fileName, content) {
  * @property {function(Object): Promise<Object>} create
  * @property {function(string, Object): Promise<Object>} update
  * @property {function(string): Promise<void>} remove
+ * @property {string} targetLabel - Label of the target select in the transfer dialog (e.g. `"Target project"`).
+ * @property {function(): Promise<Array<{ value: string, label: string, self?: boolean }>>} loadTargets -
+ *   The owners a file can be copied/moved to (same hierarchy level; the file's own owner flagged `self`).
+ * @property {function(string, { mode: string, targetId: string, directory: string, fileName: string }): Promise<Object>} transfer -
+ *   Copies/moves a file (by ID) to the target, already bound to the source owner.
  */
 
 /**
@@ -107,6 +113,14 @@ function projectScope(projectId) {
         create: (payload) => api.projects.customFiles.create(projectId, payload),
         update: (fileId, payload) => api.projects.customFiles.update(projectId, fileId, payload),
         remove: (fileId) => api.projects.customFiles.remove(projectId, fileId),
+        targetLabel: 'Target project',
+        loadTargets: async () => {
+            const projects = await api.projects.list();
+            return projects.map((p) => ({ value: p.Id || p.id, label: `${p.Name || p.name} (${p.Id || p.id})`, self: (p.Id || p.id) === projectId }));
+        },
+        transfer: (fileId, t) => api.projects.customFiles.transfer(projectId, fileId, {
+            mode: t.mode, targetProjectId: t.targetId, directory: t.directory, fileName: t.fileName,
+        }),
     };
 }
 
@@ -194,6 +208,7 @@ function buildFileTable(scope, files, openEditor, onRefresh) {
             ariaLabel: (file) => (file.listInAgents ? '' : 'Not listed'),
         },
         onEdit: openEditor,
+        onTransfer: (file) => openTransferDialog(scope, file, onRefresh),
         onDelete: async (file) => {
             // Lets a cancel/Escape rejection from showConfirm propagate unchanged — the
             // table's own catch just re-enables the Delete button, with no toast, matching
@@ -242,4 +257,33 @@ function buildEditorForm(scope, file, cb) {
         },
         onClose: cb.onClose,
     });
+}
+
+/**
+ * Opens the shared copy/move dialog for `file`; refreshes the list after a
+ * successful transfer and reports it with a toast. A failure to load the
+ * targets is reported with an error toast (no dialog).
+ *
+ * @param {CustomFilesScope} scope
+ * @param {ReturnType<typeof normaliseCustomFile>} file
+ * @param {function(): Promise<void>} onRefresh
+ * @returns {Promise<void>}
+ */
+async function openTransferDialog(scope, file, onRefresh) {
+    let targets;
+    try {
+        targets = await scope.loadTargets();
+    } catch (err) {
+        showToast(err.message || 'Failed to load the available targets.', 'error');
+        return;
+    }
+    const mode = await showCustomFileTransferDialog({
+        file,
+        targetLabel: scope.targetLabel,
+        targets,
+        transfer: (t) => scope.transfer(file.id, t),
+    });
+    if (mode === null) return;
+    showToast(`Custom file "${file.label}" ${mode === 'move' ? 'moved' : 'copied'}.`, 'success');
+    await onRefresh();
 }

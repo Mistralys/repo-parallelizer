@@ -908,6 +908,23 @@ td.mono {
     min-width: 560px;
 }
 
+/* Narrow viewports / high zoom: the fixed minimum width would overflow the
+   screen, and a tall form must scroll inside the overlay instead of clipping. */
+.modal--form {
+    max-height: calc(100vh - 32px);
+    overflow-y: auto;
+}
+
+@media (max-width: 640px) {
+    .modal-overlay {
+        padding: 16px;
+    }
+
+    .modal--form {
+        min-width: 0;
+    }
+}
+
 @keyframes fadeIn {
     from { opacity: 0; }
     to   { opacity: 1; }

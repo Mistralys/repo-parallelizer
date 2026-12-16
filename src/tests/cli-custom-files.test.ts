@@ -7,6 +7,7 @@ import { initializeStorage } from '../storage/json-storage.js';
 import { RepositoryManager } from '../models/repository/repository.manager.js';
 import { RepositoryFileManager } from '../models/repository/repository-file.manager.js';
 import { ProjectManager } from '../models/project/project.manager.js';
+import { WorkspaceManager } from '../models/workspace/workspace.manager.js';
 import { WorkspaceArtifactsOrchestrator } from '../orchestration/workspace-artifacts.js';
 import { RepositoryInfoSyncOrchestrator } from '../orchestration/repository-info-sync.js';
 import { resolveMainFolderPath } from '../orchestration/repository-main-folder.js';
@@ -25,6 +26,8 @@ const makeTempDir = createTempDirTracker('paralizer-cli-custom-files-test-');
 
 interface Harness {
     deps: CustomFilesCliDeps;
+    /** The real manager behind `deps.projectManager`, for test setup beyond the CLI's own surface. */
+    pm: ProjectManager;
     projectsFolder: string;
     stdout: () => string;
     stderr: () => string;
@@ -56,6 +59,7 @@ function makeHarness(stdin = ''): Harness {
     };
     return {
         deps,
+        pm: projectManager,
         projectsFolder: config.projectsFolder,
         stdout: () => out,
         stderr: () => err,
@@ -187,6 +191,8 @@ test('a sync failure after a successful save exits with the dedicated code', asy
     h.deps.artifacts = {
         regenerateProject: () => { throw new Error('disk full'); },
         removeCustomFileCopies: () => undefined,
+        regenerateWorkspace: () => undefined,
+        removeWorkspaceCustomFileCopy: () => undefined,
     };
     const code = await h.run('add', 'demo', '--file-name', 'a.txt', '--label', 'A', '--content', 'x');
     assert.strictEqual(code, EXIT_SYNC_FAILED);
@@ -366,4 +372,69 @@ test('show --json escapes C1 characters and parses back to the identical definit
 
 test('help documents the byte-exact/escape behaviour', () => {
     assert.match(CUSTOM_FILES_HELP, /control characters in the content are shown as escapes; redirected output is byte-exact/);
+});
+
+// ---------------------------------------------------------------------------
+// copy / move (same-level transfer, mirrors the REST transfer routes)
+// ---------------------------------------------------------------------------
+
+function addSecondProject(h: Harness): void {
+    h.pm.create('Other', ['repo'], undefined, 'other');
+    fs.mkdirSync(path.join(h.projectsFolder, 'other', 'STABLE'), { recursive: true });
+}
+
+test('copy to another project keeps the source and syncs the target workspace', async () => {
+    const h = makeHarness();
+    addSecondProject(h);
+    h.deps.projectManager.addCustomFile('demo', { Directory: 'scripts', FileName: 'a.sh', Label: 'A', Description: '', Content: '#!/bin/sh\n', ListInAgents: true });
+    assert.strictEqual(await h.run('copy', 'demo', 'scripts/a.sh', '--to', 'other'), EXIT_OK, h.stderr());
+    assert.match(h.stdout(), /Copied scripts\/a\.sh to project other/);
+    assert.strictEqual(h.deps.projectManager.listCustomFiles('demo').length, 1);
+    assert.strictEqual(h.deps.projectManager.listCustomFiles('other').length, 1);
+    assert.ok(fs.existsSync(path.join(h.projectsFolder, 'other', 'STABLE', 'scripts', 'a.sh')));
+});
+
+test('move to another project removes the source copies; --file-name renames in the target', async () => {
+    const h = makeHarness();
+    addSecondProject(h);
+    h.deps.projectManager.addCustomFile('demo', { Directory: '', FileName: 'a.txt', Label: 'A', Description: '', Content: 'x', ListInAgents: false });
+    await h.run('add', 'demo', '--file-name', 'b.txt', '--label', 'B', '--content', 'y');
+    assert.strictEqual(await h.run('move', 'demo', 'a.txt', '--to', 'other', '--file-name', 'moved.txt'), EXIT_OK, h.stderr());
+    assert.ok(!fs.existsSync(h.workspacePath('a.txt')));
+    assert.deepStrictEqual(h.deps.projectManager.listCustomFiles('other').map((f) => f.FileName), ['moved.txt']);
+    assert.ok(fs.existsSync(path.join(h.projectsFolder, 'other', 'STABLE', 'moved.txt')));
+});
+
+test('workspace files: list --workspace, copy and move between workspaces of one project', async () => {
+    const h = makeHarness();
+    new WorkspaceManager(h.pm).create('demo', 'DEV', 'Dev');
+    h.pm.addWorkspaceCustomFile('demo', 'STABLE', { Directory: '', FileName: 'm.txt', Label: 'Marker', Description: '', Content: 'm', ListInAgents: false });
+    assert.strictEqual(await h.run('list', 'demo'), EXIT_OK);
+    assert.match(h.stdout(), /No custom files/);
+
+    h.stdout();
+    assert.strictEqual(await h.run('copy', 'demo', 'm.txt', '--workspace', 'STABLE', '--to', 'DEV'), EXIT_OK, h.stderr());
+    assert.strictEqual(h.deps.projectManager.listWorkspaceCustomFiles('demo', 'DEV').length, 1);
+    assert.strictEqual(await h.run('move', 'demo', 'm.txt', '--workspace', 'STABLE', '--to', 'DEV', '--file-name', 'm2.txt'), EXIT_OK, h.stderr());
+    assert.deepStrictEqual(h.deps.projectManager.listWorkspaceCustomFiles('demo', 'STABLE'), []);
+    assert.deepStrictEqual(h.deps.projectManager.listWorkspaceCustomFiles('demo', 'DEV').map((f) => f.FileName).sort(), ['m.txt', 'm2.txt']);
+});
+
+test('copy/move usage and rule errors exit 1 and change nothing', async () => {
+    const h = makeHarness();
+    h.deps.projectManager.addCustomFile('demo', { Directory: '', FileName: 'a.txt', Label: 'A', Description: '', Content: 'x', ListInAgents: false });
+    assert.strictEqual(await h.run('copy', 'demo', 'a.txt'), EXIT_ERROR);
+    assert.match(h.stderr(), /requires --to/);
+    assert.strictEqual(await h.run('move', 'demo', 'a.txt', '--to', 'demo'), EXIT_ERROR);
+    assert.match(h.stderr(), /different target/);
+    assert.strictEqual(await h.run('copy', 'demo', 'a.txt', '--to', 'ghost'), EXIT_ERROR);
+    assert.strictEqual(await h.run('copy', 'demo', 'a.txt', '--to', 'demo'), EXIT_ERROR);
+    assert.match(h.stderr(), /already uses the path/);
+    assert.strictEqual(h.deps.projectManager.listCustomFiles('demo').length, 1);
+});
+
+test('help documents copy and move', () => {
+    assert.match(CUSTOM_FILES_HELP, /copy\s+<project-id> <file> --to <target>/);
+    assert.match(CUSTOM_FILES_HELP, /move\s+<project-id> <file> --to <target>/);
+    assert.match(CUSTOM_FILES_HELP, /--workspace <ID>/);
 });

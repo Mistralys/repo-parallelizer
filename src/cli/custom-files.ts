@@ -47,8 +47,12 @@ export interface CustomFilesCliDeps {
     projectManager: Pick<
         ProjectManager,
         'listCustomFiles' | 'addCustomFile' | 'updateCustomFile' | 'removeCustomFile'
+        | 'listWorkspaceCustomFiles' | 'transferCustomFile'
     >;
-    artifacts: Pick<WorkspaceArtifactsOrchestrator, 'regenerateProject' | 'removeCustomFileCopies'>;
+    artifacts: Pick<
+        WorkspaceArtifactsOrchestrator,
+        'regenerateProject' | 'removeCustomFileCopies' | 'regenerateWorkspace' | 'removeWorkspaceCustomFileCopy'
+    >;
     /** Reads all of standard input as UTF-8 text. */
     readStdin: () => Promise<string>;
     /** Writes to standard output (no newline is appended). */
@@ -74,6 +78,8 @@ Subcommands:
   add    <project-id>           Create a custom file
   update <project-id> <file>    Change a custom file; only the given options are changed
   delete <project-id> <file>    Delete a custom file and its copies in all workspaces
+  copy   <project-id> <file> --to <target>   Copy a file to another project (keeps the original)
+  move   <project-id> <file> --to <target>   Move a file to another project (removes the original)
   help                          Show this help
 
 <file> is the file's ID (a unique prefix of at least 4 characters is enough) or its
@@ -91,14 +97,26 @@ Options for add / update:
   --content <text>          Use the given text as content
   (add requires exactly one content source; update changes the content only when one is given)
 
+Options for copy / move:
+  --to <target>             Target project ID (with --workspace: target workspace ID)
+  --workspace <ID>          Work on the files of this workspace instead of the project's:
+                            the file is copied/moved to another workspace of the same project
+  --directory <dir>         New folder in the target (default: keep the source's)
+  --file-name <name>        New file name in the target (default: keep the source's)
+  (levels are never mixed: project files go to projects, workspace files to workspaces of
+   one project; a copy to the same owner needs a new --directory/--file-name; a move needs
+   a different owner)
+
 Options for list / show:
   --json                    Machine-readable output
+  --workspace <ID>          List/show the files of that workspace only (written into it only)
 
 Notes:
   - Every change is validated and then synced to all workspaces of the project.
     Workspace copies are overwritten on each sync: edit the definition with this
     command, never the copy inside a workspace.
   - Moving or renaming a file (update --directory / --file-name) removes the old copies.
+  - copy / move validate the target like add; a move removes the source's copies and syncs both sides.
   - Content is UTF-8 text, max 256 KB. Shell scripts become executable automatically.
   - Exit codes: 0 success, 1 error (nothing changed), 2 saved but workspace sync failed.
   - On a terminal, control characters in the content are shown as escapes; redirected output is byte-exact.
@@ -109,7 +127,9 @@ Examples:
   paralizer custom-files update my-project scripts/deploy.sh --content-file ./deploy.sh
   paralizer custom-files add my-project --directory scripts --file-name build.sh \\
       --label "Build script" --list-in-agents --content-file ./build.sh
-  paralizer custom-files delete my-project scripts/build.sh`;
+  paralizer custom-files delete my-project scripts/build.sh
+  paralizer custom-files copy my-project scripts/build.sh --to other-project
+  paralizer custom-files move my-project scripts/marker.txt --workspace DEV --to TEST`;
 
 /**
  * Runs one `custom-files` invocation.
@@ -140,6 +160,9 @@ export async function runCustomFilesCommand(args: string[], rawDeps: CustomFiles
                 return await handleUpdate(rest, deps);
             case 'delete':
                 return handleDelete(rest, deps);
+            case 'copy':
+            case 'move':
+                return handleTransfer(subcommand, rest, deps);
             default:
                 deps.err(`Unknown custom-files subcommand "${subcommand}". Run 'paralizer help' for usage.\n`);
                 return EXIT_ERROR;
@@ -173,10 +196,10 @@ export function createDefaultCustomFilesDeps(): CustomFilesCliDeps {
 // ---------------------------------------------------------------------------
 
 function handleList(args: string[], deps: SafeDeps): number {
-    const { values, positionals } = parseCommandArgs(args, { json: { type: 'boolean' } });
-    requirePositionals(positionals, 1, 'list <project-id> [--json]', 'custom-files');
+    const { values, positionals } = parseCommandArgs(args, { json: { type: 'boolean' }, workspace: { type: 'string' } });
+    requirePositionals(positionals, 1, 'list <project-id> [--workspace <ID>] [--json]', 'custom-files');
 
-    const files = deps.projectManager.listCustomFiles(positionals[0]);
+    const files = listFiles(deps, positionals[0], values.workspace);
     if (values.json === true) {
         deps.writeJson(files);
         return EXIT_OK;
@@ -198,15 +221,15 @@ function resolveCustomFile(files: readonly CustomFile[], ref: string): CustomFil
     return resolveFileReference(files, ref, {
         relativePath: customFileRelativePath,
         noun: 'custom file',
-        listHint: 'paralizer custom-files list <project-id>',
+        listHint: 'paralizer custom-files list <project-id> [--workspace <ID>]',
     });
 }
 
 function handleShow(args: string[], deps: SafeDeps): number {
-    const { values, positionals } = parseCommandArgs(args, { json: { type: 'boolean' } });
-    requirePositionals(positionals, 2, 'show <project-id> <file> [--json]', 'custom-files');
+    const { values, positionals } = parseCommandArgs(args, { json: { type: 'boolean' }, workspace: { type: 'string' } });
+    requirePositionals(positionals, 2, 'show <project-id> <file> [--workspace <ID>] [--json]', 'custom-files');
 
-    const file = resolveCustomFile(deps.projectManager.listCustomFiles(positionals[0]), positionals[1]);
+    const file = resolveCustomFile(listFiles(deps, positionals[0], values.workspace), positionals[1]);
     if (values.json === true) deps.writeJson(file);
     else deps.writeContent(file.Content);
     return EXIT_OK;
@@ -286,9 +309,74 @@ function handleDelete(args: string[], deps: SafeDeps): number {
     return report(deps, `Deleted ${customFileRelativePath(removed)} (id: ${removed.Id}).`, syncFailure);
 }
 
+/**
+ * `copy` / `move`: transfers a file to another owner of the same level via
+ * `ProjectManager.transferCustomFile` (the REST transfer routes' code path),
+ * then syncs like they do. Without `--workspace` the owners are projects
+ * (`--to` is a project ID); with it they are workspaces of `<project-id>`
+ * (`--to` is a workspace ID).
+ */
+function handleTransfer(mode: 'copy' | 'move', args: string[], deps: SafeDeps): number {
+    const { values, positionals } = parseCommandArgs(args, {
+        to: { type: 'string' },
+        workspace: { type: 'string' },
+        directory: { type: 'string' },
+        'file-name': { type: 'string' },
+    });
+    requirePositionals(
+        positionals, 2,
+        `${mode} <project-id> <file> --to <target> [--workspace <ID>] [--directory <dir>] [--file-name <name>]`,
+        'custom-files',
+    );
+    if (values.to === undefined || values.to.trim() === '') {
+        throw new UsageError(`${mode} requires --to <${values.workspace === undefined ? 'project-id' : 'workspace-id'}>.`);
+    }
+    const projectId = positionals[0];
+    const to = values.to.trim();
+    const workspaceId = values.workspace;
+
+    const file = resolveCustomFile(listFiles(deps, projectId, workspaceId), positionals[1]);
+    const overrides: { Directory?: string; FileName?: string } = {};
+    if (values.directory !== undefined) overrides.Directory = values.directory;
+    if (values['file-name'] !== undefined) overrides.FileName = values['file-name'];
+
+    const source = workspaceId === undefined
+        ? { kind: 'project', projectId } as const
+        : { kind: 'workspace', projectId, workspaceId } as const;
+    const target = workspaceId === undefined
+        ? { kind: 'project', projectId: to } as const
+        : { kind: 'workspace', projectId, workspaceId: to } as const;
+
+    const { created, removed } = deps.projectManager.transferCustomFile(source, file.Id, target, mode, overrides);
+
+    let syncFailure: string | undefined;
+    try {
+        if (workspaceId === undefined) {
+            if (removed) deps.artifacts.removeCustomFileCopies(projectId, removed);
+            deps.artifacts.regenerateProject(to);
+            if (to !== projectId) deps.artifacts.regenerateProject(projectId);
+        } else {
+            if (removed) deps.artifacts.removeWorkspaceCustomFileCopy(projectId, workspaceId, removed);
+            deps.artifacts.regenerateWorkspace(projectId, to);
+            if (to !== workspaceId) deps.artifacts.regenerateWorkspace(projectId, workspaceId);
+        }
+    } catch (err) {
+        syncFailure = err instanceof Error ? err.message : String(err);
+    }
+    const where = workspaceId === undefined ? `project ${to}` : `workspace ${to}`;
+    return report(deps, `${mode === 'move' ? 'Moved' : 'Copied'} ${customFileRelativePath(file)} to ${where} as ${describe(created)}.`, syncFailure);
+}
+
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+/** The project's custom files, or — with `--workspace` — that workspace's own files. */
+function listFiles(deps: SafeDeps, projectId: string, workspaceId: string | undefined): CustomFile[] {
+    return workspaceId === undefined
+        ? deps.projectManager.listCustomFiles(projectId)
+        : deps.projectManager.listWorkspaceCustomFiles(projectId, workspaceId);
+}
 
 /**
  * Syncs all workspaces after a mutation (mirrors the REST handlers).

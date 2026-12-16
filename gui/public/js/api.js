@@ -602,6 +602,22 @@ const projects = {
                 `/api/projects/${encodeURIComponent(projectId)}/custom-files/${encodeURIComponent(fileId)}`,
             );
         },
+
+        /**
+         * Copy or move a file to another project (a copy may target the same
+         * project with a different path). The server re-syncs the workspaces.
+         * @param {string} projectId - Source project.
+         * @param {string} fileId
+         * @param {{ mode: 'copy'|'move', targetProjectId: string, directory?: string, fileName?: string }} data
+         * @returns {Promise<Object>} The created custom file in the target.
+         */
+        transfer(projectId, fileId, data) {
+            return request(
+                'POST',
+                `/api/projects/${encodeURIComponent(projectId)}/custom-files/${encodeURIComponent(fileId)}/transfer`,
+                data,
+            );
+        },
     },
 
     /**
@@ -956,6 +972,19 @@ const workspaces = {
          */
         remove(projectId, wid, fileId) {
             return request('DELETE', `${workspaceCustomFilesUrl(projectId, wid)}/${encodeURIComponent(fileId)}`);
+        },
+
+        /**
+         * Copy or move a file to another workspace of the same project (a copy
+         * may target the same workspace with a different path).
+         * @param {string} projectId
+         * @param {string} wid - Source workspace.
+         * @param {string} fileId
+         * @param {{ mode: 'copy'|'move', targetWorkspaceId: string, directory?: string, fileName?: string }} data
+         * @returns {Promise<Object>} The created custom file in the target.
+         */
+        transfer(projectId, wid, fileId, data) {
+            return request('POST', `${workspaceCustomFilesUrl(projectId, wid)}/${encodeURIComponent(fileId)}/transfer`, data);
         },
     },
 };

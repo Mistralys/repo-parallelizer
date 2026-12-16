@@ -7,7 +7,7 @@ import type { StoreOrchestrator } from '../../orchestration/store-orchestrator.j
 import type { ErrorLogManager } from '../../error-log/error-log.manager.js';
 import { errorStatus, sendJson, sendError, readStringField, readObjectBody } from '../requestUtils.js';
 import type { ProjectData } from '../../models/project/project.types.js';
-import { readCustomFileBody } from '../custom-file-body.js';
+import { readCustomFileBody, readCustomFileTransferBody } from '../custom-file-body.js';
 
 // ---------------------------------------------------------------------------
 // Route registration
@@ -487,6 +487,40 @@ export function registerProjectRoutes(
             res.end('');
         } catch (err) {
             sendError(res, errorStatus(err, 404), err instanceof Error ? err.message : 'Custom file not found.');
+        }
+    });
+
+    // POST /api/projects/:id/custom-files/:fileId/transfer
+    //   Body `{ mode: 'copy'|'move', targetProjectId, directory?, fileName? }`.
+    //   Copies/moves the file to another project (a copy may target this
+    //   project with a different path). 201 with the created file. A move
+    //   removes the source's on-disk copies; both projects are re-synced.
+    router.post('/api/projects/:id/custom-files/:fileId/transfer', async (
+        req: IncomingMessage,
+        res: ServerResponse,
+        params: Record<string, string>,
+    ): Promise<void> => {
+        const projectId = params['id'];
+        if (resolveProject(res, projectId) === undefined) return;
+
+        const body = await readCustomFileTransferBody(req, res, 'targetProjectId');
+        if (body === undefined) return;
+
+        try {
+            const { created, removed } = projectManager.transferCustomFile(
+                { kind: 'project', projectId }, params['fileId'],
+                { kind: 'project', projectId: body.targetId }, body.mode, body.overrides,
+            );
+            try {
+                if (removed) workspaceArtifacts.removeCustomFileCopies(projectId, removed);
+                workspaceArtifacts.regenerateProject(body.targetId);
+                if (body.targetId !== projectId) workspaceArtifacts.regenerateProject(projectId);
+            } catch (err) {
+                logArtifactWarning('transfer-custom-file', projectId, undefined, err);
+            }
+            sendJson(res, 201, created);
+        } catch (err) {
+            sendError(res, errorStatus(err, 400), err instanceof Error ? err.message : 'Could not transfer custom file.');
         }
     });
 

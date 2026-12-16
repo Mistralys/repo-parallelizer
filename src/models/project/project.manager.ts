@@ -44,6 +44,14 @@ function assertProjectDescription(description: unknown): void {
     assertMaxLength(description, MAX_PROJECT_DESCRIPTION_LENGTH, 'Project description');
 }
 
+/** Owner of a custom file list: a project, or one workspace of a project. */
+export type CustomFileOwner =
+    | { kind: 'project'; projectId: string }
+    | { kind: 'workspace'; projectId: string; workspaceId: string };
+
+/** How {@link ProjectManager.transferCustomFile} treats the source. */
+export type CustomFileTransferMode = 'copy' | 'move';
+
 /**
  * Provides CRUD operations over the persisted projects of all project stores.
  *
@@ -771,6 +779,77 @@ export class ProjectManager {
         project.DateModified = now;
         this.saveProject(project);
         return removed;
+    }
+
+    // -------------------------------------------------------------------------
+    // Custom file transfer (copy / move between owners of the same level)
+    // -------------------------------------------------------------------------
+
+    /**
+     * Copies or moves a custom file to another owner of the *same level*
+     * (project to another project, workspace to another workspace of the same
+     * project). The target is validated exactly like an add, so path
+     * collisions, reserved names and limits are reported the same way. A copy
+     * gets a fresh `Id`; a move is "add to the target, then remove from the
+     * source", so a failure leaves the source untouched.
+     *
+     * Owner-agnostic on purpose: the source is just "a definition looked up on
+     * an owner", so another source kind (e.g. a file template) can feed the
+     * same target path later.
+     *
+     * @param overrides Optional new `Directory` / `FileName` for the target.
+     * @returns The created file and — for a move — the removed source, so the
+     *   caller can delete the source's on-disk copies.
+     * @throws {NotFoundError} If a project, workspace or the file does not exist.
+     * @throws {Error} If the levels differ, a move targets its own owner, or validation fails.
+     */
+    transferCustomFile(
+        source: CustomFileOwner,
+        fileId: string,
+        target: CustomFileOwner,
+        mode: CustomFileTransferMode,
+        overrides: { Directory?: string; FileName?: string } = {},
+    ): { created: CustomFile; removed?: CustomFile } {
+        if (mode !== 'copy' && mode !== 'move') {
+            throw new Error('Transfer mode must be "copy" or "move".');
+        }
+        if (source.kind !== target.kind) {
+            throw new Error('A custom file can only be transferred within its own level (project to project, workspace to workspace).');
+        }
+        if (source.kind === 'workspace' && target.kind === 'workspace' && source.projectId !== target.projectId) {
+            throw new Error('A workspace custom file can only be transferred to a workspace of the same project.');
+        }
+        const sameOwner = source.projectId === target.projectId
+            && (source.kind === 'project' || (target.kind === 'workspace' && source.workspaceId === target.workspaceId));
+        if (mode === 'move' && sameOwner) {
+            throw new Error('Choose a different target to move the file to — edit the file to change its path.');
+        }
+
+        const original = (source.kind === 'project'
+            ? this.listCustomFiles(source.projectId)
+            : this.listWorkspaceCustomFiles(source.projectId, source.workspaceId)
+        ).find((f) => f.Id === fileId);
+        if (!original) {
+            throw new NotFoundError(`Custom file "${fileId}" does not exist in the source.`);
+        }
+
+        const input: CustomFileInput = {
+            Directory: overrides.Directory ?? original.Directory,
+            FileName: overrides.FileName ?? original.FileName,
+            Label: original.Label,
+            Description: original.Description,
+            Content: original.Content,
+            ListInAgents: original.ListInAgents,
+        };
+        const created = target.kind === 'project'
+            ? this.addCustomFile(target.projectId, input)
+            : this.addWorkspaceCustomFile(target.projectId, target.workspaceId, input);
+        if (mode === 'copy') return { created };
+
+        const removed = source.kind === 'project'
+            ? this.removeCustomFile(source.projectId, fileId)
+            : this.removeWorkspaceCustomFile(source.projectId, source.workspaceId, fileId);
+        return { created, removed };
     }
 
     // -------------------------------------------------------------------------

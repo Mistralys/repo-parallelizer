@@ -12,7 +12,7 @@ import type { WorkspaceInfo } from '../../models/workspace/workspace.types.js';
 import { errorStatus, sendJson, sendError, readStringField, readObjectBody } from '../requestUtils.js';
 import { getWorkspaceFilePath } from '../../orchestration/vscode-workspace.js';
 import { checkWorkspaceHealth } from '../../orchestration/workspace-health.js';
-import { readCustomFileBody } from '../custom-file-body.js';
+import { readCustomFileBody, readCustomFileTransferBody } from '../custom-file-body.js';
 import { launchApplication, launchTerminal } from '../app-launcher.js';
 
 // ---------------------------------------------------------------------------
@@ -331,6 +331,41 @@ export function registerWorkspaceRoutes(
             res.end('');
         } catch (err) {
             sendError(res, errorStatus(err, 404), err instanceof Error ? err.message : 'Custom file not found.');
+        }
+    });
+
+    // POST /api/projects/:id/workspaces/:wid/custom-files/:fileId/transfer
+    //   Body `{ mode: 'copy'|'move', targetWorkspaceId, directory?, fileName? }`.
+    //   Copies/moves the file to another workspace of the same project (a copy
+    //   may target this workspace with a different path). 201 with the created
+    //   file. A move removes the source copy; both workspaces are regenerated.
+    router.post('/api/projects/:id/workspaces/:wid/custom-files/:fileId/transfer', async (
+        req: IncomingMessage,
+        res: ServerResponse,
+        params: Record<string, string>,
+    ): Promise<void> => {
+        const projectId = params['id'];
+        const workspaceId = params['wid'];
+        const body = await readCustomFileTransferBody(req, res, 'targetWorkspaceId');
+        if (body === undefined) return;
+
+        try {
+            const { created, removed } = projectManager.transferCustomFile(
+                { kind: 'workspace', projectId, workspaceId }, params['fileId'],
+                { kind: 'workspace', projectId, workspaceId: body.targetId }, body.mode, body.overrides,
+            );
+            if (removed) {
+                try {
+                    workspaceArtifactsOrchestrator.removeWorkspaceCustomFileCopy(projectId, workspaceId, removed);
+                } catch (err) {
+                    logArtifactWarning('transfer-workspace-custom-file', projectId, workspaceId, err);
+                }
+            }
+            regenerateBestEffort('transfer-workspace-custom-file', projectId, body.targetId);
+            if (body.targetId !== workspaceId) regenerateBestEffort('transfer-workspace-custom-file', projectId, workspaceId);
+            sendJson(res, 201, created);
+        } catch (err) {
+            sendError(res, errorStatus(err, 400), err instanceof Error ? err.message : 'Could not transfer custom file.');
         }
     });
 

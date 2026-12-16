@@ -275,7 +275,7 @@ Commands:
   serve   Start the GUI server directly
   setup   Run the setup wizard
   docs    Generate CTX documentation
-  custom-files  Manage a project's custom files (list, show, add, update, delete)
+  custom-files  Manage a project's custom files (list, show, add, update, delete, copy, move)
   directives    Manage agent directives (list, add, update, delete)
   repo-files    Manage a repository's files (list, show, add, update, delete)
   repo-roles    Manage per-project repository roles (list, set, clear)
