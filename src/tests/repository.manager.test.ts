@@ -672,3 +672,66 @@ test('update() preserves InfoSync when the url is also changed', () => {
     assert.strictEqual(updated.Url, 'https://github.com/user/repo2.git');
     assert.deepStrictEqual(updated.InfoSync, { Enabled: true });
 });
+
+// ─── updateRemote ────────────────────────────────────────────────────────────
+
+test('updateRemote() sets Url and CredentialId together', () => {
+    const manager = makeManager(makeTempDir());
+    manager.add({ url: 'https://github.com/user/repo.git' });
+
+    const updated = manager.updateRemote('repo', { url: 'git@git.example.test:user/repo.git', credentialId: 'ssh1' });
+
+    assert.strictEqual(updated.Url, 'git@git.example.test:user/repo.git');
+    assert.strictEqual(updated.CredentialId, 'ssh1');
+    assert.deepStrictEqual(manager.getById('repo'), updated);
+});
+
+test('updateRemote() clears CredentialId with null', () => {
+    const manager = makeManager(makeTempDir());
+    manager.add({ url: 'https://github.com/user/repo.git' });
+    manager.updateCredential('repo', 'tok1');
+
+    const updated = manager.updateRemote('repo', { url: 'https://github.com/user/repo.git', credentialId: null });
+
+    assert.ok(!('CredentialId' in updated));
+});
+
+test('updateRemote() strips embedded credentials from the URL', () => {
+    const manager = makeManager(makeTempDir());
+    manager.add({ url: 'https://github.com/user/repo.git' });
+
+    const updated = manager.updateRemote('repo', { url: 'https://secret@github.com/user/other.git', credentialId: null });
+
+    assert.strictEqual(updated.Url, 'https://github.com/user/other.git');
+    assert.strictEqual(updated.credentialsStripped, true);
+    assert.ok(!fs.readFileSync(path.join(manager['filePath']), 'utf-8').includes('secret'));
+});
+
+test('updateRemote() rejects a URL owned by another repository and leaves the store untouched', () => {
+    const manager = makeManager(makeTempDir());
+    manager.add({ url: 'https://github.com/user/one.git' });
+    manager.add({ url: 'https://github.com/user/two.git' });
+
+    assert.throws(
+        () => manager.updateRemote('two', { url: 'https://github.com/user/one.git', credentialId: 'tok1' }),
+        /already exists \(ID: "one"\)/,
+    );
+    assert.strictEqual(manager.getById('two')!.Url, 'https://github.com/user/two.git');
+    assert.strictEqual(manager.getById('two')!.CredentialId, undefined);
+});
+
+test('updateRemote() accepts the repository\'s own URL', () => {
+    const manager = makeManager(makeTempDir());
+    manager.add({ url: 'https://github.com/user/repo.git' });
+    const updated = manager.updateRemote('repo', { url: 'https://github.com/user/repo.git', credentialId: 'tok1' });
+    assert.strictEqual(updated.CredentialId, 'tok1');
+});
+
+test('updateRemote() throws NotFoundError for an unknown ID', () => {
+    const manager = makeManager(makeTempDir());
+    assert.throws(
+        () => manager.updateRemote('ghost', { url: 'https://github.com/user/x.git', credentialId: null }),
+        (err: unknown) => err instanceof NotFoundError &&
+            err.message === 'Cannot update remote: repository with ID "ghost" does not exist.',
+    );
+});

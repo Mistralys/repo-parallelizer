@@ -6,6 +6,7 @@ import { getCurrentBranch, getDefaultBranch, switchBranch, branchExists } from '
 import { getRemoteUrl, remoteUrlsMatch, countAheadBehind } from '../git/git-remote.js';
 import { getPathStatus } from '../git/git-commit.js';
 import { stripEmbeddedCredentials } from '../git/git-credentials.js';
+import type { GitRemoteAccess } from './remote-auth.js';
 import { isLexicallyContained, resolveRootRealPath, escapesRootViaRealpath } from '../utils/path-guard.js';
 import { infoFolderPathspec, REPOSITORY_INFO_FOLDER_NAME } from './repository-info.js';
 import { CLONE_TIMEOUT_MS } from './orchestration.types.js';
@@ -369,11 +370,12 @@ function removeIfExists(destination: string): void {
  *
  * @param config  Supplies `storageFolder` (via {@link resolveMainFolderPath}).
  * @param repo    The repository whose managed main folder is being created.
- * @param authUrl The git-ready remote URL (with credential injected when
- *                required — see `resolveRemoteAuth()` in `remote-auth.ts`),
- *                set as `origin`'s URL so later lazy blob fetches succeed
- *                without re-authenticating. Consumed immediately; never
- *                itself returned or logged by this function.
+ * @param access  The resolved remote access (see `resolveRemoteAccess()` in
+ *                `remote-auth.ts`): `url` is the git-ready remote URL (token
+ *                injected for HTTPS), set as `origin`'s URL so later lazy blob
+ *                fetches succeed without re-authenticating; `env` is passed to
+ *                the clone (e.g. SSH `BatchMode`). Consumed immediately; the
+ *                URL is never itself returned or logged by this function.
  * @throws {MainFolderGitError} On any git failure other than an unresolvable
  *   default branch (e.g. an unreachable or rejected remote).
  * @throws {MainFolderPreconditionError} When the remote has no commits, its
@@ -384,7 +386,7 @@ function removeIfExists(destination: string): void {
 export async function createManagedClone(
     config: Pick<AppConfig, 'storageFolder'>,
     repo: Repository,
-    authUrl: string,
+    access: GitRemoteAccess,
 ): Promise<CreateManagedCloneResult> {
     const destination = guardedManagedFolderDestination(config, repo.Id, true);
     if (destination === null) {
@@ -399,10 +401,11 @@ export async function createManagedClone(
         );
     }
 
-    const cloneResult = await cloneRepository(authUrl, destination, {
+    const cloneResult = await cloneRepository(access.url, destination, {
         filter: 'blob:none',
         noCheckout: true,
         timeoutMs: CLONE_TIMEOUT_MS,
+        env: access.env,
     });
 
     if (cloneResult.exitCode !== 0) {

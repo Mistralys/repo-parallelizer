@@ -11,7 +11,6 @@ import {
     clearScreen,
 } from './terminal-ui.js';
 import { runSetup } from './setup.js';
-import { generateDocs } from './docs.js';
 import { startServer, stopServer } from '../server/index.js';
 import { loadConfig } from '../config/config.js';
 import { getToolRoot } from '../utils/paths.js';
@@ -72,11 +71,10 @@ export async function showMenu(): Promise<void> {
         printOption('S', 'Setup — Run the setup wizard');
         printOption('C', 'Check install — Update dependencies and rebuild if stale')
         printOption('G', 'Launch GUI — Start server and open browser');
-        printOption('D', 'Generate Docs — Run CTX Generator');
         printOption('Q', 'Quit');
         console.log();
 
-        const key = await waitForKey(['s', 'c', 'g', 'd', 'q']);
+        const key = await waitForKey(['s', 'c', 'g', 'q']);
 
         switch (key) {
             case 's':
@@ -97,10 +95,6 @@ export async function showMenu(): Promise<void> {
                 await launchGui();
                 break; // Reached only if launchGui() returned early (config/start error).
 
-            case 'd':
-                await generateDocs();
-                await pressAnyKeyToContinue();
-                break;
 
             case 'q':
                 return;

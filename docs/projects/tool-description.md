@@ -190,7 +190,6 @@ The workspace files have a straightforward structure:
 - Git Interface: CLI (Git is available on all systems)
 - CLI Interface: node's `child_process.spawn` with `shell:false` (guranteed cross-platform)
 - Storage: JSON files
-- Documentation: CTX Generator for agent context documentation generation (https://github.com/context-hub/generator), available on the machine through `ctx generate`.
 
 
 ## The GUI 
@@ -316,7 +315,6 @@ This happens so rarely that it is not allowed. Instead, the user should delete t
 A CLI menu is used for first-time setup automation and general maintenance:
 
 - Setup script
-- Documentation generation (via CTX generator)
 - Launch the GUI
 
 The menu should be easy to run, e.g. `menu.sh` + `menu.cmd`.

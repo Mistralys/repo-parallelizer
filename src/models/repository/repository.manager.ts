@@ -263,6 +263,52 @@ export class RepositoryManager {
     }
 
     /**
+     * Atomically replaces the remote location of a repository: its `Url` and
+     * its pinned `CredentialId` change together in one mutation, so the two can
+     * never be observed out of step.
+     *
+     * The URL is trimmed and embedded credentials are stripped before storage
+     * (as in `add()`/`update()`); the duplicate-URL check runs inside the same
+     * mutation and excludes the repository itself.
+     *
+     * @param id     The repository ID.
+     * @param remote `url`: the new remote URL. `credentialId`: the credential to
+     *               pin, or `null` to clear the association.
+     *
+     * @returns The updated `Repository` (flagged `credentialsStripped` when the URL carried credentials).
+     *
+     * @throws {NotFoundError} If no repository with the given ID exists.
+     * @throws {Error} If the cleaned URL duplicates another repository's URL.
+     */
+    updateRemote(id: string, remote: { url: string; credentialId: string | null }): Repository {
+        let credentialsWereStripped = false;
+
+        const updated = this.mutate(id, 'update remote', (existing, store) => {
+            let cleanUrl = remote.url.trim();
+            if (hasEmbeddedCredentials(cleanUrl)) {
+                cleanUrl = stripEmbeddedCredentials(cleanUrl);
+                credentialsWereStripped = true;
+            }
+
+            const duplicateUrl = store.Repositories.find((r) => r.Id !== id && r.Url === cleanUrl);
+            if (duplicateUrl) {
+                throw new Error(
+                    `A repository with URL "${redactUrl(cleanUrl)}" already exists (ID: "${duplicateUrl.Id}").`
+                );
+            }
+
+            const { CredentialId: _removed, ...rest } = existing;
+            const next: Repository = { ...(rest as Repository), Url: cleanUrl };
+            if (remote.credentialId !== null) {
+                next.CredentialId = remote.credentialId;
+            }
+            return next;
+        });
+
+        return credentialsWereStripped ? { ...updated, credentialsStripped: true } : updated;
+    }
+
+    /**
      * Removes the repository with the given ID from the store.
      *
      * @throws {Error} If no repository with the given ID exists.

@@ -13,6 +13,7 @@ import {
     listBranches,
     switchBranch,
 } from '../git/git-branch.js';
+import { setupConfigurableFakeGit } from './test-helpers.js';
 
 // ─── Fixture setup ────────────────────────────────────────────────────────────
 
@@ -281,4 +282,55 @@ test('branchExists returns false for a branchName starting with "--" without inv
 test('branchExists returns false for a branchName starting with a single "-"', async () => {
     const exists = await branchExists(primaryClonePath, '-x');
     assert.strictEqual(exists, false);
+});
+
+// ─── fetchRemote() — non-interactive SSH env ─────────────────────────────────
+
+const SSH_REMOTE_LINE = 'remote.origin.url git@gitlab.example.com:g/r.git\n';
+
+async function fetchEnvLine(configAnswer: { stdout?: string; exitCode?: number }): Promise<string> {
+    const dir = fs.mkdtempSync(path.join(tmpDir, 'fake-git-fetch-'));
+    const { envFile } = setupConfigurableFakeGit(dir, { commands: { config: configAnswer, fetch: {} } });
+    const origPath = process.env.PATH ?? '';
+    const origSsh = process.env.GIT_SSH_COMMAND;
+    delete process.env.GIT_SSH_COMMAND;
+    process.env.PATH = `${dir}:${origPath}`;
+    try {
+        await fetchRemote(tmpDir, 'origin');
+    } finally {
+        process.env.PATH = origPath;
+        if (origSsh !== undefined) process.env.GIT_SSH_COMMAND = origSsh;
+    }
+    const line = fs.readFileSync(envFile, 'utf8').split('\n').find((l) => l.startsWith('fetch '));
+    assert.ok(line !== undefined, 'expected a fetch invocation');
+    return line;
+}
+
+test('fetchRemote runs with the BatchMode env for an SSH origin', async () => {
+    assert.equal(await fetchEnvLine({ stdout: SSH_REMOTE_LINE }), 'fetch GIT_SSH_COMMAND=ssh -o BatchMode=yes');
+});
+
+test('fetchRemote runs without the BatchMode env for an HTTPS origin', async () => {
+    assert.equal(
+        await fetchEnvLine({ stdout: 'remote.origin.url https://gitlab.example.com/g/r.git\n' }),
+        'fetch GIT_SSH_COMMAND=',
+    );
+});
+
+test('fetchRemote runs without the BatchMode env for an SSH origin with core.sshcommand', async () => {
+    assert.equal(
+        await fetchEnvLine({ stdout: `${SSH_REMOTE_LINE}core.sshcommand ssh -i /k\n` }),
+        'fetch GIT_SSH_COMMAND=',
+    );
+});
+
+test('fetchRemote runs without the BatchMode env when the lookup fails', async () => {
+    assert.equal(await fetchEnvLine({ exitCode: 128 }), 'fetch GIT_SSH_COMMAND=');
+});
+
+test('fetchRemote still succeeds against a file:// remote', async () => {
+    const dest = nextCloneDest();
+    execSync(`git clone "file://${originRepoPath}" "${dest}"`, { stdio: 'ignore' });
+    const result = await fetchRemote(dest, 'origin');
+    assert.strictEqual(result.exitCode, 0, result.stderr);
 });

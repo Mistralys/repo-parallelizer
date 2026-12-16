@@ -279,3 +279,68 @@ test('AC5: setBusy(false) re-enables Escape and backdrop click', () => {
     dispatchKeydown(document, 'Escape');
     assert.equal(cancelCount, 1);
 });
+
+// ---------------------------------------------------------------------------
+// Tab trap re-queries focusables after content replacement (WP-011)
+// ---------------------------------------------------------------------------
+
+test('Tab trap: after content is replaced post-mount(), Tab and Shift+Tab wrap between the new first and last focusables', () => {
+    const { shell, firstBtn, lastBtn } = buildShell();
+    activeShell = shell;
+    shell.mount();
+
+    firstBtn.remove();
+    lastBtn.remove();
+
+    const newFirst = document.createElement('button');
+    newFirst.type = 'button';
+    const newMiddle = document.createElement('button');
+    newMiddle.type = 'button';
+    const newLast = document.createElement('button');
+    newLast.type = 'button';
+    shell.modal.append(newFirst, newMiddle, newLast);
+
+    newLast.focus();
+    dispatchKeydown(document, 'Tab');
+    assert.equal(document.activeElement, newFirst);
+
+    dispatchKeydown(document, 'Tab', { shiftKey: true });
+    assert.equal(document.activeElement, newLast);
+});
+
+test('Tab trap: aria-disabled buttons stay in the cycle, :disabled ones do not', () => {
+    const { shell, firstBtn, lastBtn } = buildShell();
+    activeShell = shell;
+
+    lastBtn.setAttribute('aria-disabled', 'true');
+    const disabledBtn = document.createElement('button');
+    disabledBtn.type = 'button';
+    disabledBtn.disabled = true;
+    shell.modal.appendChild(disabledBtn);
+
+    shell.mount();
+
+    lastBtn.focus();
+    dispatchKeydown(document, 'Tab');
+    assert.equal(document.activeElement, firstBtn);
+
+    firstBtn.focus();
+    dispatchKeydown(document, 'Tab', { shiftKey: true });
+    assert.equal(document.activeElement, lastBtn);
+});
+
+test('Tab trap: Escape stays ignored while busy even after content replacement', () => {
+    let cancelled = 0;
+    const { shell, firstBtn } = buildShell({ onCancel: () => { cancelled += 1; } });
+    activeShell = shell;
+    shell.mount();
+
+    firstBtn.remove();
+    const extra = document.createElement('button');
+    extra.type = 'button';
+    shell.modal.appendChild(extra);
+
+    shell.setBusy(true);
+    dispatchKeydown(document, 'Escape');
+    assert.equal(cancelled, 0);
+});

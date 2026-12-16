@@ -1,9 +1,16 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Router } from '../router.js';
-import type { AppConfig, GitCredentialEntry } from '../../config/config.types.js';
+import type { AppConfig, GitCredentialEntry, GitCredentialKind } from '../../config/config.types.js';
 import type { PollingManager } from '../pollingManager.js';
 import type { ErrorLogManager } from '../../error-log/error-log.manager.js';
 import { saveConfigField } from '../../config/config.js';
+import {
+    credentialToPublic,
+    CREDENTIAL_KINDS,
+    GIT_CREDENTIAL_KINDS,
+    isGitCredentialKind,
+    type PublicCredentialEntry,
+} from '../../config/credential-kinds.js';
 import { sendJson, sendError, readObjectBody } from '../requestUtils.js';
 import { toKebabCase } from '../../utils/slug.js';
 
@@ -18,21 +25,11 @@ import {
     MAX_CREDENTIAL_ID_LENGTH,
     MAX_CREDENTIAL_LABEL_LENGTH,
     MAX_CREDENTIAL_HOST_LENGTH,
-    MAX_CREDENTIAL_TOKEN_LENGTH,
 } from '../../config/config.constants.js';
 
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
-
-/**
- * Masks a credential token for display in API responses.
- * Shows the last 4 characters of the token prefixed with `****`.
- * Tokens shorter than 4 characters are fully masked as `****`.
- */
-function maskToken(token: string): string {
-    return token.length < 4 ? '****' : '****' + token.slice(-4);
-}
 
 /**
  * Extracts and lowercases the scheme from a URL string (the part before the
@@ -62,9 +59,43 @@ function isValidFiniteInteger(value: unknown): value is number {
  */
 function buildMaskedCredentials(
     credentials: GitCredentialEntry[] | undefined,
-): GitCredentialEntry[] {
+): PublicCredentialEntry[] {
     if (!credentials) return [];
-    return credentials.map((entry) => ({ ...entry, token: maskToken(entry.token) }));
+    return credentials.map((entry) => credentialToPublic(entry));
+}
+
+/**
+ * Builds the raw kind-specific field object handed to `parseFields()`.
+ *
+ * Per field: a value present in the request body wins; `null` clears the field;
+ * an omitted field (or, for `token`, an empty string) retains the value of the
+ * existing entry when it has one.
+ */
+function buildRawKindFields(
+    body: Record<string, unknown>,
+    existing: GitCredentialEntry | undefined,
+): Record<string, unknown> {
+    const existingFields = (existing ?? {}) as unknown as Record<string, unknown>;
+    const raw: Record<string, unknown> = {};
+    for (const field of ['token', 'sshUser', 'sshPort']) {
+        let value = body[field];
+        if (field === 'token' && typeof value === 'string' && value.trim() === '' && existingFields[field] !== undefined) {
+            value = undefined;
+        }
+        if (value === undefined) value = existingFields[field];
+        if (value !== undefined && value !== null) raw[field] = value;
+    }
+    return raw;
+}
+
+/**
+ * Converts a `parseFields()` error (`Configuration error: credential.token must ...`)
+ * into an API message naming the field (`Invalid field "token": must ...`).
+ */
+function toFieldErrorMessage(err: unknown): string {
+    const message = err instanceof Error ? err.message : String(err);
+    const match = /^Configuration error: credential\.(\w+) (.*)$/.exec(message);
+    return match ? `Invalid field "${match[1]}": ${match[2]}` : message;
 }
 
 /**
@@ -132,8 +163,11 @@ export interface ConfigRoutesOptions {
  *
  * `GET` returns a `GitCredentialEntry[]` array with tokens masked (`****` + last 4 chars).
  *
- * `PUT` request body: `{ id?: string, label: string, host?: string, token?: string }`.
- * When `id` is omitted (create): `host` and `token` are required; an ID is
+ * `PUT` request body: `{ id?: string, kind?: 'token' | 'ssh', label: string, host?: string, token?: string, sshUser?: string, sshPort?: number }`.
+ * `kind` defaults to `token` on create and to the existing kind on update; changing the kind of an
+ * existing entry is rejected (400). Kind fields are validated by the kind's `parseFields()`.
+ * Omitted kind fields retain their stored value on update; `null` clears `sshUser`/`sshPort`.
+ * When `id` is omitted (create): `host` is required, plus `token` for the `token` kind; an ID is
  * auto-generated from `label` as a kebab-case string with a numeric suffix
  * (-2, -3, …) appended on collision.
  * When `id` matches an existing entry (update): `host` and `token` are optional;
@@ -195,16 +229,17 @@ export function registerConfigRoutes(options: ConfigRoutesOptions): void {
     // ------------------------------------------------------------------
     // PUT /api/config/credentials — add or update a single entry
     //
-    // Request body: { id?: string, label: string, host?: string, token?: string }
+    // Request body: { id?: string, kind?: 'token'|'ssh', label: string, host?: string,
+    //                 token?: string, sshUser?: string, sshPort?: number }
     //
-    // - When `id` is omitted (create path): `host` and `token` are required.
+    // - When `id` is omitted (create path): `host` is required, plus `token` for the `token` kind.
     //   Auto-generates a kebab-case ID from `label`, appending a numeric suffix
     //   (-2, -3, …) if needed to avoid collisions.
     // - When `id` is provided and matches an existing entry (update path):
     //   `host` and `token` are optional — omitting them retains the existing
     //   values. Only `label` is always required.
     // - When `id` is provided and does NOT match any existing entry: treated as
-    //   a create with an explicit ID; `host` and `token` are required.
+    //   a create with an explicit ID; `host` is required, plus `token` for the `token` kind.
     //
     // Returns 400 when the resulting ID would collide with an existing entry
     // that is NOT the one being updated (duplicate-ID rejection).
@@ -217,11 +252,11 @@ export function registerConfigRoutes(options: ConfigRoutesOptions): void {
         const body = await readObjectBody(req, res);
         if (body === undefined) return;
 
-        const { id, label, host, token } = body as {
+        const { id, label, host, kind } = body as {
             id?: unknown;
             label?: unknown;
             host?: unknown;
-            token?: unknown;
+            kind?: unknown;
         };
 
         // Validate label — always required.
@@ -238,8 +273,8 @@ export function registerConfigRoutes(options: ConfigRoutesOptions): void {
 
         const existingCredentials: GitCredentialEntry[] = appConfig.gitCredentials ?? [];
 
-        // Resolve the existing entry early — needed to determine whether host/token
-        // may be omitted (update path) or are required (create path).
+        // Resolve the existing entry early — it determines which fields may be
+        // omitted (update path) and which kind applies.
         let resolvedExistingIndex = -1;
         let resolvedExistingEntry: GitCredentialEntry | undefined;
         if (typeof id === 'string' && id.trim() !== '') {
@@ -251,6 +286,18 @@ export function registerConfigRoutes(options: ConfigRoutesOptions): void {
         }
         const isUpdatePath = resolvedExistingEntry !== undefined;
 
+        // Resolve the credential kind: defaults to the existing entry's kind on
+        // update, and to `token` on create. A kind change is rejected.
+        if (kind !== undefined && !isGitCredentialKind(kind)) {
+            sendError(res, 400, `Invalid field "kind": must be one of ${GIT_CREDENTIAL_KINDS.join(', ')}.`);
+            return;
+        }
+        if (resolvedExistingEntry !== undefined && kind !== undefined && kind !== resolvedExistingEntry.kind) {
+            sendError(res, 400, 'Invalid field "kind": the kind of an existing credential cannot be changed.');
+            return;
+        }
+        const resolvedKind: GitCredentialKind = resolvedExistingEntry?.kind ?? kind ?? 'token';
+
         // Validate host: required for create, optional for update (retains existing value).
         if (!isUpdatePath && (typeof host !== 'string' || host.trim() === '')) {
             sendError(res, 400, 'Missing or invalid field "host": must be a non-empty string.');
@@ -259,12 +306,6 @@ export function registerConfigRoutes(options: ConfigRoutesOptions): void {
         // Reject unsafe host values when host is explicitly provided.
         if (typeof host === 'string' && host.trim() !== '' && /[/\\\0\s]/.test(host)) {
             sendError(res, 400, 'Invalid field "host": must not contain /, \\, null bytes, or whitespace.');
-            return;
-        }
-
-        // Validate token: required for create, optional for update (retains existing value).
-        if (!isUpdatePath && (typeof token !== 'string' || token.trim() === '')) {
-            sendError(res, 400, 'Missing or invalid field "token": must be a non-empty string.');
             return;
         }
 
@@ -281,8 +322,16 @@ export function registerConfigRoutes(options: ConfigRoutesOptions): void {
             sendError(res, 400, `"host" exceeds maximum length of ${MAX_CREDENTIAL_HOST_LENGTH} characters.`);
             return;
         }
-        if (typeof token === 'string' && token.trim().length > MAX_CREDENTIAL_TOKEN_LENGTH) {
-            sendError(res, 400, `"token" exceeds maximum length of ${MAX_CREDENTIAL_TOKEN_LENGTH} characters.`);
+
+        // Kind-specific fields: omitted fields retain the existing entry's value on
+        // update; `null` clears an optional field. Validation is delegated to the
+        // kind's parseFields().
+        const rawFields = buildRawKindFields(body, resolvedExistingEntry);
+        let kindFields: Omit<GitCredentialEntry, 'id' | 'label' | 'host'>;
+        try {
+            kindFields = CREDENTIAL_KINDS[resolvedKind].parseFields(rawFields, 'credential');
+        } catch (err) {
+            sendError(res, 400, toFieldErrorMessage(err));
             return;
         }
 
@@ -293,9 +342,6 @@ export function registerConfigRoutes(options: ConfigRoutesOptions): void {
         const cleanHost = (typeof host === 'string' && host.trim() !== '')
             ? host.trim().toLowerCase()
             : resolvedExistingEntry!.host;
-        const cleanToken = (typeof token === 'string' && token.trim() !== '')
-            ? token.trim()
-            : resolvedExistingEntry!.token;
 
         let savedEntry: GitCredentialEntry;
         let auditOperation: string;
@@ -303,16 +349,14 @@ export function registerConfigRoutes(options: ConfigRoutesOptions): void {
         if (id !== undefined) {
             // --- Upsert path: id is explicitly provided ---
             const cleanId = (id as string).trim();
+            savedEntry = { ...kindFields, id: cleanId, label: cleanLabel, host: cleanHost } as GitCredentialEntry;
 
             if (resolvedExistingIndex === -1) {
                 // New entry with an explicit ID — no existing entry matches, so create.
-                // host and token were validated as required above (isUpdatePath === false).
-                savedEntry = { id: cleanId, label: cleanLabel, host: cleanHost, token: cleanToken };
                 appConfig.gitCredentials = [...existingCredentials, savedEntry];
                 auditOperation = 'create-credential';
             } else {
                 // Replace the existing entry at the same position.
-                savedEntry = { id: cleanId, label: cleanLabel, host: cleanHost, token: cleanToken };
                 const updated = [...existingCredentials];
                 updated[resolvedExistingIndex] = savedEntry;
                 appConfig.gitCredentials = updated;
@@ -322,7 +366,7 @@ export function registerConfigRoutes(options: ConfigRoutesOptions): void {
             // --- Create path: no id provided — auto-generate from label ---
             const existingIds = new Set(existingCredentials.map((e) => e.id));
             const newId = generateUniqueId(cleanLabel, existingIds);
-            savedEntry = { id: newId, label: cleanLabel, host: cleanHost, token: cleanToken };
+            savedEntry = { ...kindFields, id: newId, label: cleanLabel, host: cleanHost } as GitCredentialEntry;
             appConfig.gitCredentials = [...existingCredentials, savedEntry];
             auditOperation = 'create-credential';
         }
@@ -336,7 +380,7 @@ export function registerConfigRoutes(options: ConfigRoutesOptions): void {
             Source: 'credential-audit',
             Operation: auditOperation,
             Context: {},
-            Message: `Credential "${savedEntry.id}" (label: "${savedEntry.label}", host: "${savedEntry.host}") was ${auditOperation === 'create-credential' ? 'created' : 'updated'}.`,
+            Message: `Credential "${savedEntry.id}" (kind: ${savedEntry.kind}, label: "${savedEntry.label}", host: "${savedEntry.host}") was ${auditOperation === 'create-credential' ? 'created' : 'updated'}.`,
         });
 
         sendJson(res, 200, buildMaskedCredentials(appConfig.gitCredentials));
@@ -381,7 +425,7 @@ export function registerConfigRoutes(options: ConfigRoutesOptions): void {
             Source: 'credential-audit',
             Operation: 'delete-credential',
             Context: {},
-            Message: `Credential "${deletedEntry.id}" (label: "${deletedEntry.label}", host: "${deletedEntry.host}") was deleted.`,
+            Message: `Credential "${deletedEntry.id}" (kind: ${deletedEntry.kind}, label: "${deletedEntry.label}", host: "${deletedEntry.host}") was deleted.`,
         });
 
         sendJson(res, 200, buildMaskedCredentials(appConfig.gitCredentials));

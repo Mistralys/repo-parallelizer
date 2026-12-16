@@ -15,6 +15,13 @@ Written by the manifest curator and reviewer only; no other agent edits this fil
 
 ## History
 
+### 2026-12-16 · Update · Curator v3.4.0
+
+**Scope:** Narrow change pass (retirement of CTX generation and the `paralizer docs` command); not a full reconcile. Documents touched: manifest `README.md`, new `project-folder-structure.md`, `api-surface.md`, `constraints.md`.
+**Commit:** not under version control
+**Changes:** Replaced the index link to the CTX-generated `.context/project-folder-structure.md` with a manifest-owned `project-folder-structure.md` (curated top-level map, user-approved, plus a module map carrying the module roles and `relatedModules` dependencies formerly held in the `moduleMetaData` of each `module-context.yaml`). `api-surface.md` — removed the Documentation Generator section (`generateDocs`, `isCtxAvailable`) and the "Generate Docs" menu entry and dispatch row. `constraints.md` — dropped the `src/cli/docs.ts` mention from the terminal-safe writers rule. Historical entries below still mention CTX and are left as written.
+**Notes:** Changed-code intersection, reverted-decision search and generated-artefact checks skipped (no Git repository). The Adjacent Document Check was limited to routing: AGENTS.md links must move to `project-folder-structure.md` (anchors: "Top-Level Map", "Module Map").
+
 ### 2026-09-09 · Update · Manifest Curator v3.4.0
 
 **Scope:** All six manifest section documents (`tech-stack.md`, `constraints.md`, `data-flows.md`, `api-surface.md`, `rest-api.md`, `gui-frontend.md`), the manifest index (`README.md`), and the out-of-manifest `AGENTS.md` (dispatched to AGENTS.md Curator v2.1.0).

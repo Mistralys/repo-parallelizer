@@ -2,7 +2,7 @@
  * Workspace Detail View — Repo Parallelizer GUI.
  *
  * Renders the full detail page for a single workspace inside a project:
- *   - Workspace header: ID, description, breadcrumb link back to the project.
+ *   - Workspace header: ID, description, full breadcrumb (Projects / project / workspace).
  *   - Repository status table: one row per repository, showing current branch,
  *     a color-coded Git status badge, an error/loading indicator for repos
  *     with no status data yet, and an Actions column containing an "Open"
@@ -88,6 +88,7 @@ import { clearElement } from '../utils/dom.js';
 import { buildWorkspaceDirectivesSection } from './workspace-directives.js';
 import { buildWorkspaceCustomFilesSection } from './workspace-custom-files.js';
 import { buildTabs } from '../components/tabs.js';
+import { buildBreadcrumb } from '../components/breadcrumb.js';
 
 // ---------------------------------------------------------------------------
 // Router reference — injected from app.js via setRouter()
@@ -588,23 +589,12 @@ function buildHeaderSection(projectId, workspace, isStable, onSetupSuccess) {
     const wrapper = document.createElement('div');
     wrapper.className = 'workspace-detail-header';
 
-    // Breadcrumb
-    const breadcrumb = document.createElement('nav');
-    breadcrumb.className = 'breadcrumb back-link text-muted';
-    breadcrumb.setAttribute('aria-label', 'Breadcrumb');
-
-    const projectLink = document.createElement('a');
-    projectLink.href      = `#/projects/${encodeURIComponent(projectId)}`;
-    projectLink.textContent = `← ${projectId}`;
-    projectLink.className = 'breadcrumb-link';
-    if (_router) {
-        projectLink.addEventListener('click', (e) => {
-            e.preventDefault();
-            _router.navigate(`#/projects/${encodeURIComponent(projectId)}`);
-        });
-    }
-    breadcrumb.appendChild(projectLink);
-    wrapper.appendChild(breadcrumb);
+    // Breadcrumb: Projects / {project} / {workspace}
+    wrapper.appendChild(buildBreadcrumb([
+        { label: 'Projects', href: '#/' },
+        { label: projectId, href: `#/projects/${encodeURIComponent(projectId)}` },
+        { label: workspace.id },
+    ], _router));
 
     // Title row: workspace ID
     const titleRow = document.createElement('div');

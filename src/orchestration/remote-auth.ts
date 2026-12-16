@@ -1,72 +1,113 @@
-import { resolveCredential, injectCredentialToken, extractHost } from '../git/git-credentials.js';
+import { resolveCredential, injectCredentialToken } from '../git/git-credentials.js';
+import { resolveSshBatchEnv } from '../git/git-ssh.js';
+import { parseRemoteUrl } from '../git/remote-url.js';
 import type { GitCredentialEntry } from '../config/config.types.js';
 import type { Repository } from '../models/repository/repository.types.js';
 
 /**
- * Result of {@link resolveRemoteAuth}.
+ * How a git call reaches a remote: the git-ready `url` plus the extra process
+ * environment (`env`) the call must run with (e.g. `GIT_SSH_COMMAND`).
  *
- * - `ok: true`  — a git-ready `url` was produced (an authenticated HTTPS URL when
- *   a credential was resolved, the plain repository URL for SSH or an
- *   unauthenticated HTTPS host).
- * - `ok: false` — an HTTPS URL requires a credential and none resolved; `host`
- *   and `message` describe the failure for logging/display.
- *
- * **SECURITY — do not persist or propagate `url`:** The `url` field on the
- * success variant may contain an embedded credential token (see
- * {@link injectCredentialToken}). It must be consumed immediately by the git
- * call that needs it (e.g. `git clone`, `git remote set-url`) and must never be
- * stored on disk, logged, returned across an API/HTTP boundary, or otherwise
- * retained beyond the single git invocation it was resolved for.
+ * **SECURITY — do not persist or propagate `url`:** For HTTPS + token
+ * credentials `url` embeds the token (see `injectCredentialToken()`). It must
+ * be consumed immediately by the git call that needs it (`git clone`,
+ * `git remote set-url`) and must never be stored on disk (other than as a
+ * clone's `origin`), logged, or returned across an API/HTTP boundary.
  */
-export type RemoteAuthResolution =
-    | { ok: true; url: string; credential: GitCredentialEntry | null }
+export interface GitRemoteAccess {
+    url: string;
+    env: Record<string, string>;
+}
+
+/**
+ * Result of {@link resolveRemoteAccess}.
+ *
+ * - `ok: true`  — the `url` and `env` to use (a {@link GitRemoteAccess}, so the
+ *   resolution can be passed to access consumers as-is), plus the resolved
+ *   `credential` (`null` when none applies, e.g. an SSH URL without an `ssh`
+ *   credential or a public HTTPS host handled elsewhere).
+ * - `ok: false` — access cannot be established; `host` and `message` describe
+ *   the failure for logging/display. The message never contains a token.
+ */
+export type RemoteAccessResolution =
+    | ({ ok: true; credential: GitCredentialEntry | null } & GitRemoteAccess)
     | { ok: false; host: string; message: string };
 
 /**
- * Resolves the git-ready remote URL (with credential injected, when required)
- * for a repository, following the same resolve/inject/explain sequence
- * previously duplicated in `WorkspaceOrchestrator.createWorkspace()` and
- * `RepositoryOrchestrator.addRepositoryToProject()`.
+ * Resolves how to reach a repository's remote: the git-ready URL (token
+ * injected for HTTPS) and the environment for the git call.
  *
- * Behavior (identical to the former inline block):
- * 1. Resolve a matching credential via {@link resolveCredential}.
- * 2. SSH URLs (and other non-HTTPS URLs) never require a credential —
- *    `extractHost()` returns `null` for them, so they resolve successfully
- *    with `credential: null` and the original URL unchanged.
- * 3. An HTTPS URL with no resolvable credential fails with a descriptive
- *    message identifying the required host, rather than letting an
- *    unauthenticated clone fail with an unhelpful git error.
- * 4. An HTTPS URL with a resolved credential has the token injected via
- *    {@link injectCredentialToken}.
+ * Behavior:
+ * 1. Resolve the credential via {@link resolveCredential} (transport-aware).
+ * 2. A `host` or `transport` mismatch for an explicit credential fails with a
+ *    message naming both the repository URL side and the credential side.
+ * 3. SSH URLs (SCP-style and `ssh://`) never require a credential: the plain
+ *    URL is returned with the non-interactive `BatchMode` env from
+ *    `resolveSshBatchEnv()` (with `opts.repoPath` the config of that clone is
+ *    consulted, otherwise only the global config).
+ * 4. An HTTPS URL without a resolvable credential fails with a descriptive
+ *    message identifying the required host.
+ * 5. An HTTPS URL with a `token` credential gets the token injected; env is empty.
+ * 6. Other URLs (`file`, local paths) pass through unchanged with empty env.
  *
- * @param repo        The repository whose remote URL should be resolved.
+ * **Extension point:** a future per-credential SSH key path (Deferred Items #1
+ * of the git-host-migration plan) belongs here: this function would add
+ * `GIT_SSH_COMMAND -i <key>` to `env` for an `ssh` credential. Callers consume
+ * only the returned {@link GitRemoteAccess}, so they need no change.
+ *
+ * @param repo        The repository whose remote access should be resolved.
  * @param credentials The full array of configured credential entries.
- * @returns A {@link RemoteAuthResolution} describing the git-ready URL, or the
- *   failure host/message when no credential resolves for an HTTPS host.
+ * @param opts        `repoPath`: an existing clone to read ssh config from.
  */
-export function resolveRemoteAuth(
+export async function resolveRemoteAccess(
     repo: Repository,
     credentials: GitCredentialEntry[],
-): RemoteAuthResolution {
-    const credential = resolveCredential(repo.Url, credentials, repo.CredentialId);
-    const host = extractHost(repo.Url);
+    opts: { repoPath?: string } = {},
+): Promise<RemoteAccessResolution> {
+    const parsed = parseRemoteUrl(repo.Url);
+    const host = parsed?.host ?? '';
+    const resolution = resolveCredential(repo.Url, credentials, repo.CredentialId);
 
-    // When no credential resolves for an HTTPS URL, report a descriptive
-    // error rather than attempting an unauthenticated clone that would
-    // likely fail with an unhelpful git error message.
-    if (credential === null && host !== null) {
+    if (resolution !== null && 'mismatch' in resolution) {
+        const { credential, reason } = resolution.mismatch;
+        const urlSide = `${parsed?.transport === 'ssh' ? 'SSH' : 'HTTPS'} host '${host}'`;
+        const credSide = `${credential.kind === 'ssh' ? 'SSH' : 'token (HTTPS)'} credential '${credential.label}' for host '${credential.host}'`;
+        const hint = reason === 'transport'
+            ? 'A token credential serves HTTPS URLs and an SSH credential serves SSH URLs.'
+            : 'The credential must belong to the repository\'s host.';
         return {
             ok: false,
             host,
             message:
-                `Repository '${repo.Name}' requires a credential for host '${host}'. ` +
-                `Please select a credential in the repository settings.`,
+                `Repository '${repo.Name}' uses ${urlSide}, which does not match its ${credSide}. ` +
+                `${hint} Please select a matching credential in the repository settings.`,
         };
     }
 
-    const url = credential !== null
-        ? injectCredentialToken(repo.Url, credential.token)
-        : repo.Url;
+    const credential = resolution === null ? null : resolution.credential;
 
-    return { ok: true, url, credential };
+    if (parsed !== null && parsed.transport === 'ssh') {
+        const env = await resolveSshBatchEnv(repo.Url, opts);
+        return { ok: true, url: repo.Url, env, credential };
+    }
+
+    if (parsed !== null && parsed.transport === 'https') {
+        if (credential === null || credential.kind !== 'token') {
+            return {
+                ok: false,
+                host,
+                message:
+                    `Repository '${repo.Name}' requires a credential for host '${host}'. ` +
+                    `Please select a credential in the repository settings.`,
+            };
+        }
+        return {
+            ok: true,
+            url: injectCredentialToken(repo.Url, credential.token),
+            env: {},
+            credential,
+        };
+    }
+
+    return { ok: true, url: repo.Url, env: {}, credential };
 }

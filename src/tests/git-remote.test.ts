@@ -13,8 +13,10 @@ import {
     countAheadBehind,
     changedPathsBetween,
     remoteUrlsMatch,
+    probeRemote,
+    classifyRemoteProbeFailure,
 } from '../git/git-remote.js';
-import { setupFakeGit } from './test-helpers.js';
+import { setupConfigurableFakeGit, setupFakeGit } from './test-helpers.js';
 
 // ─── Fixture setup ────────────────────────────────────────────────────────────
 
@@ -173,6 +175,33 @@ test('pushHead() actually pushes a new commit to a real origin', async () => {
     assert.equal(originLog, 'pushed commit');
 });
 
+// ─── env pass-through ─────────────────────────────────────────────────────────
+
+async function envLineFor(subcommand: string, run: () => Promise<unknown>): Promise<string> {
+    const dir = fs.mkdtempSync(path.join(tmpDir, 'fake-git-env-'));
+    const { envFile } = setupConfigurableFakeGit(dir, { commands: { [subcommand]: {} } });
+    const origPath = process.env.PATH ?? '';
+    process.env.PATH = `${dir}:${origPath}`;
+    try {
+        await run();
+    } finally {
+        process.env.PATH = origPath;
+    }
+    return fs.readFileSync(envFile, 'utf8').trim();
+}
+
+test('fetchBranch() passes options.env through to git', async () => {
+    const line = await envLineFor('fetch', () =>
+        fetchBranch(clonePath, 'main', { env: { GIT_SSH_COMMAND: 'ssh -o BatchMode=yes' } }));
+    assert.equal(line, 'fetch GIT_SSH_COMMAND=ssh -o BatchMode=yes');
+});
+
+test('pushHead() passes options.env through to git', async () => {
+    const line = await envLineFor('push', () =>
+        pushHead(clonePath, 'main', { timeoutMs: 5000, env: { GIT_SSH_COMMAND: 'ssh -o BatchMode=yes' } }));
+    assert.equal(line, 'push GIT_SSH_COMMAND=ssh -o BatchMode=yes');
+});
+
 // ─── mergeFastForward() / countAheadBehind() / changedPathsBetween() ─────────
 
 test('mergeFastForward() fast-forwards after a fetch', async () => {
@@ -315,4 +344,95 @@ test('remoteUrlsMatch() matches SCP-style SSH URLs differing only by hostname ca
         remoteUrlsMatch('git@GitHub.com:org/repo.git', 'git@github.com:org/repo.git'),
         true,
     );
+});
+
+// ─── classifyRemoteProbeFailure() ───────────────────────────────────────────────
+
+const CLASSIFY_SAMPLES: Array<[string, string, string]> = [
+    ['Host key verification failed.', 'host-key-unknown', 'unknown host key'],
+    ['@@@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @@@\nHost key verification failed.', 'host-key-changed', 'changed host key'],
+    ['git@host: Permission denied (publickey).', 'permission-denied', 'ssh permission denied'],
+    ["remote: HTTP Basic: Access denied\nfatal: Authentication failed for 'https://host/org/repo.git/'", 'permission-denied', 'https auth failure'],
+    ['ssh: Could not resolve hostname nohost: Name or service not known', 'unreachable', 'dns failure'],
+    ['ERROR: Repository not found.', 'not-found', 'repository not found'],
+    ["fatal: 'x' does not appear to be a git repository", 'not-found', 'not a git repository'],
+    ['git process was aborted after 50ms timeout', 'timeout', 'timeout'],
+    ['something completely different', 'other', 'unrecognised'],
+];
+
+for (const [stderr, category, label] of CLASSIFY_SAMPLES) {
+    test(`classifyRemoteProbeFailure() maps ${label} to "${category}" with a hint`, () => {
+        const result = classifyRemoteProbeFailure(stderr, 'git.example.com');
+        assert.equal(result.category, category);
+        assert.ok(result.hint.length > 0);
+    });
+}
+
+test('classifyRemoteProbeFailure() hints for host-key-unknown and permission-denied name "ssh -T git@{host}"', () => {
+    for (const stderr of ['Host key verification failed.', 'Permission denied (publickey).']) {
+        const { hint } = classifyRemoteProbeFailure(stderr, 'git.example.com');
+        assert.ok(hint.includes('ssh -T git@git.example.com'), hint);
+    }
+});
+
+// ─── probeRemote() ───────────────────────────────────────────────────────────────
+
+test('probeRemote() succeeds against a real file:// bare repository', async () => {
+    const bare = path.join(tmpDir, 'probe-bare.git');
+    execSync(`git clone --bare "${originRepoPath}" "${bare}"`, { cwd: tmpDir });
+    const result = await probeRemote(`file://${bare}`);
+    assert.equal(result.ok, true, result.stderr);
+    assert.equal(result.failure, undefined);
+});
+
+test('probeRemote() classifies a missing local repository as a failure', async () => {
+    const result = await probeRemote(`file://${path.join(tmpDir, 'no-such-repo.git')}`);
+    assert.equal(result.ok, false);
+    assert.ok(result.failure !== undefined && result.failure.hint.length > 0);
+});
+
+test('probeRemote() rejects a disallowed URL without spawning git', async () => {
+    const dir = fs.mkdtempSync(path.join(tmpDir, 'fake-git-probe-'));
+    const { argsFile } = setupConfigurableFakeGit(dir, { commands: { 'ls-remote': {} } });
+    const origPath = process.env.PATH ?? '';
+    process.env.PATH = `${dir}:${origPath}`;
+    try {
+        const result = await probeRemote('ext::sh -c touch% /tmp/pwned');
+        assert.equal(result.ok, false);
+        assert.equal(result.failure?.category, 'other');
+    } finally {
+        process.env.PATH = origPath;
+    }
+    assert.ok(!fs.existsSync(argsFile) || fs.readFileSync(argsFile, 'utf8') === '', 'git must not have been spawned');
+});
+
+test('probeRemote() returns category "timeout" when git hangs past timeoutMs', async () => {
+    const dir = fs.mkdtempSync(path.join(tmpDir, 'fake-git-timeout-'));
+    setupConfigurableFakeGit(dir, { commands: { 'ls-remote': { sleepSeconds: 5 } } });
+    const origPath = process.env.PATH ?? '';
+    process.env.PATH = `${dir}:${origPath}`;
+    try {
+        const result = await probeRemote('ssh://git@example.invalid/org/repo.git', { timeoutMs: 200 });
+        assert.equal(result.ok, false);
+        assert.equal(result.failure?.category, 'timeout');
+    } finally {
+        process.env.PATH = origPath;
+    }
+});
+
+test('probeRemote() passes the caller env through to git and uses ls-remote --heads', async () => {
+    const dir = fs.mkdtempSync(path.join(tmpDir, 'fake-git-probe-env-'));
+    const { envFile, argsFile } = setupConfigurableFakeGit(dir, { commands: { 'ls-remote': {} } });
+    const origPath = process.env.PATH ?? '';
+    process.env.PATH = `${dir}:${origPath}`;
+    try {
+        const result = await probeRemote('ssh://git@example.invalid/org/repo.git', {
+            env: { GIT_SSH_COMMAND: 'ssh -o BatchMode=yes' },
+        });
+        assert.equal(result.ok, true);
+    } finally {
+        process.env.PATH = origPath;
+    }
+    assert.equal(fs.readFileSync(envFile, 'utf8').trim(), 'ls-remote GIT_SSH_COMMAND=ssh -o BatchMode=yes');
+    assert.ok(fs.readFileSync(argsFile, 'utf8').includes('ls-remote --heads -- ssh://git@example.invalid/org/repo.git'));
 });

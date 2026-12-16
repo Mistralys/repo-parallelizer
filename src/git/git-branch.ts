@@ -1,5 +1,6 @@
 import { runGit, runGitOrThrow } from './git-cli.js';
-import type { BranchInfo, GitResult } from './git.types.js';
+import { resolveRepoSshBatchEnv } from './git-ssh.js';
+import type { BranchInfo, GitResult, RunGitOptions } from './git.types.js';
 
 /**
  * Lists all branches in a repository, including remote-tracking branches.
@@ -183,15 +184,23 @@ export async function branchExists(
  * resolves for all normal outcomes including non-zero exit codes; the caller
  * inspects `GitResult.exitCode`.
  *
+ * Applies the non-interactive SSH rule from `git-ssh.ts`: for an SSH remote
+ * with no user-set ssh command, the fetch runs with `BatchMode=yes` so it
+ * fails fast instead of prompting.
+ *
  * @param repoPath - Absolute path to the local repository.
  * @param remote   - Optional remote name (e.g. "origin").
  */
-export function fetchRemote(repoPath: string, remote?: string, timeoutMs?: number): Promise<GitResult> {
+export async function fetchRemote(repoPath: string, remote?: string, timeoutMs?: number): Promise<GitResult> {
     // The remote argument is either a trusted name (e.g. "origin") supplied by
     // internal callers or omitted entirely — it is intentionally not validated
     // against a denylist because all currently known callers pass a literal
     // constant.  Wild-card or user-supplied remotes should be validated before
     // reaching this function.
     const args = remote ? ['fetch', remote] : ['fetch'];
-    return runGit(args, repoPath, timeoutMs !== undefined ? { timeoutMs } : undefined);
+    const runOptions: RunGitOptions = {};
+    if (timeoutMs !== undefined) runOptions.timeoutMs = timeoutMs;
+    const env = await resolveRepoSshBatchEnv(repoPath, remote ?? 'origin');
+    if (Object.keys(env).length > 0) runOptions.env = env;
+    return runGit(args, repoPath, Object.keys(runOptions).length > 0 ? runOptions : undefined);
 }

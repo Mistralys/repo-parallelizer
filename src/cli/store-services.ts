@@ -5,7 +5,7 @@
  * - **Core layer** ({@link createCoreServices}): config, managers, the store
  *   registry, the artefact orchestrator and the error log. Used by every
  *   group (`custom-files`, `directives`, `repo-files`, `repo-roles`,
- *   `storage`, `regenerate`).
+ *   `storage`, `regenerate`, `remotes`).
  * - **Store layer** ({@link createStoreServices}): the core graph plus the two
  *   store orchestrators. Used by `storage` and `regenerate` only.
  *
@@ -27,6 +27,8 @@ import { ProjectManager } from '../models/project/project.manager.js';
 import { StoreRegistry } from '../models/store/store-registry.js';
 import { WorkspaceArtifactsOrchestrator } from '../orchestration/workspace-artifacts.js';
 import { RepositoryInfoSyncOrchestrator } from '../orchestration/repository-info-sync.js';
+import { RemoteRepointOrchestrator } from '../orchestration/remote-repoint.js';
+import { CredentialSwitchOrchestrator } from '../orchestration/credential-switch.js';
 import { StoreOrchestrator } from '../orchestration/store-orchestrator.js';
 import { StoreMaterializeOrchestrator } from '../orchestration/store-materialize-orchestrator.js';
 import { getConfigPath } from '../utils/paths.js';
@@ -41,6 +43,8 @@ export interface CoreServices {
     errorLogManager: ErrorLogManager;
     repositoryInfoSync: RepositoryInfoSyncOrchestrator;
     artifacts: WorkspaceArtifactsOrchestrator;
+    remoteRepoint: RemoteRepointOrchestrator;
+    credentialSwitch: CredentialSwitchOrchestrator;
 }
 
 /** The collaborators built by {@link createStoreServices}: the core graph plus the store orchestrators. */
@@ -69,6 +73,12 @@ export function createCoreServices(): CoreServices {
     const artifacts = new WorkspaceArtifactsOrchestrator(
         config, projectManager, repositoryManager, repositoryInfoSync, errorLogManager, repositoryFileManager,
     );
+    const remoteRepoint = new RemoteRepointOrchestrator(
+        config, projectManager, repositoryManager, repositoryInfoSync, errorLogManager,
+    );
+    const credentialSwitch = new CredentialSwitchOrchestrator(
+        config, repositoryManager, artifacts, remoteRepoint, errorLogManager,
+    );
     return {
         config,
         repositoryManager,
@@ -78,6 +88,8 @@ export function createCoreServices(): CoreServices {
         errorLogManager,
         repositoryInfoSync,
         artifacts,
+        remoteRepoint,
+        credentialSwitch,
     };
 }
 

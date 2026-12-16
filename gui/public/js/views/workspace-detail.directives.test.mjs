@@ -79,6 +79,7 @@ test('uses the workspace endpoints, not the project ones', async () => {
 
     const section = container.querySelector('.workspace-directives-section');
     assert.equal(section.querySelectorAll('.directive-item').length, 1);
+    assert.ok(calls.some((c) => c.op === 'project-list'));
 
     section.querySelector('.directive-add-btn').click();
     section.querySelector('textarea').value = 'Only here.';
@@ -86,7 +87,7 @@ test('uses the workspace endpoints, not the project ones', async () => {
     await flush();
 
     assert.ok(calls.some((c) => c.op === 'create' && c.pid === 'my-project' && c.wid === 'DEV' && c.text === 'Only here.'));
-    assert.ok(!calls.some((c) => c.op.startsWith('project-')));
+    assert.ok(!calls.some((c) => c.op === 'project-create'));
     assert.equal(section.querySelectorAll('.directive-item').length, 2);
 });
 
@@ -95,4 +96,38 @@ test('a failed load is reported inline', async () => {
     renderWorkspaceDetail(container, { id: 'my-project', wid: 'DEV' });
     await flush();
     assert.equal(container.querySelector('.workspace-directives-section [role="alert"]').textContent, 'boom');
+});
+
+test('shows project directives read-only above the editor', async () => {
+    api.workspaces.directives.list = async () => [{ Id: 'w1', Text: 'Workspace rule.' }];
+    api.projects.directives.list = async () => [{ Id: 'p1', Text: 'Project rule A.' }, { Id: 'p2', Text: 'Project rule B.' }];
+    renderWorkspaceDetail(container, { id: 'my-project', wid: 'DEV' });
+    await flush();
+
+    const section = container.querySelector('.workspace-directives-section');
+    const block = section.querySelector('.project-directives-readonly');
+    assert.ok(block);
+    assert.deepEqual(
+        [...block.querySelectorAll('.project-directive-item .directive-text')].map((e) => e.textContent),
+        ['Project rule A.', 'Project rule B.'],
+    );
+    assert.equal(block.querySelectorAll('button, textarea, input').length, 0);
+    assert.equal(block.querySelector('a').getAttribute('href'), '#/projects/my-project');
+    assert.ok(block.compareDocumentPosition(section.querySelector('.directive-list-editor')) & window.Node.DOCUMENT_POSITION_FOLLOWING);
+    assert.equal(section.querySelectorAll('.directive-item').length, 1);
+});
+
+test('project directives: empty state and isolated load failure', async () => {
+    api.workspaces.directives.list = async () => [];
+    api.projects.directives.list = async () => [];
+    renderWorkspaceDetail(container, { id: 'my-project', wid: 'DEV' });
+    await flush();
+    assert.match(container.querySelector('.project-directives-readonly').textContent, /No project directives\./);
+
+    api.projects.directives.list = async () => { throw new Error('nope'); };
+    renderWorkspaceDetail(container, { id: 'my-project', wid: 'DEV' });
+    await flush();
+    const section = container.querySelector('.workspace-directives-section');
+    assert.match(section.querySelector('.project-directives-readonly [role="alert"]').textContent, /nope/);
+    assert.ok(section.querySelector('.directive-add-btn'), 'editor still usable');
 });

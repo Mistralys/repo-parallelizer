@@ -281,6 +281,73 @@ const repositories = {
     },
 
     /**
+     * List the repository's local clones and the state of each `origin`.
+     *
+     * @param {string} id - Repository ID.
+     * @returns {Promise<{ clones: Array<Object>, skippedStores: string[] }>}
+     */
+    remotes(id) {
+        return request('GET', `/api/repositories/${encodeURIComponent(id)}/remotes`);
+    },
+
+    /**
+     * Re-point clone `origin` remotes to the registered URL.
+     *
+     * With `target` only that clone is re-pointed (returns a single
+     * clone result); without it every clone is (returns `{ clones, skippedStores, probe? }`).
+     *
+     * @param {string} id - Repository ID.
+     * @param {{ target?: Object, verify?: boolean }} [options]
+     * @returns {Promise<Object>}
+     */
+    repoint(id, { target, verify } = {}) {
+        const body = {};
+        if (target !== undefined) body.target = target;
+        if (verify !== undefined) body.verify = verify;
+        return request('POST', `/api/repositories/${encodeURIComponent(id)}/repoint`, body);
+    },
+
+    /**
+     * Switch a repository's credential and URL, rewriting the registry and every clone.
+     *
+     * @param {string} id - Repository ID.
+     * @param {{ credentialId: string, url: string }} data
+     * @returns {Promise<{ repository: Object, clones: Array<Object>, skippedStores: string[] }>}
+     */
+    switchCredential(id, { credentialId, url }) {
+        return request('POST', `/api/repositories/${encodeURIComponent(id)}/switch-credential`, {
+            credentialId,
+            url,
+        });
+    },
+
+    /**
+     * Probe a remote with `git ls-remote`. Pass `{ url, credentialId? }` or `{ repositoryId }`.
+     * A failed probe resolves normally with `ok: false`.
+     *
+     * @param {{ url?: string, credentialId?: string, repositoryId?: string }} data
+     * @returns {Promise<{ ok: boolean, category?: string, hint?: string, message: string }>}
+     */
+    connectionTest(data) {
+        return request('POST', '/api/repositories/connection-test', data);
+    },
+
+    /**
+     * Dry-run a credential switch for several repositories.
+     *
+     * @namespace api.repositories.credentialSwitch
+     */
+    credentialSwitch: {
+        /**
+         * @param {{ repositoryIds: string[], credentialId: string, pathRewrite?: { from: string, to: string } }} data
+         * @returns {Promise<{ rows: Array<Object> }>}
+         */
+        preview(data) {
+            return request('POST', '/api/repositories/credential-switch/preview', data);
+        },
+    },
+
+    /**
      * Per-repository `.workspace/info.json` sync endpoints.
      *
      * @namespace api.repositories.infoSync
@@ -1130,6 +1197,18 @@ const errorLog = {
 };
 
 /**
+ * @typedef {Object} GitCredential
+ * @property {string} id
+ * @property {'token'|'ssh'} [kind] - Missing on legacy entries; treat as `token`.
+ * @property {string} label
+ * @property {string} host
+ * @property {string} [token]       - Masked token (token kind only).
+ * @property {string} [maskedToken] - Legacy alias for the masked token.
+ * @property {string} [sshUser]     - ssh kind only.
+ * @property {number} [sshPort]     - ssh kind only.
+ */
+
+/**
  * Config / credentials endpoints.
  *
  * @namespace api.config
@@ -1137,9 +1216,9 @@ const errorLog = {
 const config = {
     credentials: {
         /**
-         * List all configured git credentials with masked tokens.
+         * List all configured git credentials (tokens masked; ssh credentials carry no secret).
          *
-         * @returns {Promise<Array<{ id: string, label: string, host: string, maskedToken: string }>>}
+         * @returns {Promise<Array<GitCredential>>}
          */
         list() {
             return request('GET', '/api/config/credentials');
@@ -1148,8 +1227,10 @@ const config = {
         /**
          * Add a new credential (no `id` in the request body).
          *
-         * @param {{ label: string, host: string, token: string }} data
-         * @returns {Promise<Array<{ id: string, label: string, host: string, maskedToken: string }>>} Updated credentials list.
+         * @param {{ kind: 'token', label: string, host: string, token: string }
+         *   | { kind: 'ssh', label: string, host: string, sshUser?: string, sshPort?: number }} data
+         *   `kind` selects the credential type; send only that kind's fields.
+         * @returns {Promise<Array<GitCredential>>} Updated credentials list.
          */
         add(data) {
             return request('PUT', '/api/config/credentials', data);
@@ -1159,10 +1240,13 @@ const config = {
          * Update an existing credential by ID.
          *
          * @param {string} id   - The credential ID to update.
-         * @param {{ label: string, host?: string, token?: string }} data - Fields to update.
+         * @param {{ kind?: 'token'|'ssh', label: string, host?: string, token?: string,
+         *   sshUser?: string|null, sshPort?: number|null }} data - Fields to update.
+         *   `kind` must match the existing credential (a kind change is rejected).
          *   Omit `host` to keep the existing host unchanged.
-         *   Omit `token` (or leave it as an empty string) to keep the existing token unchanged.
-         * @returns {Promise<Array<{ id: string, label: string, host: string, maskedToken: string }>>} Updated credentials list.
+         *   Omit `token` to keep the existing token unchanged.
+         *   For ssh, `null` clears `sshUser` / `sshPort`; omitting keeps the value.
+         * @returns {Promise<Array<GitCredential>>} Updated credentials list.
          */
         update(id, data) {
             return request('PUT', '/api/config/credentials', { id, ...data });

@@ -945,7 +945,7 @@ test('addRepositoryToProject passes token-injected URL to cloneRepository when c
 
     const config = makeTestConfig(base);
     // Only HTTPS URLs are processed — provide a single credential for auto-selection.
-    config.gitCredentials = [{ id: 'cred-ro-inj', label: 'Test Credential', host: 'private.example', token: 'ghp_testtoken' }];
+    config.gitCredentials = [{ kind: 'token', id: 'cred-ro-inj', label: 'Test Credential', host: 'private.example', token: 'ghp_testtoken' }];
     initializeStorage(config);
 
     const repoManager    = new RepositoryManager(config);
@@ -1016,8 +1016,8 @@ test('addRepositoryToProject returns credential-missing error when multiple cred
     const config = makeTestConfig(base);
     // Two credentials for the same host — resolution is ambiguous without an explicit CredentialId.
     config.gitCredentials = [
-        { id: 'cred-ro-amb-1', label: 'Account A', host: 'private.example', token: 'token-a' },
-        { id: 'cred-ro-amb-2', label: 'Account B', host: 'private.example', token: 'token-b' },
+        { kind: 'token', id: 'cred-ro-amb-1', label: 'Account A', host: 'private.example', token: 'token-a' },
+        { kind: 'token', id: 'cred-ro-amb-2', label: 'Account B', host: 'private.example', token: 'token-b' },
     ];
     initializeStorage(config);
 
@@ -1053,7 +1053,7 @@ test('addRepositoryToProject passes SSH URL unchanged to cloneRepository when gi
 
     const config = makeTestConfig(base);
     // Configure credentials for github.com — should NOT affect SSH URL handling.
-    config.gitCredentials = [{ id: 'cred-ssh-bypass', label: 'GitHub Token', host: 'github.com', token: 'ghp_sshbypasstoken' }];
+    config.gitCredentials = [{ kind: 'token', id: 'cred-ssh-bypass', label: 'GitHub Token', host: 'github.com', token: 'ghp_sshbypasstoken' }];
     initializeStorage(config);
 
     const repoManager    = new RepositoryManager(config);
@@ -1101,8 +1101,8 @@ test('addRepositoryToProject logs credential-missing error via ErrorLogManager w
     // This simulates AC#6: multiple same-host credentials cause the error to propagate.
     const config = makeTestConfig(base);
     config.gitCredentials = [
-        { id: 'cred-log-1', label: 'Account A', host: 'private.example', token: 'token-a' },
-        { id: 'cred-log-2', label: 'Account B', host: 'private.example', token: 'token-b' },
+        { kind: 'token', id: 'cred-log-1', label: 'Account A', host: 'private.example', token: 'token-a' },
+        { kind: 'token', id: 'cred-log-2', label: 'Account B', host: 'private.example', token: 'token-b' },
     ];
     initializeStorage(config);
 
@@ -1152,7 +1152,7 @@ test('addRepositoryToProject writes a credentials/info log entry after successfu
     fs.writeFileSync(fakeGitPath, `#!/bin/sh\necho "$@" >> ${capturedArgsFile}\nmkdir -p "$2/.git"\nexit 0\n`, { mode: 0o755 });
 
     const config = makeTestConfig(base);
-    config.gitCredentials = [{ id: 'cred-ro-success', label: 'Success Cred', host: 'private.example', token: 'ghp_success' }];
+    config.gitCredentials = [{ kind: 'token', id: 'cred-ro-success', label: 'Success Cred', host: 'private.example', token: 'ghp_success' }];
     initializeStorage(config);
 
     const repoManager     = new RepositoryManager(config);
@@ -1199,7 +1199,7 @@ test('addRepositoryToProject does NOT write a credentials/info log entry for SSH
 
     const config = makeTestConfig(base);
     // Credential for a different host so it is not matched against SSH URL.
-    config.gitCredentials = [{ id: 'cred-ro-ssh-nolog', label: 'Other Cred', host: 'other.example', token: 'ghp_other' }];
+    config.gitCredentials = [{ kind: 'token', id: 'cred-ro-ssh-nolog', label: 'Other Cred', host: 'other.example', token: 'ghp_other' }];
     initializeStorage(config);
 
     const repoManager     = new RepositoryManager(config);

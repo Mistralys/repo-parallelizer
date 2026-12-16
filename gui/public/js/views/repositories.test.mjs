@@ -541,3 +541,108 @@ test('Sync — rendering the list issues no per-row info-sync status request', a
         cleanupContainers();
     }
 });
+
+// ---------------------------------------------------------------------------
+// Selection + Change credential toolbar
+// ---------------------------------------------------------------------------
+
+const tickN = async () => { for (let i = 0; i < 5; i += 1) await new Promise((r) => setTimeout(r, 0)); };
+
+function toolbarButton(container) {
+    return container.querySelector('.repositories-toolbar button');
+}
+
+test('Selection — checkboxes carry aria-labels, never navigate, and drive the toolbar button', async () => {
+    const container = await renderAndWait();
+    try {
+        const rowCb = container.querySelector('tbody .repo-select-checkbox');
+        assert.equal(rowCb.getAttribute('aria-label'), `Select ${REPO_NAME}`);
+        const all = container.querySelector('thead input[type="checkbox"]');
+        assert.equal(all.getAttribute('aria-label'), 'Select all repositories');
+
+        const btn = toolbarButton(container);
+        assert.equal(btn.textContent, 'Change credential… (0)');
+        assert.equal(btn.getAttribute('aria-disabled'), 'true');
+        assert.equal(btn.disabled, false, 'stays focusable');
+        assert.match(container.querySelector('.repositories-toolbar').textContent, /Select one or more repositories/);
+
+        const hashBefore = window.location.hash;
+        rowCb.click();
+        assert.equal(window.location.hash, hashBefore);
+        assert.equal(btn.textContent, 'Change credential… (1)');
+        assert.equal(btn.hasAttribute('aria-disabled'), false);
+        assert.equal(all.checked, true);
+        assert.equal(all.indeterminate, false);
+    } finally {
+        cleanupContainers();
+    }
+});
+
+test('Selection — select-all is tri-state and toggles every row', async () => {
+    const original = api.repositories.list;
+    api.repositories.list = async () => [
+        { Id: 'a', Name: 'A', Url: 'https://github.com/o/a.git' },
+        { Id: 'b', Name: 'B', Url: 'https://github.com/o/b.git' },
+    ];
+    const container = await renderAndWait();
+    try {
+        const all = container.querySelector('thead input[type="checkbox"]');
+        const rows = [...container.querySelectorAll('tbody .repo-select-checkbox')];
+        rows[0].click();
+        assert.equal(all.indeterminate, true);
+        all.click();
+        assert.ok(rows.every((cb) => cb.checked));
+        assert.equal(toolbarButton(container).textContent, 'Change credential… (2)');
+        all.click();
+        assert.ok(rows.every((cb) => !cb.checked));
+    } finally {
+        api.repositories.list = original;
+        cleanupContainers();
+    }
+});
+
+test('Selection — survives a refresh, drops vanished IDs, and the wizard cancel keeps it with focus on the unreplaced toolbar button', async () => {
+    const original = api.repositories.list;
+    let list = [
+        { Id: 'a', Name: 'A', Url: 'https://github.com/o/a.git' },
+        { Id: 'b', Name: 'B', Url: 'https://github.com/o/b.git' },
+    ];
+    api.repositories.list = async () => list;
+    api.config.credentials.list = async () => [];
+    api.repositories.get = async (id) => ({ Id: id, Name: id, Url: `https://github.com/o/${id}.git` });
+    const container = await renderAndWait();
+    try {
+        container.querySelectorAll('tbody .repo-select-checkbox').forEach((cb) => cb.click());
+        const btn = toolbarButton(container);
+        btn.click();
+        await tickN();
+        const cancel = [...document.querySelectorAll('.modal button')].find((b) => b.textContent === 'Close');
+        cancel.click();
+        await tickN();
+
+        assert.equal(toolbarButton(container), btn, 'toolbar button is never replaced');
+        assert.equal(document.activeElement, btn);
+        assert.equal(btn.textContent, 'Change credential… (2)');
+
+        // A vanished repository is dropped on the next refresh.
+        list = [list[0]];
+        container.querySelector('tbody td.repo-actions-cell .btn-secondary').click();
+        await tickN();
+        [...document.querySelectorAll('.modal-actions button')].find((b) => b.textContent === 'Cancel').click();
+        await tickN();
+        const addBtn = [...container.querySelectorAll('button')].find((b) => b.textContent === '+ Add Repository');
+        addBtn.click();
+        await tickN();
+        [...document.querySelectorAll('.modal-actions button')].find((b) => b.textContent === 'Cancel').click();
+        await tickN();
+        // Trigger a table render via a toolbar round trip.
+        btn.click();
+        await tickN();
+        [...document.querySelectorAll('.modal button')].find((b) => b.textContent === 'Close').click();
+        await tickN();
+        assert.equal(btn.textContent, 'Change credential… (1)');
+    } finally {
+        api.repositories.list = original;
+        cleanupContainers();
+    }
+});

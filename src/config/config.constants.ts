@@ -108,6 +108,11 @@ export const MAX_CREDENTIAL_HOST_LENGTH = 253;
  */
 export const MAX_CREDENTIAL_TOKEN_LENGTH = 500;
 
+/**
+ * Maximum character length for an SSH credential `sshUser` field.
+ */
+export const MAX_CREDENTIAL_SSH_USER_LENGTH = 64;
+
 // ---------------------------------------------------------------------------
 // Repository — per-field maximum lengths
 // ---------------------------------------------------------------------------

@@ -45,6 +45,9 @@ import { STABLE_WS_ID, APP_NAME_SHORT } from '../utils/constants.js';
 import { clearElement } from '../utils/dom.js';
 import { buildRepositoryInfoSyncSection } from './repository-info-sync-section.js';
 import { buildRepositoryFilesSection } from './repository-files-section.js';
+import { buildRepositoryRemotesSection } from './repository-remotes-section.js';
+import { showCredentialSwitchWizard } from '../components/credential-switch-wizard.js';
+import { buildBreadcrumb } from '../components/breadcrumb.js';
 
 // ---------------------------------------------------------------------------
 // Router reference — injected from app.js via setRouter()
@@ -74,20 +77,17 @@ export function setRouter(router) {
 /**
  * Build the "Credential" section for the repository detail view.
  *
- * Fetches `GET /api/repositories/:id/credential-options`, renders a `<select>`
- * dropdown with a "None" option plus each matching credential shown as
- * `label (host)`. The sole `auto=true` match (when present) is labeled with a
- * "(recommended match)" suffix, but is never pre-selected on its own — only a
- * stored `CredentialId` pre-selects an option, so a repository with no stored
- * credential keeps showing "None", consistent with the repositories list's
- * "No credential configured" badge. Changing the selection calls
- * `PUT /api/repositories/:id/credential`.
+ * Shows the stored credential's label, type and host as plain text (or "None")
+ * plus a "Change credential…" button that opens the credential switch wizard.
+ * The button is created once and never replaced: `refresh(repo)` only updates
+ * the text, so focus can stay on it across the wizard round trip.
  *
- * @param {string}      repoId       - Repository ID.
- * @param {string|undefined} storedCredentialId - Currently stored credential ID (from normaliseRepo).
- * @returns {HTMLElement} The section element (async content rendered after the promise resolves).
+ * @param {{ id: string, name?: string, credentialId?: string }} repo
+ * @param {Object} [options]
+ * @param {function(string): void} [options.onChange] - Called with the repository ID when the button is clicked.
+ * @returns {{ element: HTMLElement, button: HTMLButtonElement, refresh: function(Object): Promise<void> }}
  */
-function buildCredentialSection(repoId, storedCredentialId) {
+function buildCredentialSection(repo, { onChange } = {}) {
     const section = document.createElement('section');
     section.className = 'repository-credential-section';
 
@@ -97,82 +97,59 @@ function buildCredentialSection(repoId, storedCredentialId) {
     heading.textContent = 'Credential';
     section.appendChild(heading);
 
-    // Show a brief loading indicator while options are fetched.
-    const loadingEl = document.createElement('span');
-    loadingEl.className   = 'text-muted';
-    loadingEl.textContent = 'Loading credentials…';
-    section.appendChild(loadingEl);
+    const controlRow = document.createElement('div');
+    controlRow.className = 'credential-control-row';
 
-    // Asynchronously populate the section once options are available.
-    api.repositories.credentialOptions(repoId)
-        .then((options) => {
-            section.removeChild(loadingEl);
+    const summary = document.createElement('span');
+    summary.className = 'credential-summary';
+    controlRow.appendChild(summary);
 
-            const controlRow = document.createElement('div');
-            controlRow.className = 'credential-control-row';
+    const button = document.createElement('button');
+    button.type        = 'button';
+    button.className   = 'btn btn-secondary';
+    button.textContent = 'Change credential…';
+    controlRow.appendChild(button);
 
-            const select = document.createElement('select');
-            select.className = 'form-select credential-select';
-            select.setAttribute('aria-label', 'Credential for this repository');
+    section.appendChild(controlRow);
 
-            // "None" option — always first.
-            const noneOpt = document.createElement('option');
-            noneOpt.value       = '';
-            noneOpt.textContent = 'None';
-            select.appendChild(noneOpt);
+    button.addEventListener('click', () => {
+        if (typeof onChange === 'function') onChange(repo.id);
+    });
 
-            // Add credential options — the sole auto-match (if any) is labeled,
-            // not pre-selected; see the doc comment above for the rationale.
-            if (Array.isArray(options)) {
-                options.forEach((opt) => {
-                    const el = document.createElement('option');
-                    el.value = opt.credentialId || '';
-                    const baseLabel = opt.label ? `${opt.label} (${opt.host})` : opt.host || opt.credentialId;
-                    el.textContent = opt.auto ? `${baseLabel} (recommended match)` : baseLabel;
-                    select.appendChild(el);
-                });
-            }
+    let refreshToken = 0;
 
-            // Only a stored credentialId pre-selects an option; otherwise "None" stands.
-            if (storedCredentialId) {
-                select.value = storedCredentialId;
-            }
+    /**
+     * Re-render the summary and button name for `current` without replacing any node.
+     *
+     * @param {{ id: string, name?: string, credentialId?: string }} current
+     * @returns {Promise<void>}
+     */
+    async function refresh(current) {
+        const token = ++refreshToken;
+        repo = current;
+        button.setAttribute('aria-label', `Change credential for ${current.name || current.id}`);
 
-            controlRow.appendChild(select);
+        if (!current.credentialId) {
+            summary.textContent = 'None';
+            return;
+        }
+        summary.textContent = current.credentialId;
+        let list;
+        try {
+            list = await api.config.credentials.list();
+        } catch {
+            return; // Keep the ID as a fallback label.
+        }
+        if (token !== refreshToken) return;
+        const cred = Array.isArray(list) ? list.find((c) => c.id === current.credentialId) : null;
+        if (!cred) return;
+        const type = cred.kind === 'ssh' ? 'SSH' : 'HTTPS token';
+        summary.textContent = `${cred.label} — ${type} — ${cred.host}`;
+    }
 
-            const statusEl = document.createElement('span');
-            statusEl.className = 'credential-save-status text-muted';
-            controlRow.appendChild(statusEl);
+    refresh(repo);
 
-            section.appendChild(controlRow);
-
-            // Persist selection on change.
-            select.addEventListener('change', async () => {
-                const selectedCredentialId = select.value;
-                statusEl.textContent = 'Saving…';
-                statusEl.className   = 'credential-save-status text-muted';
-                try {
-                    await api.repositories.updateCredential(repoId, selectedCredentialId);
-                    statusEl.textContent = 'Saved.';
-                    statusEl.className   = 'credential-save-status text-success';
-                    // Clear "Saved." after 2 seconds.
-                    setTimeout(() => { statusEl.textContent = ''; }, 2000);
-                } catch (err) {
-                    statusEl.textContent = `Error: ${err.message || 'Failed to save.'}`;
-                    statusEl.className   = 'credential-save-status text-error';
-                    showToast(err.message || 'Failed to update credential.', 'error');
-                }
-            });
-        })
-        .catch(() => {
-            section.removeChild(loadingEl);
-            const errEl = document.createElement('span');
-            errEl.className   = 'text-error';
-            errEl.textContent = 'Failed to load credential options.';
-            section.appendChild(errEl);
-        });
-
-    return section;
+    return { element: section, button, refresh };
 }
 
 // ---------------------------------------------------------------------------
@@ -362,23 +339,11 @@ function buildHeader(repo) {
     const header = document.createElement('div');
     header.className = 'repository-detail-header';
 
-    // Back link
-    const backNav = document.createElement('nav');
-    backNav.className = 'breadcrumb back-link text-muted';
-    backNav.setAttribute('aria-label', 'Breadcrumb');
-
-    const backLink = document.createElement('a');
-    backLink.href      = '#/repositories';
-    backLink.className = 'breadcrumb-link';
-    backLink.textContent = '← Repositories';
-    if (_router) {
-        backLink.addEventListener('click', (e) => {
-            e.preventDefault();
-            _router.navigate('#/repositories');
-        });
-    }
-    backNav.appendChild(backLink);
-    header.appendChild(backNav);
+    // Breadcrumb: Repositories / {repository}
+    header.appendChild(buildBreadcrumb([
+        { label: 'Repositories', href: '#/repositories' },
+        { label: repo.name || repo.id },
+    ], _router));
 
     // Title row
     const titleRow = document.createElement('div');
@@ -632,6 +597,7 @@ export function renderRepositoryDetail(container, params) {
     // the view is navigated away from before the initial data fetch resolves.
     let infoSyncCleanup = null;
     let filesSectionCleanup = null;
+    let remotesSectionCleanup = null;
 
     // Show loading state immediately.
     showLoading(container, 'Loading repository overview…');
@@ -824,7 +790,37 @@ export function renderRepositoryDetail(container, params) {
         }
         bindHeader();
 
-        const credentialSection = buildCredentialSection(repoId, repo.credentialId);
+        let remotesSection = null;
+
+        /**
+         * Opens the credential switch wizard for this repository; once it
+         * closes, refreshes the header, Credential section and the
+         * "Clones & remotes" section in place and returns focus to the
+         * (never replaced) trigger button.
+         *
+         * @param {string} id
+         */
+        function onChangeCredential(id) {
+            showCredentialSwitchWizard({
+                repositoryIds: [id],
+                onClosed: async ({ applied }) => {
+                    if (applied) {
+                        try {
+                            applyRepositoryUpdate(await api.repositories.get(repoId));
+                        } catch {
+                            // Keep the previous values; the next manual refresh recovers.
+                        }
+                        if (container.isConnected) {
+                            credentialSection.refresh(repo);
+                            if (remotesSection) remotesSection.refresh();
+                        }
+                    }
+                    credentialSection.button.focus();
+                },
+            });
+        }
+
+        const credentialSection = buildCredentialSection(repo, { onChange: onChangeCredential });
 
         /**
          * Applies an updated repository (currently only reachable from a
@@ -856,7 +852,7 @@ export function renderRepositoryDetail(container, params) {
          * alert (plan step 16(d)).
          */
         function onConfigureCredential() {
-            const heading = credentialSection.querySelector('.section-title');
+            const heading = credentialSection.element.querySelector('.section-title');
             if (!heading) return;
             // Not implemented by jsdom (the test environment); real browsers
             // always provide it.
@@ -891,13 +887,17 @@ export function renderRepositoryDetail(container, params) {
             previous.cleanup();
         }
 
+        remotesSection = buildRepositoryRemotesSection(repo);
+        remotesSectionCleanup = remotesSection.cleanup;
+
         const filesSection = buildRepositoryFilesSection(repo, infoSyncStatus, {
             onChanged: refreshInfoSyncSection,
         });
         filesSectionCleanup = filesSection.cleanup;
 
         container.appendChild(header);
-        container.appendChild(credentialSection);
+        container.appendChild(credentialSection.element);
+        container.appendChild(remotesSection.element);
         container.appendChild(infoSyncSection.element);
         container.appendChild(filesSection.element);
         container.appendChild(statusSection);
@@ -945,5 +945,6 @@ export function renderRepositoryDetail(container, params) {
     return () => {
         if (infoSyncCleanup) infoSyncCleanup();
         if (filesSectionCleanup) filesSectionCleanup();
+        if (remotesSectionCleanup) remotesSectionCleanup();
     };
 }

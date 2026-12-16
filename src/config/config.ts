@@ -4,6 +4,7 @@ import { readJsonFile, writeJsonFile, FileNotFoundError } from '../storage/json-
 import * as path from 'node:path';
 import type { AppConfig, GitCredentialEntry, StoreRegistrationConfig } from './config.types.js';
 import { toKebabCase, isValidKebabCase } from '../utils/slug.js';
+import { CREDENTIAL_KINDS, GIT_CREDENTIAL_KINDS, isGitCredentialKind } from './credential-kinds.js';
 import { normalizeDescription } from '../utils/description.js';
 import {
     DEFAULT_NOTES_CARD_HEIGHT,
@@ -21,7 +22,6 @@ import {
     MAX_CREDENTIAL_ID_LENGTH,
     MAX_CREDENTIAL_LABEL_LENGTH,
     MAX_CREDENTIAL_HOST_LENGTH,
-    MAX_CREDENTIAL_TOKEN_LENGTH,
     MAX_STORE_DESCRIPTION_LENGTH,
 } from './config.constants.js';
 
@@ -173,7 +173,9 @@ function parseIntegerField(
  * - An empty array `[]` → returns `[]`
  *
  * **Validation (new-format arrays):**
- * - Every entry must have non-empty `id`, `label`, `host`, and `token` fields.
+ * - Every entry must have non-empty `id`, `label`, and `host` fields.
+ * - `kind` is `"token"` (default when missing) or `"ssh"`; kind-specific fields
+ *   are validated by the matching `CREDENTIAL_KINDS` entry.
  * - Duplicate `id` values within the array are rejected.
  *
  * **Whitespace normalization:**
@@ -203,37 +205,42 @@ function parseGitCredentials(value: unknown): GitCredentialEntry[] | undefined {
         }
 
         const seenIds = new Set<string>();
+        const result: GitCredentialEntry[] = [];
 
         for (let i = 0; i < value.length; i++) {
             const entry = value[i] as Record<string, unknown>;
+            const prefix = `gitCredentials[${i}]`;
 
             if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) {
                 throw new Error(
-                    `Configuration error: gitCredentials[${i}] must be a credential object, got ${typeof entry}.`
+                    `Configuration error: ${prefix} must be a credential object, got ${typeof entry}.`
                 );
             }
 
-            for (const field of ['id', 'label', 'host', 'token'] as const) {
-                const fieldValue = entry[field];
-                if (typeof fieldValue !== 'string' || fieldValue.trim() === '') {
-                    throw new Error(
-                        `Configuration error: gitCredentials[${i}].${field} must be a non-empty string.`
-                    );
-                }
+            // A missing `kind` means a legacy token credential.
+            const rawKind = entry['kind'] ?? 'token';
+            if (!isGitCredentialKind(rawKind)) {
+                throw new Error(
+                    `Configuration error: ${prefix}.kind must be one of ${GIT_CREDENTIAL_KINDS.map(k => `"${k}"`).join(', ')}.`
+                );
             }
 
-            // Per-field length limits — enforce the same limits as the credential API.
-            const fieldLimits: Array<['id' | 'label' | 'host' | 'token', number]> = [
+            // Common fields, shared by every kind.
+            const fieldLimits: Array<['id' | 'label' | 'host', number]> = [
                 ['id', MAX_CREDENTIAL_ID_LENGTH],
                 ['label', MAX_CREDENTIAL_LABEL_LENGTH],
                 ['host', MAX_CREDENTIAL_HOST_LENGTH],
-                ['token', MAX_CREDENTIAL_TOKEN_LENGTH],
             ];
             for (const [field, maxLen] of fieldLimits) {
-                const fieldValue = entry[field] as string;
+                const fieldValue = entry[field];
+                if (typeof fieldValue !== 'string' || fieldValue.trim() === '') {
+                    throw new Error(
+                        `Configuration error: ${prefix}.${field} must be a non-empty string.`
+                    );
+                }
                 if (fieldValue.length > maxLen) {
                     throw new Error(
-                        `Configuration error: gitCredentials[${i}].${field} must not exceed ${maxLen} characters (got ${fieldValue.length}).`
+                        `Configuration error: ${prefix}.${field} must not exceed ${maxLen} characters (got ${fieldValue.length}).`
                     );
                 }
             }
@@ -245,19 +252,23 @@ function parseGitCredentials(value: unknown): GitCredentialEntry[] | undefined {
                 );
             }
             seenIds.add(id);
+
+            // Kind-specific fields. `host` is lowercased — hostnames are case-insensitive
+            // (RFC 4343), and matching elsewhere (buildCredentialOptionsResponse,
+            // resolveCredential) compares against a URL-derived host that is always lowercase.
+            const common = {
+                id,
+                label: (entry['label'] as string).trim(),
+                host: (entry['host'] as string).trim().toLowerCase(),
+            };
+            result.push(
+                (rawKind === 'ssh'
+                    ? { ...common, ...CREDENTIAL_KINDS.ssh.parseFields(entry, prefix) }
+                    : { ...common, ...CREDENTIAL_KINDS.token.parseFields(entry, prefix) }) as GitCredentialEntry
+            );
         }
 
-        // Trim all four fields on every entry before returning so that
-        // downstream consumers always receive normalized values. `host` is
-        // additionally lowercased — hostnames are case-insensitive (RFC 4343),
-        // and matching elsewhere (buildCredentialOptionsResponse, resolveCredential)
-        // compares against a URL-derived host that is always lowercase.
-        return (value as Array<Record<string, unknown>>).map(entry => ({
-            id: (entry['id'] as string).trim(),
-            label: (entry['label'] as string).trim(),
-            host: (entry['host'] as string).trim().toLowerCase(),
-            token: (entry['token'] as string).trim(),
-        })) as GitCredentialEntry[];
+        return result;
     }
 
     // --- Old format: plain object mapping hostname → token ---
@@ -296,6 +307,7 @@ function parseGitCredentials(value: unknown): GitCredentialEntry[] | undefined {
             usedIds.add(candidateId);
 
             result.push({
+                kind: 'token',
                 id: candidateId,
                 label: host.trim(),
                 host: host.trim().toLowerCase(),
@@ -411,6 +423,9 @@ export function saveConfigField(
 
     if (value === undefined) {
         delete raw[field];
+    } else if (field === 'gitCredentials' && Array.isArray(value)) {
+        // Always persist `kind` explicitly, even for legacy entries without one.
+        raw[field] = value.map((entry: Record<string, unknown>) => ({ ...entry, kind: entry['kind'] ?? 'token' }));
     } else {
         raw[field] = value;
     }

@@ -12,7 +12,7 @@ import { WorkspaceOrchestrator } from '../orchestration/workspace-orchestrator.j
 import { WorkspaceArtifactsOrchestrator } from '../orchestration/workspace-artifacts.js';
 import { ErrorLogManager } from '../error-log/error-log.manager.js';
 import type { AppConfig } from '../config/config.types.js';
-import { setupFakeGit, makeTestConfig } from './test-helpers.js';
+import { setupFakeGit, setupConfigurableFakeGit, makeTestConfig } from './test-helpers.js';
 
 // ─── Global fixtures ──────────────────────────────────────────────────────────
 
@@ -415,7 +415,7 @@ test('createWorkspace passes token-injected URL to cloneRepository when credenti
 
     const config = makeTestConfig(dir);
     // Only HTTPS URLs are processed — provide a single credential for auto-selection.
-    config.gitCredentials = [{ id: 'cred-ws-inj', label: 'Test Credential', host: 'private.example', token: 'ghp_testtoken' }];
+    config.gitCredentials = [{ kind: 'token', id: 'cred-ws-inj', label: 'Test Credential', host: 'private.example', token: 'ghp_testtoken' }];
     initializeStorage(config);
 
     const repoManager     = new RepositoryManager(config);
@@ -487,8 +487,8 @@ test('createWorkspace returns credential-missing error when multiple credentials
     const config = makeTestConfig(dir);
     // Two credentials for the same host — resolution is ambiguous without an explicit CredentialId.
     config.gitCredentials = [
-        { id: 'cred-ws-amb-1', label: 'Account A', host: 'private.example', token: 'token-a' },
-        { id: 'cred-ws-amb-2', label: 'Account B', host: 'private.example', token: 'token-b' },
+        { kind: 'token', id: 'cred-ws-amb-1', label: 'Account A', host: 'private.example', token: 'token-a' },
+        { kind: 'token', id: 'cred-ws-amb-2', label: 'Account B', host: 'private.example', token: 'token-b' },
     ];
     initializeStorage(config);
 
@@ -562,7 +562,7 @@ test('createWorkspace writes a credentials/info log entry after successful crede
     fs.writeFileSync(fakeGitPath, `#!/bin/sh\necho "$@" >> ${capturedArgsFile}\nmkdir -p "$2/.git"\nexit 0\n`, { mode: 0o755 });
 
     const config = makeTestConfig(dir);
-    config.gitCredentials = [{ id: 'cred-ws-success', label: 'Success Cred', host: 'private.example', token: 'ghp_success' }];
+    config.gitCredentials = [{ kind: 'token', id: 'cred-ws-success', label: 'Success Cred', host: 'private.example', token: 'ghp_success' }];
     initializeStorage(config);
 
     const repoManager     = new RepositoryManager(config);
@@ -605,7 +605,7 @@ test('createWorkspace does NOT write a credentials/info log entry for SSH clones
 
     const config = makeTestConfig(dir);
     // Configure a credential for a different host so SSH URL is not matched.
-    config.gitCredentials = [{ id: 'cred-ws-ssh-nolog', label: 'Other Cred', host: 'other.example', token: 'ghp_other' }];
+    config.gitCredentials = [{ kind: 'token', id: 'cred-ws-ssh-nolog', label: 'Other Cred', host: 'other.example', token: 'ghp_other' }];
     initializeStorage(config);
 
     const repoManager     = new RepositoryManager(config);
@@ -631,6 +631,62 @@ test('createWorkspace does NOT write a credentials/info log entry for SSH clones
     const { entries } = errorLogManager.list({ source: 'credentials' });
     const infoEntry = entries.find((e) => e.Severity === 'info');
     assert.strictEqual(infoEntry, undefined, 'SSH clones (credential === null) must NOT produce a credentials/info entry');
+});
+
+// ─── SSH clone env ────────────────────────────────────────────────────────────
+
+async function cloneSshWorkspaceEnvLine(
+    configAnswer: { stdout?: string; exitCode?: number },
+    tag: string,
+): Promise<string> {
+    const dir = makeTempDir();
+    const fakeGitDir = fs.mkdtempSync(path.join(tmpRoot, `fake-git-ws-ssh-env-${tag}-`));
+    const { envFile } = setupConfigurableFakeGit(fakeGitDir, {
+        commands: { config: configAnswer, clone: { createGitDir: true } },
+    });
+
+    const config = makeTestConfig(dir);
+    initializeStorage(config);
+    const repoManager = new RepositoryManager(config);
+    const projectManager = new ProjectManager(config, repoManager);
+    const workspaceManager = new WorkspaceManager(projectManager);
+    const errorLogManager = new ErrorLogManager(config);
+    const workspaceArtifacts = new WorkspaceArtifactsOrchestrator(config, projectManager, repoManager);
+    const orchestrator = new WorkspaceOrchestrator(config, projectManager, workspaceManager, repoManager, workspaceArtifacts, errorLogManager);
+
+    repoManager.add({ url: 'git@gitlab.example.com:g/r.git', id: `ssh-env-${tag}`, name: 'SSH Env Repo' });
+    projectManager.create('SSH Env Project', [`ssh-env-${tag}`], undefined, `ssh-env-project-${tag}`);
+    workspaceManager.create(`ssh-env-project-${tag}`, 'DEV');
+
+    const origPath = process.env.PATH ?? '';
+    const origSsh = process.env.GIT_SSH_COMMAND;
+    delete process.env.GIT_SSH_COMMAND;
+    process.env.PATH = `${fakeGitDir}:${origPath}`;
+    try {
+        const { results } = await orchestrator.createWorkspace(`ssh-env-project-${tag}`, 'DEV');
+        assert.strictEqual(results[0].success, true);
+    } finally {
+        process.env.PATH = origPath;
+        if (origSsh !== undefined) process.env.GIT_SSH_COMMAND = origSsh;
+    }
+
+    const line = fs.readFileSync(envFile, 'utf8').split('\n').find((l) => l.startsWith('clone '));
+    assert.ok(line !== undefined, 'expected a clone invocation');
+    return line;
+}
+
+test('createWorkspace clones an SSH repository with the BatchMode GIT_SSH_COMMAND', async () => {
+    assert.strictEqual(
+        await cloneSshWorkspaceEnvLine({ exitCode: 1 }, 'batch'),
+        'clone GIT_SSH_COMMAND=ssh -o BatchMode=yes',
+    );
+});
+
+test('createWorkspace leaves GIT_SSH_COMMAND empty for an SSH clone when a global core.sshCommand exists', async () => {
+    assert.strictEqual(
+        await cloneSshWorkspaceEnvLine({ stdout: 'ssh -i /custom/key\n' }, 'custom'),
+        'clone GIT_SSH_COMMAND=',
+    );
 });
 
 // ─── Sibling refresh (T-16) ───────────────────────────────────────────────────

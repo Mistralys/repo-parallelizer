@@ -58,6 +58,7 @@ import { buildTabs } from '../components/tabs.js';
 import { buildProjectDirectivesSection } from './project-directives.js';
 import { buildRepositoryRoleCell } from './project-repository-roles.js';
 import { buildProjectStorageSection } from './project-storage-section.js';
+import { buildBreadcrumb } from '../components/breadcrumb.js';
 
 // ---------------------------------------------------------------------------
 // Router reference — injected from app.js via setRouter()
@@ -950,18 +951,11 @@ export async function renderProjectDetail(container, params) {
     // -----------------------------------------------------------------------
     container.innerHTML = '';
 
-    // ---- Page header (back link only — name is in the meta section) ----
-    const backLink = document.createElement('a');
-    backLink.href      = '#/';
-    backLink.className = 'back-link text-muted';
-    backLink.textContent = '← Projects';
-    if (_router) {
-        backLink.addEventListener('click', (e) => {
-            e.preventDefault();
-            _router.navigate('#/');
-        });
-    }
-    container.appendChild(backLink);
+    // ---- Page header (breadcrumb only — name is in the meta section) ----
+    container.appendChild(buildBreadcrumb([
+        { label: 'Projects', href: '#/' },
+        { label: normProject.id },
+    ], _router));
 
     // ---- Metadata section ----
     container.appendChild(buildMetaSection(normProject));

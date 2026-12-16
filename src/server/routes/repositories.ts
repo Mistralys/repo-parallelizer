@@ -7,8 +7,33 @@ import { errorStatus, sendJson, sendError, readObjectBody } from '../requestUtil
 import type { Repository } from '../../models/repository/repository.types.js';
 import type { AppConfig, GitCredentialEntry } from '../../config/config.types.js';
 import type { ErrorLogManager } from '../../error-log/error-log.manager.js';
-import { extractHost, hostsEqual } from '../../git/git-credentials.js';
+import { hasEmbeddedCredentials, hostsEqual, resolveCredential, stripEmbeddedCredentials } from '../../git/git-credentials.js';
+import { parseRemoteUrl } from '../../git/remote-url.js';
+import { probeRemote } from '../../git/git-remote.js';
+import { isAllowedCloneUrl } from '../../git/git-clone.js';
+import { resolveRemoteAccess } from '../../orchestration/remote-auth.js';
+import { RemoteOperationError } from '../../orchestration/repository-info-sync.js';
+import type { RemoteRepointOrchestrator } from '../../orchestration/remote-repoint.js';
+import { planCredentialSwitch, type CredentialSwitchOrchestrator } from '../../orchestration/credential-switch.js';
+import type { CloneTarget, CredentialSwitchPathRewrite } from '../../orchestration/orchestration.types.js';
 import { MAX_REPOSITORY_DESCRIPTION_LENGTH } from '../../config/config.constants.js';
+
+/** Timeout of the `POST /api/repositories/connection-test` probe (`git ls-remote`). */
+export const CONNECTION_TEST_TIMEOUT_MS = 20_000;
+
+/**
+ * Parses a `CloneTarget` from untrusted JSON. Returns `undefined` for any
+ * shape other than `{ kind: 'main' }` or a workspace target with string IDs.
+ */
+function parseCloneTarget(value: unknown): CloneTarget | undefined {
+    if (typeof value !== 'object' || value === null) return undefined;
+    const t = value as Record<string, unknown>;
+    if (t['kind'] === 'main') return { kind: 'main' };
+    if (t['kind'] === 'workspace' && typeof t['projectId'] === 'string' && typeof t['workspaceId'] === 'string') {
+        return { kind: 'workspace', projectId: t['projectId'], workspaceId: t['workspaceId'] };
+    }
+    return undefined;
+}
 
 /**
  * Validates a candidate `description` field extracted from a request body.
@@ -70,6 +95,11 @@ function validateDescription(res: ServerResponse, description: unknown): boolean
  * | PUT    | /api/repositories/:id/credential            | 200     | 400/404 |
  * | GET    | /api/repositories/:id/credential-options    | 200     | 404     |
  * | GET    | /api/repositories/credential-options        | 200     | 400     |
+ * | GET    | /api/repositories/:id/remotes               | 200     | 404     |
+ * | POST   | /api/repositories/:id/repoint               | 200     | 400/404 |
+ * | POST   | /api/repositories/:id/switch-credential     | 200     | 400/404 |
+ * | POST   | /api/repositories/credential-switch/preview | 200     | 400/404 |
+ * | POST   | /api/repositories/connection-test           | 200     | 400/404 |
  */
 export function registerRepositoryRoutes(
     router: Router,
@@ -95,6 +125,16 @@ export function registerRepositoryRoutes(
      * and regenerates each affected workspace's artefact set.
      */
     repositoryOrchestrator: RepositoryOrchestrator,
+    /**
+     * Enumerates and re-points the local clones of a repository's `origin`.
+     * Backs `GET /:id/remotes` and `POST /:id/repoint`.
+     */
+    remoteRepointOrchestrator: RemoteRepointOrchestrator,
+    /**
+     * Switches a repository to a credential (registry update plus clone
+     * re-point in one call). Backs `POST /:id/switch-credential`.
+     */
+    credentialSwitchOrchestrator: CredentialSwitchOrchestrator,
     errorLogManager?: ErrorLogManager,
 ): void {
     /**
@@ -143,29 +183,34 @@ export function registerRepositoryRoutes(
     }
 
     /**
-     * Filters `credentials` down to those whose `host` matches `host`, masks
-     * their tokens, and computes `autoSelected` when exactly one credential
-     * matches. Shared by the by-ID and by-URL credential-options handlers so
-     * the filter/mask/`autoSelected` computation cannot drift between them.
+     * Filters `credentials` down to those that fit `url` (same host and the
+     * kind matching the URL's transport: `token` for HTTPS, `ssh` for SSH),
+     * masks token secrets, and computes `autoSelected` when exactly one
+     * credential matches. Shared by the by-ID and by-URL credential-options
+     * handlers so the filter/mask/`autoSelected` computation cannot drift
+     * between them.
      *
-     * @param host        - The hostname to match against, or `null` when the
-     *                      source URL has no extractable host (e.g. SSH URLs),
-     *                      in which case no credentials match.
+     * @param url         - The repository URL to match against. Local paths,
+     *                      `file://` and unparseable URLs match no credential.
      * @param credentials - The full set of configured Git credential entries.
      */
     function buildCredentialOptionsResponse(
-        host: string | null,
+        url: string,
         credentials: GitCredentialEntry[],
     ): { credentials: GitCredentialEntry[]; autoSelected?: string } {
-        const matching = host !== null
-            ? credentials.filter((c) => hostsEqual(c.host, host))
+        const parsed = parseRemoteUrl(url);
+        const wantedKind = parsed === null || parsed.transport === 'file' || parsed.host === ''
+            ? null
+            : parsed.transport === 'https' ? 'token' : 'ssh';
+
+        const matching = parsed !== null && wantedKind !== null
+            ? credentials.filter((c) => c.kind === wantedKind && hostsEqual(c.host, parsed.host))
             : [];
 
         // Mask tokens before sending — never expose raw tokens over the API.
-        const maskedCredentials: GitCredentialEntry[] = matching.map((c) => ({
-            ...c,
-            token: '***',
-        }));
+        const maskedCredentials: GitCredentialEntry[] = matching.map((c) =>
+            c.kind === 'token' ? { ...c, token: '***' } : { ...c },
+        );
 
         const responseBody: { credentials: GitCredentialEntry[]; autoSelected?: string } = {
             credentials: maskedCredentials,
@@ -178,6 +223,23 @@ export function registerRepositoryRoutes(
         return responseBody;
     }
 
+    /**
+     * Maps an error thrown by a re-point / credential-switch orchestrator call
+     * to an HTTP response: not found `404`, conflict `409`, an unresolvable
+     * remote access `502`; any other error is a `400` when `validation` is set
+     * (the orchestrator throws plain `Error` for rejected input) and a `500`
+     * otherwise. Messages are credential-stripped.
+     */
+    function sendOrchestratorError(res: ServerResponse, err: unknown, validation: boolean): void {
+        const message = stripEmbeddedCredentials(err instanceof Error ? err.message : 'Internal server error.');
+        if (err instanceof RemoteOperationError) {
+            sendError(res, 502, message);
+            return;
+        }
+        const status = errorStatus(err, validation ? 400 : 500);
+        sendError(res, status, status === 500 ? 'Internal server error.' : message);
+    }
+
     // ------------------------------------------------------------------
     // GET /api/repositories — list all
     // ------------------------------------------------------------------
@@ -188,6 +250,152 @@ export function registerRepositoryRoutes(
     ): void => {
         const repos = repoManager.list();
         sendJson(res, 200, repos);
+    });
+
+    // ------------------------------------------------------------------
+    // POST /api/repositories/credential-switch/preview
+    //
+    //   Body: { repositoryIds: string[], credentialId: string,
+    //           pathRewrite?: { from: string, to: string } }
+    //   Response: { credentialId, rows: CredentialSwitchRow[] }
+    //
+    //   Registered before every same-segment-count `:id` route (see the
+    //   `credential-options` note below): `/credential-switch/preview` has the
+    //   same shape as `/:id/refresh-timestamp`.
+    // ------------------------------------------------------------------
+    router.post('/api/repositories/credential-switch/preview', async (
+        req: IncomingMessage,
+        res: ServerResponse,
+        _params: Record<string, string>,
+    ): Promise<void> => {
+        const body = await readObjectBody(req, res);
+        if (body === undefined) return;
+
+        const { repositoryIds, credentialId, pathRewrite } = body as {
+            repositoryIds?: unknown;
+            credentialId?: unknown;
+            pathRewrite?: unknown;
+        };
+
+        if (!Array.isArray(repositoryIds) || repositoryIds.some((r) => typeof r !== 'string')) {
+            sendError(res, 400, 'Missing required field: repositoryIds (array of strings).');
+            return;
+        }
+        if (typeof credentialId !== 'string' || credentialId === '') {
+            sendError(res, 400, 'Missing required field: credentialId (non-empty string).');
+            return;
+        }
+
+        let rewrite: CredentialSwitchPathRewrite | undefined;
+        if (pathRewrite !== undefined) {
+            const pr = pathRewrite as Record<string, unknown> | null;
+            if (typeof pr !== 'object' || pr === null || typeof pr['from'] !== 'string' || typeof pr['to'] !== 'string') {
+                sendError(res, 400, 'Field pathRewrite, when provided, must be { from: string, to: string }.');
+                return;
+            }
+            rewrite = { from: pr['from'], to: pr['to'] };
+        }
+
+        const credential = (appConfig.gitCredentials ?? []).find((c) => c.id === credentialId);
+        if (credential === undefined) {
+            sendError(res, 400, `Credential with ID "${credentialId}" does not exist in the application configuration.`);
+            return;
+        }
+
+        const repositories: Repository[] = [];
+        for (const repositoryId of repositoryIds as string[]) {
+            const repo = resolveRepository(res, repositoryId);
+            if (repo === undefined) return;
+            repositories.push(repo);
+        }
+
+        try {
+            sendJson(res, 200, planCredentialSwitch(repositories, credential, rewrite, repoManager.list()));
+        } catch (err) {
+            sendOrchestratorError(res, err, false);
+        }
+    });
+
+    // ------------------------------------------------------------------
+    // POST /api/repositories/connection-test
+    //
+    //   Body: { url: string, credentialId?: string } | { repositoryId: string }
+    //   Response: { ok: boolean, category?: string, hint?: string, message: string }
+    //
+    //   Probes the remote with `git ls-remote` (20 s timeout). A failed probe
+    //   is a normal 200 result with `ok: false`; only invalid input is a 4xx.
+    //   Messages are credential-stripped.
+    // ------------------------------------------------------------------
+    router.post('/api/repositories/connection-test', async (
+        req: IncomingMessage,
+        res: ServerResponse,
+        _params: Record<string, string>,
+    ): Promise<void> => {
+        const body = await readObjectBody(req, res);
+        if (body === undefined) return;
+
+        const { url, credentialId, repositoryId } = body as {
+            url?: unknown;
+            credentialId?: unknown;
+            repositoryId?: unknown;
+        };
+
+        let target: Repository;
+        if (typeof repositoryId === 'string' && repositoryId !== '') {
+            const repo = resolveRepository(res, repositoryId);
+            if (repo === undefined) return;
+            target = repo;
+        } else {
+            if (typeof url !== 'string' || url.trim() === '') {
+                sendError(res, 400, 'Provide either repositoryId (non-empty string) or url (non-empty string).');
+                return;
+            }
+            if (credentialId !== undefined && typeof credentialId !== 'string') {
+                sendError(res, 400, 'Field credentialId, when provided, must be a string.');
+                return;
+            }
+            const trimmed = url.trim();
+            if (!isAllowedCloneUrl(trimmed) || hasEmbeddedCredentials(trimmed)) {
+                sendError(res, 400, 'The URL must be a plain https://, ssh:// or git@host:path remote (or a local path) without embedded credentials.');
+                return;
+            }
+            if (
+                typeof credentialId === 'string'
+                && !(appConfig.gitCredentials ?? []).some((c) => c.id === credentialId)
+            ) {
+                sendError(res, 400, `Credential with ID "${credentialId}" does not exist in the application configuration.`);
+                return;
+            }
+            target = { Id: 'connection-test', Name: trimmed, Url: trimmed };
+            if (typeof credentialId === 'string') target.CredentialId = credentialId;
+        }
+
+        try {
+            const access = await resolveRemoteAccess(target, appConfig.gitCredentials ?? []);
+            if (!access.ok) {
+                sendJson(res, 200, {
+                    ok: false,
+                    category: 'other',
+                    hint: 'Select a credential that fits the repository host and transport.',
+                    message: stripEmbeddedCredentials(access.message),
+                });
+                return;
+            }
+
+            const probe = await probeRemote(access.url, { env: access.env, timeoutMs: CONNECTION_TEST_TIMEOUT_MS });
+            if (probe.ok) {
+                sendJson(res, 200, { ok: true, message: 'Connection successful.' });
+                return;
+            }
+            sendJson(res, 200, {
+                ok: false,
+                category: probe.failure?.category ?? 'other',
+                hint: probe.failure?.hint ?? '',
+                message: stripEmbeddedCredentials(probe.stderr) || 'The remote could not be reached.',
+            });
+        } catch (err) {
+            sendOrchestratorError(res, err, false);
+        }
     });
 
     // ------------------------------------------------------------------
@@ -228,9 +436,8 @@ export function registerRepositoryRoutes(
         }
 
         const credentials: GitCredentialEntry[] = appConfig.gitCredentials ?? [];
-        const host = extractHost(url.trim());
 
-        const responseBody = buildCredentialOptionsResponse(host, credentials);
+        const responseBody = buildCredentialOptionsResponse(url.trim(), credentials);
         sendJson(res, 200, responseBody);
     });
 
@@ -325,24 +532,26 @@ export function registerRepositoryRoutes(
         try {
             let updated = repoManager.update(id, updateParams);
 
-            // Host-incoherence auto-clear: a URL edit that moves the repository
-            // to a different host can strand a pinned CredentialId pointing at
-            // the old host. Mirrors PUT /:id/credential's host-coherence guard,
-            // but clears rather than rejects since this is an incidental side
-            // effect of an otherwise-valid name/URL edit.
+            // Incoherence auto-clear: a URL edit that moves the repository to a
+            // different host, or to a transport its pinned credential does not
+            // serve (SSH URL with a token credential, HTTPS URL with an ssh
+            // credential), would strand the CredentialId. Mirrors
+            // PUT /:id/credential's coherence guard, but clears rather than
+            // rejects since this is an incidental side effect of an
+            // otherwise-valid name/URL edit.
             if (typeof url === 'string' && preUpdateRepo.CredentialId !== undefined) {
                 const credentials: GitCredentialEntry[] = appConfig.gitCredentials ?? [];
-                const credential = credentials.find((c) => c.id === preUpdateRepo.CredentialId);
-                const newHost = extractHost(updated.Url);
+                const resolution = resolveCredential(updated.Url, credentials, preUpdateRepo.CredentialId);
 
-                if (credential !== undefined && newHost !== null && !hostsEqual(credential.host, newHost)) {
+                if (resolution !== null && 'mismatch' in resolution) {
+                    const reason = resolution.mismatch.reason === 'transport' ? 'transport' : 'host';
                     updated = repoManager.updateCredential(id, null);
                     errorLogManager?.append({
                         Severity: 'audit',
                         Source: 'credential-audit',
                         Operation: 'clear-credential',
                         Context: { RepositoryId: id },
-                        Message: `Credential association cleared for repository "${id}" after a URL edit changed its host.`,
+                        Message: `Credential association cleared for repository "${id}" after a URL edit changed its ${reason}.`,
                     });
                 }
             }
@@ -465,15 +674,19 @@ export function registerRepositoryRoutes(
                 return;
             }
 
-            // Host-coherence guard: reject when the credential's host does not
-            // match the repository URL's hostname. SSH URLs (null repoHost) are
-            // exempt — SSH auth is not handled by credential tokens.
-            const repoHost = extractHost(repo.Url);
-            if (repoHost !== null && !hostsEqual(credential.host, repoHost)) {
+            // Coherence guard: reject when the credential does not fit the
+            // repository URL — a different host, or a kind that does not serve
+            // the URL's transport (token for HTTPS, ssh for SSH). Local paths
+            // and `file://` URLs need no credential and are exempt.
+            const resolution = resolveCredential(repo.Url, credentials, credentialId);
+            if (resolution !== null && 'mismatch' in resolution) {
+                const repoHost = parseRemoteUrl(repo.Url)?.host ?? '';
                 sendError(
                     res,
                     400,
-                    `Credential "${credentialId}" is configured for host "${credential.host}" but repository URL resolves to "${repoHost}".`,
+                    resolution.mismatch.reason === 'transport'
+                        ? `Credential "${credentialId}" is a ${credential.kind} credential, which does not serve the transport of repository URL host "${repoHost}". A token credential serves HTTPS URLs and an SSH credential serves SSH URLs.`
+                        : `Credential "${credentialId}" is configured for host "${credential.host}" but repository URL resolves to "${repoHost}".`,
                 );
                 return;
             }
@@ -528,9 +741,115 @@ export function registerRepositoryRoutes(
         if (repo === undefined) return;
 
         const credentials: GitCredentialEntry[] = appConfig.gitCredentials ?? [];
-        const repoHost = extractHost(repo.Url);
 
-        const responseBody = buildCredentialOptionsResponse(repoHost, credentials);
+        const responseBody = buildCredentialOptionsResponse(repo.Url, credentials);
         sendJson(res, 200, responseBody);
+    });
+
+    // ------------------------------------------------------------------
+    // GET /api/repositories/:id/remotes — clones and their `origin` state
+    //   Response: { clones: CloneRemoteState[], skippedStores: string[] }
+    // ------------------------------------------------------------------
+    router.get('/api/repositories/:id/remotes', async (
+        _req: IncomingMessage,
+        res: ServerResponse,
+        params: Record<string, string>,
+    ): Promise<void> => {
+        const repo = resolveRepository(res, params['id']);
+        if (repo === undefined) return;
+
+        try {
+            sendJson(res, 200, await remoteRepointOrchestrator.listClones(repo.Id));
+        } catch (err) {
+            sendOrchestratorError(res, err, false);
+        }
+    });
+
+    // ------------------------------------------------------------------
+    // POST /api/repositories/:id/repoint — re-point clone `origin` remotes
+    //   Body: { target?: CloneTarget, verify?: boolean }
+    //   With `target`: re-points that one clone -> CloneRepointResult.
+    //   Without: re-points every clone -> RepointResult (`verify` adds a probe).
+    // ------------------------------------------------------------------
+    router.post('/api/repositories/:id/repoint', async (
+        req: IncomingMessage,
+        res: ServerResponse,
+        params: Record<string, string>,
+    ): Promise<void> => {
+        const repo = resolveRepository(res, params['id']);
+        if (repo === undefined) return;
+
+        const body = await readObjectBody(req, res);
+        if (body === undefined) return;
+
+        const { target, verify } = body as { target?: unknown; verify?: unknown };
+
+        if (verify !== undefined && typeof verify !== 'boolean') {
+            sendError(res, 400, 'Field verify, when provided, must be a boolean.');
+            return;
+        }
+
+        let cloneTarget: CloneTarget | undefined;
+        if (target !== undefined) {
+            cloneTarget = parseCloneTarget(target);
+            if (cloneTarget === undefined) {
+                sendError(res, 400, 'Field target, when provided, must be { kind: "main" } or { kind: "workspace", projectId, workspaceId }.');
+                return;
+            }
+        }
+
+        try {
+            if (cloneTarget !== undefined) {
+                sendJson(res, 200, await remoteRepointOrchestrator.repointClone(repo.Id, cloneTarget));
+            } else {
+                sendJson(res, 200, await remoteRepointOrchestrator.repointRepository(repo.Id, { verify: verify === true }));
+            }
+        } catch (err) {
+            sendOrchestratorError(res, err, false);
+        }
+    });
+
+    // ------------------------------------------------------------------
+    // POST /api/repositories/:id/switch-credential
+    //   Body: { credentialId: string, url: string }
+    //   Response: { repository, clones, skippedStores }
+    //
+    //   Validation failures (unknown credential, unsafe URL, credential/URL
+    //   mismatch, duplicate URL) are 400 and leave registry and clones
+    //   untouched; clone failures are reported per clone in the result.
+    // ------------------------------------------------------------------
+    router.post('/api/repositories/:id/switch-credential', async (
+        req: IncomingMessage,
+        res: ServerResponse,
+        params: Record<string, string>,
+    ): Promise<void> => {
+        const repo = resolveRepository(res, params['id']);
+        if (repo === undefined) return;
+
+        const body = await readObjectBody(req, res);
+        if (body === undefined) return;
+
+        const { credentialId, url } = body as { credentialId?: unknown; url?: unknown };
+
+        if (typeof credentialId !== 'string' || credentialId === '') {
+            sendError(res, 400, 'Missing required field: credentialId (non-empty string).');
+            return;
+        }
+        if (typeof url !== 'string' || url.trim() === '') {
+            sendError(res, 400, 'Missing required field: url (non-empty string).');
+            return;
+        }
+        if (!(appConfig.gitCredentials ?? []).some((c) => c.id === credentialId)) {
+            sendError(res, 400, `Credential with ID "${credentialId}" does not exist in the application configuration.`);
+            return;
+        }
+
+        try {
+            const result = await credentialSwitchOrchestrator.switchCredential(repo.Id, { url, credentialId });
+            sendJson(res, 200, result);
+        } catch (err) {
+            // The orchestrator throws plain `Error` for rejected input (-> 400).
+            sendOrchestratorError(res, err, true);
+        }
     });
 }
