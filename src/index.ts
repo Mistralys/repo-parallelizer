@@ -9,7 +9,6 @@
  *   paralizer menu      → Interactive CLI menu
  *   paralizer serve     → Start the HTTP server directly (requires config.json)
  *   paralizer setup     → Run the setup wizard (no config.json required)
- *   paralizer docs      → Generate CTX documentation (no config.json required)
  *   paralizer custom-files <subcommand> → Manage a project's custom files (non-interactive)
  *   paralizer directives <subcommand> → Manage agent directives (non-interactive)
  *   paralizer repo-files <subcommand> → Manage a repository's files (non-interactive)
@@ -28,7 +27,6 @@ import { loadConfig } from './config/config.js';
 import { startServer } from './server/index.js';
 import { showMenu } from './cli/menu.js';
 import { runSetup } from './cli/setup.js';
-import { generateDocs } from './cli/docs.js';
 import {
     CUSTOM_FILES_HELP,
     createDefaultCustomFilesDeps,
@@ -85,10 +83,6 @@ const command = process.argv[2] ?? 'menu';
 
         case 'setup':
             await runSetup();
-            break;
-
-        case 'docs':
-            await generateDocs();
             break;
 
         case 'custom-files':
@@ -290,7 +284,6 @@ Commands:
   menu    Interactive CLI menu (default)
   serve   Start the GUI server directly
   setup   Run the setup wizard
-  docs    Generate CTX documentation
   custom-files  Manage a project's custom files (list, show, add, update, delete)
   directives    Manage agent directives (list, add, update, delete)
   repo-files    Manage a repository's files (list, show, add, update, delete)

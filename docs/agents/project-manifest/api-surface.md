@@ -2244,33 +2244,13 @@ const SETUP_DEFAULTS = {
 
 ---
 
-### Documentation Generator (`docs.ts`)
-
-```typescript
-function generateDocs(): Promise<void>
-```
-
-Runs `ctx generate` from the tool root to produce the `.context/` documentation bundle.
-
-**Behaviour:**
-1. Calls `isCtxAvailable()` (private) — uses `spawnSync('ctx', ['--version'], { stdio: 'ignore' })` to check PATH. Returns `true` when no spawn error occurs **and** the exit status is non-null.
-2. If `ctx` is found — spawns `ctx generate` from `getToolRoot()` with `stdio: ['ignore', 'inherit', 'inherit']` so the user sees real-time output. Resolves with a success or failure message based on the process exit code.
-3. If `ctx` is not found — prints an error and installation instructions (`https://github.com/context-hub/generator`) via `printError` / `printInfo`, then returns.
-
-**Error handling:**
-- Spawn errors (e.g. permission denied after the PATH check) are caught and reported via `printError`.
-- Non-zero exit codes print the code alongside the failure message.
-- `exit code ?? 1` is used as a defensive fallback for SIGKILL terminations.
-
----
-
 ### Interactive CLI Menu (`menu.ts`)
 
 ```typescript
 function showMenu(): Promise<void>
 ```
 
-Runs the interactive five-option CLI menu in a `while(true)` loop until the user quits or launches the GUI.
+Runs the interactive CLI menu in a `while(true)` loop until the user quits or launches the GUI.
 
 **Menu layout:**
 
@@ -2280,7 +2260,6 @@ repo-parallelizer vX.Y.Z
   [S] Setup — Run the setup wizard
   [C] Check install — Update dependencies and rebuild if stale
   [G] Launch GUI — Start server and open browser
-  [D] Generate Docs — Run CTX Generator
   [Q] Quit
 ```
 
@@ -2291,7 +2270,6 @@ repo-parallelizer vX.Y.Z
 | `s` | `await runSetup()` + `await pressAnyKeyToContinue()` | `break` → loops back to menu |
 | `c` | `await checkAndRepairInstall()` + `await pressAnyKeyToContinue()` | `break` → loops back to menu (a rebuild re-execs the process) |
 | `g` | `await launchGui()` | Does **not** return to menu — server keeps process alive |
-| `d` | `await generateDocs()` + `await pressAnyKeyToContinue()` | `break` → loops back to menu |
 | `q` | `return` | Exits `showMenu()` cleanly |
 
 **Private helpers (not exported):**

@@ -19,10 +19,6 @@ Paralizer ships a `paralizer` command (available after `npm link`). Without a gl
 
 Run `paralizer custom-files help`, `paralizer repo-files help`, `paralizer directives help` or `paralizer repo-roles help`, `paralizer remotes help` for the full option list of each command group.
 
-### Contributor command
-
-`paralizer docs` runs `ctx generate` from the tool root to regenerate this project's own documentation context. It requires the [CTX Generator](https://github.com/context-hub/generator) (`ctx`) on your PATH and is intended for contributors to Repository Parallelizer, not for general use. Without `ctx`, it prints installation instructions instead.
-
 ## Managing files from scripts and agents
 
 Each workspace's generated `AGENTS.md` points to the Paralizer install and to `paralizer help`, so scripts and agents can manage custom files from the command line:
