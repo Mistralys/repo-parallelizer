@@ -438,3 +438,56 @@ test('help documents copy and move', () => {
     assert.match(CUSTOM_FILES_HELP, /move\s+<project-id> <file> --to <target>/);
     assert.match(CUSTOM_FILES_HELP, /--workspace <ID>/);
 });
+
+test('workspace add/update/delete act on the workspace only and leave project files untouched', async () => {
+    const h = makeHarness();
+    new WorkspaceManager(h.pm).create('demo', 'DEV', 'Dev');
+    fs.mkdirSync(path.join(h.projectsFolder, 'demo', 'DEV'), { recursive: true });
+    const devPath = (...s: string[]) => path.join(h.projectsFolder, 'demo', 'DEV', ...s);
+
+    assert.strictEqual(await h.run('add', 'demo', '--workspace', 'DEV', '--file-name', 'w.txt', '--label', 'W', '--content', 'one'), EXIT_OK, h.stderr());
+    assert.strictEqual(fs.readFileSync(devPath('w.txt'), 'utf8'), 'one');
+    assert.ok(!fs.existsSync(h.workspacePath('w.txt')), 'other workspaces are not synced');
+    assert.deepStrictEqual(h.pm.listCustomFiles('demo'), []);
+    assert.strictEqual(h.pm.listWorkspaceCustomFiles('demo', 'DEV').length, 1);
+
+    assert.strictEqual(await h.run('update', 'demo', 'w.txt', '--workspace', 'DEV', '--content', 'two'), EXIT_OK, h.stderr());
+    assert.strictEqual(fs.readFileSync(devPath('w.txt'), 'utf8'), 'two');
+
+    assert.strictEqual(await h.run('update', 'demo', 'w.txt', '--workspace', 'DEV', '--directory', 'sub'), EXIT_OK, h.stderr());
+    assert.ok(!fs.existsSync(devPath('w.txt')), 'old copy removed on a path change');
+    assert.strictEqual(fs.readFileSync(devPath('sub', 'w.txt'), 'utf8'), 'two');
+
+    assert.strictEqual(await h.run('delete', 'demo', 'sub/w.txt', '--workspace', 'DEV'), EXIT_OK, h.stderr());
+    assert.ok(!fs.existsSync(devPath('sub', 'w.txt')));
+    assert.deepStrictEqual(h.pm.listWorkspaceCustomFiles('demo', 'DEV'), []);
+});
+
+test('workspace add/update/delete reject an unknown workspace and a project-level file reference', async () => {
+    const h = makeHarness();
+    h.pm.addCustomFile('demo', { Directory: '', FileName: 'p.txt', Label: 'P', Description: '', Content: 'p', ListInAgents: false });
+    assert.strictEqual(await h.run('add', 'demo', '--workspace', 'GHOST', '--file-name', 'w.txt', '--label', 'W', '--content', 'x'), EXIT_ERROR);
+    assert.strictEqual(await h.run('update', 'demo', 'p.txt', '--workspace', 'GHOST', '--content', 'y'), EXIT_ERROR);
+    assert.strictEqual(await h.run('delete', 'demo', 'p.txt', '--workspace', 'STABLE'), EXIT_ERROR);
+    assert.strictEqual(h.pm.listCustomFiles('demo').length, 1);
+});
+
+test('workspace add reports a sync failure with exit code 2 after saving', async () => {
+    const h = makeHarness();
+    const failing: CustomFilesCliDeps = {
+        ...h.deps,
+        artifacts: { ...h.deps.artifacts, regenerateWorkspace: () => { throw new Error('boom'); } },
+    };
+    const code = await runCustomFilesCommand(
+        ['add', 'demo', '--workspace', 'STABLE', '--file-name', 'w.txt', '--label', 'W', '--content', 'x'], failing,
+    );
+    assert.strictEqual(code, EXIT_SYNC_FAILED);
+    assert.match(h.stderr(), /boom/);
+    assert.strictEqual(h.pm.listWorkspaceCustomFiles('demo', 'STABLE').length, 1);
+});
+
+test('help documents --workspace for add / update / delete', () => {
+    assert.match(CUSTOM_FILES_HELP, /Options for add \/ update \/ delete:\n\s+--workspace <ID>/);
+    assert.match(CUSTOM_FILES_HELP, /custom-files add my-project --workspace DEV/);
+    assert.match(CUSTOM_FILES_HELP, /custom-files delete my-project marker\.txt --workspace DEV/);
+});

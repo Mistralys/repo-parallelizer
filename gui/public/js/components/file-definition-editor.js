@@ -46,9 +46,12 @@ import { createFormField, validateRequired } from './form-helpers.js';
  *   rendered between the path and actions columns (e.g. the project view's "In AGENTS.md" state).
  *   Omit it for a table that has no such per-file status concept.
  * @property {function(Object): void} onEdit - Called with the file when its Edit button is clicked.
- * @property {function(Object): void} [onTransfer] - When provided, each row gets a "Copy / Move"
- *   button that calls it with the file (the caller opens its own dialog). Omit it for a table
- *   whose files cannot be transferred.
+ * @property {function(Object): void} [onTransfer] - When provided, each row's "More actions"
+ *   disclosure menu gets a "Copy / Move" item that calls it with the file (the caller opens its own
+ *   dialog). Omit it for a table whose files cannot be transferred.
+ * @property {function(Object): void} [onSaveAsTemplate] - When provided, the disclosure menu gets a
+ *   "Save as template" item that calls it with the file. The row has no menu when neither this nor
+ *   `onTransfer` is given.
  * @property {function(Object): (void|Promise<void>)} onDelete - Called with the file when its Delete
  *   button is clicked. The row's Delete button is disabled for the duration of the returned promise
  *   and re-enabled only if it rejects — a resolution is assumed to be followed by the caller removing
@@ -70,6 +73,7 @@ export function buildFileDefinitionTable({
     statusColumn,
     onEdit,
     onTransfer,
+    onSaveAsTemplate,
     onDelete,
 }) {
     const table = document.createElement('table');
@@ -102,6 +106,7 @@ export function buildFileDefinitionTable({
         const labelCell = document.createElement('td');
         const labelEl = document.createElement('strong');
         labelEl.textContent = file.label;
+        labelCell.className = 'wrap-anywhere';
         labelCell.appendChild(labelEl);
         if (file.description) {
             const desc = document.createElement('div');
@@ -112,7 +117,7 @@ export function buildFileDefinitionTable({
         tr.appendChild(labelCell);
 
         const pathCell = document.createElement('td');
-        pathCell.className = 'font-mono';
+        pathCell.className = 'font-mono wrap-anywhere';
         pathCell.textContent = formatPath(file);
         tr.appendChild(pathCell);
 
@@ -136,15 +141,10 @@ export function buildFileDefinitionTable({
         editBtn.setAttribute('aria-label', `Edit ${file.label}`);
         editBtn.addEventListener('click', () => onEdit(file));
 
-        let transferBtn = null;
-        if (onTransfer) {
-            transferBtn = document.createElement('button');
-            transferBtn.type = 'button';
-            transferBtn.className = 'btn btn-secondary btn-sm';
-            transferBtn.textContent = 'Copy / Move';
-            transferBtn.setAttribute('aria-label', `Copy or move ${file.label}`);
-            transferBtn.addEventListener('click', () => onTransfer(file));
-        }
+        const menuItems = [];
+        if (onTransfer) menuItems.push({ text: 'Copy / Move', run: () => onTransfer(file) });
+        if (onSaveAsTemplate) menuItems.push({ text: 'Save as template', run: () => onSaveAsTemplate(file) });
+        const moreMenu = menuItems.length > 0 ? buildRowActionsMenu(file, menuItems) : null;
 
         const delBtn = document.createElement('button');
         delBtn.type = 'button';
@@ -161,7 +161,7 @@ export function buildFileDefinitionTable({
         });
 
         actionsCell.appendChild(editBtn);
-        if (transferBtn) actionsCell.appendChild(transferBtn);
+        if (moreMenu) actionsCell.appendChild(moreMenu);
         actionsCell.appendChild(delBtn);
         tr.appendChild(actionsCell);
         tbody.appendChild(tr);
@@ -173,6 +173,105 @@ export function buildFileDefinitionTable({
     wrap.className = 'custom-files-table-wrap';
     wrap.appendChild(table);
     return wrap;
+}
+
+// ---------------------------------------------------------------------------
+// Row actions disclosure menu
+// ---------------------------------------------------------------------------
+
+/** Counter giving every menu panel a unique id for `aria-controls`. */
+let rowMenuSeq = 0;
+
+/** Open row menus (at most one at a time): closer -> container element. */
+const openRowMenus = new Map();
+let outsideClickBound = false;
+
+/** Closes every open row menu except `except`. */
+function closeRowMenus(except) {
+    for (const close of [...openRowMenus.keys()]) {
+        if (close !== except) close();
+    }
+}
+
+/**
+ * Builds a disclosure menu: a `<button>` trigger (`aria-expanded` / `aria-controls`)
+ * toggling a panel of plain buttons. Deliberately not `role="menu"` — that would
+ * promise arrow-key handling this component does not implement — and the panel
+ * stays in normal flow inside the actions cell (no absolute positioning), so the
+ * table wrapper's `overflow-x: auto` can never clip it. The browser's native
+ * button behaviour gives Enter / Space activation; Escape closes and refocuses
+ * the trigger; a click outside, or opening another row's menu, closes it.
+ *
+ * @param {Object} file - Normalised file (its label names the trigger).
+ * @param {Array<{ text: string, run: function(): void }>} items
+ * @returns {HTMLElement}
+ */
+function buildRowActionsMenu(file, items) {
+    if (!outsideClickBound) {
+        outsideClickBound = true;
+        document.addEventListener('click', (event) => {
+            for (const [close, menu] of [...openRowMenus]) {
+                if (!menu.contains(event.target)) close();
+            }
+        });
+    }
+
+    const container = document.createElement('div');
+    container.className = 'row-actions-menu';
+
+    const panelId = `row-actions-panel-${++rowMenuSeq}`;
+    const trigger = document.createElement('button');
+    trigger.type = 'button';
+    trigger.className = 'btn btn-secondary btn-sm row-actions-trigger';
+    trigger.textContent = 'More';
+    trigger.setAttribute('aria-label', `More actions for ${file.label}`);
+    trigger.setAttribute('aria-expanded', 'false');
+    trigger.setAttribute('aria-controls', panelId);
+
+    const panel = document.createElement('div');
+    panel.id = panelId;
+    panel.className = 'row-actions-panel';
+    panel.hidden = true;
+
+    function setOpen(open) {
+        panel.hidden = !open;
+        trigger.setAttribute('aria-expanded', String(open));
+        if (open) openRowMenus.set(close, container);
+        else openRowMenus.delete(close);
+    }
+    function close() { setOpen(false); }
+
+    trigger.addEventListener('click', () => {
+        const willOpen = panel.hidden;
+        if (willOpen) closeRowMenus(close);
+        setOpen(willOpen);
+    });
+    container.addEventListener('keydown', (event) => {
+        if (event.key === 'Escape' && !panel.hidden) {
+            event.stopPropagation();
+            close();
+            trigger.focus();
+        }
+    });
+
+    for (const item of items) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'btn btn-secondary btn-sm';
+        btn.textContent = item.text;
+        btn.addEventListener('click', () => {
+            close();
+            // The clicked item is hidden now; park focus on the trigger so a dialog opened by
+            // the item restores focus there when it closes.
+            trigger.focus();
+            item.run();
+        });
+        panel.appendChild(btn);
+    }
+
+    container.appendChild(trigger);
+    container.appendChild(panel);
+    return container;
 }
 
 // ---------------------------------------------------------------------------
@@ -195,6 +294,8 @@ export function buildFileDefinitionTable({
  *   "will be written to" path preview from the raw, not-yet-validated directory and file name
  *   field values. Defaults to a plain `directory/fileName` join with no tidying. Pass the view's
  *   own path-formatting helper (e.g. `formatCustomFilePath`) to match its exact tidying rules.
+ * @property {string} [newTitle] - Heading of the form when `file` is `null`. Defaults to
+ *   `"New Custom File"`; the Templates view passes `"New Template"`.
  * @property {function(Object): Promise<void>} onSave - Called with the save payload
  *   (`{ label, directory, fileName, description, content, listInAgents[, executable] }` —
  *   the `executable` key is present only when `showExecutable` is `true`). Must reject with
@@ -219,6 +320,7 @@ export function buildFileDefinitionEditor({
     pathPrefixLabel = '',
     computeExecutableHint,
     formatPathPreview = defaultFormatPathPreview,
+    newTitle = 'New Custom File',
     onSave,
     onDelete,
     onClose,
@@ -234,7 +336,7 @@ export function buildFileDefinitionEditor({
 
     const title = document.createElement('h4');
     title.className = 'form-section-title';
-    title.textContent = isEdit ? `Edit "${initial.label}"` : 'New Custom File';
+    title.textContent = isEdit ? `Edit "${initial.label}"` : newTitle;
     form.appendChild(title);
 
     const labelField = createFormField('Label', 'text', 'label', {

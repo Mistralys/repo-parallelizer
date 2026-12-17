@@ -13,6 +13,7 @@
  *   #/projects/:id/workspaces/:wid/branch-switch → Branch Switch       (WP-017)
  *   #/settings                                   → Settings, General tab (WP-009)
  *   #/settings/:tab                              → Settings tab deep link (`general`, `storage`)
+ *   #/templates                                  → Templates (file templates)
  *   #/error-log                                  → Error Log           (WP-011)
  *   #/notes                                      → Notes Collected     (WP-008)
  *   #/docs/git-tokens                              → Git Credentials Setup Docs
@@ -29,6 +30,7 @@ import { renderBranchSwitch, setRouter as setBranchSwitchRouter } from './views/
 import { renderSettings }                                from './views/settings.js';
 import { renderErrorLog }                                from './views/error-log.js';
 import { renderNotesCollected }                          from './views/notes-collected.js';
+import { renderTemplates }                               from './views/templates.js';
 import { createThemeToggle }                             from './components/theme-toggle.js';
 import { initNavHighlight }                              from './utils/nav-highlight.js';
 import { initNavBadge }                                  from './components/nav-badge.js';
@@ -74,6 +76,9 @@ router.register('#/error-log', renderErrorLog);
 
 // Notes Collected (WP-008)
 router.register('#/notes', renderNotesCollected);
+
+// Templates (file templates)
+router.register('#/templates', renderTemplates);
 
 // Documentation: Git Credentials Setup
 router.register('#/docs/git-tokens', renderDocsGitTokens);

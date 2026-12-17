@@ -682,6 +682,7 @@ class ProjectManager {
     updateWorkspaceCustomFile(projectId: string, workspaceId: string, fileId: string, input: CustomFileInput): { previous: CustomFile; updated: CustomFile }
     removeWorkspaceCustomFile(projectId: string, workspaceId: string, fileId: string): CustomFile
     transferCustomFile(source: CustomFileOwner, fileId: string, target: CustomFileOwner, mode: CustomFileTransferMode, overrides?: { Directory?: string; FileName?: string }): { created: CustomFile; removed?: CustomFile }  // copy|move to another owner of the SAME level (project→project, workspace→workspace of one project); target validated like an add; a move = add to target, then remove source (failure leaves the source intact); throws on level mismatch / same-owner move / bad mode
+    createCustomFileFromTemplate(template: FileTemplate, target: CustomFileOwner, path: { directory: string; fileName: string }): CustomFile  // add-half of template use: label/description/content/ListInAgents from the template at the passed path, fresh Id, no provenance; collisions, reserved names and limits as for add; caller resolves, gates and classifies
     listDirectives(projectId: string, scope: DirectiveScope): AgentDirective[]        // [] when the scope has none
     addDirective(projectId: string, scope: DirectiveScope, input: AgentDirectiveInput): AgentDirective   // validates via validateDirectiveInput(); UUID Id
     updateDirective(projectId: string, scope: DirectiveScope, directiveId: string, input: AgentDirectiveInput): AgentDirective
@@ -765,6 +766,64 @@ validateRepositoryRole(raw: string): string  // '' when empty after trim (= clea
 > `removeRepository()` drops the repository's role entry. An emptied `RepositoryRoles` map is deleted from the stored JSON to keep the legacy shape. As of WP-011 this is the data layer only; no route or generated-file rendering consumes the roles yet.
 
 ---
+
+### File Templates (`src/models/template/`)
+
+#### File template model (`file-template.ts`)
+
+```typescript
+interface FileTemplate { Id: string /* UUID */; Directory: string; FileName: string; Label: string; Description: string; Content: string; ListInAgents: boolean; DateModified: string }  // same field set as CustomFile
+type FileTemplateInput = CustomFileInput
+interface TemplateRef { storeId: string; templateId: string }
+interface TemplateFileClassification { executable: boolean; autoExecuting: boolean }
+interface TemplateUseResolution {
+  template: FileTemplate; directory: string; fileName: string;   // final path (template defaults or overrides)
+  crossStore: boolean; executable: boolean; autoExecuting: boolean;
+  riskAcknowledgementRequired: boolean;                           // D3: flagged template from a folder store
+}
+
+validateFileTemplateInput(input: FileTemplateInput): FileTemplateInput   // validateCustomFileInput(input, []); throws Error with a user-presentable message; templates may share a path
+classifyTemplateFile(relativePath: string, content: string): TemplateFileClassification  // the single classifier: isExecutableFile + isAutoExecutingConfigPath; used by the preview, resolveForUse and the risk gate
+```
+
+#### Use policy (`template-policy.ts`)
+
+```typescript
+type TemplateUseMode = 'copy'                          // widens when links arrive
+type TemplateCopyRule = 'any-store' | 'same-store'
+const TEMPLATE_COPY_RULE: TemplateCopyRule = 'any-store'   // decision D1
+assertTemplateUsable(request: { templateStoreId; targetStoreId; mode: TemplateUseMode }, copyRule = TEMPLATE_COPY_RULE): { crossStore: boolean }  // throws Error when the rule forbids it
+```
+
+> `copyRule` is a test seam only; production callers pass nothing.
+
+#### TemplateManager (`template.manager.ts`)
+
+Stateless; built from the `StoreRegistry` (`createCoreServices().templateManager`, and in `startServer`). Templates live in the store chosen at creation and never move (D2): there is no move method.
+
+```typescript
+type TemplateManagerRegistry = Pick<StoreRegistry, 'listStores' | 'getBackend'>
+interface TemplateListEntry extends FileTemplate { StoreId: string; StoreName: string; Executable: boolean; AutoExecuting: boolean }  // flags classify the default path
+interface UnavailableTemplateStore { storeId: string; storeName: string; status: string }
+interface TemplateListResult { templates: TemplateListEntry[]; unavailableStores: UnavailableTemplateStore[] }
+interface TemplatePathOverrides { directory?: string; fileName?: string }
+interface TemplateMutationEvent { operation: 'create-template' | 'update-template' | 'delete-template'; storeId: string; template: FileTemplate }
+type TemplateMutationListener = (event: TemplateMutationEvent) => void   // must not throw; a throwing listener is ignored
+// src/orchestration/template-audit.ts: createTemplateAuditListener(errorLogManager) -> listener writing one `store-audit` entry per event via appendStoreAudit()
+
+class TemplateManager {
+    constructor(registry: TemplateManagerRegistry, copyRule?: TemplateCopyRule, onMutation?: TemplateMutationListener)  // copyRule: test seam only; onMutation is called after each create/update/delete in a FOLDER store (never the default store)
+    list(): TemplateListResult                                  // merged over available stores; unavailable stores skipped and named
+    get(ref: TemplateRef): FileTemplate                         // NotFoundError / StoreUnavailableError
+    create(storeId: string, input: FileTemplateInput): FileTemplate   // fresh UUID; StoreReadOnlyError when not writable
+    update(ref: TemplateRef, input: FileTemplateInput): FileTemplate  // keeps Id and store
+    remove(ref: TemplateRef): FileTemplate                      // returns the removed definition
+    createFromCustomFile(storeId: string, file: CustomFile): FileTemplate  // fresh Id, no provenance
+    resolveForUse(ref: TemplateRef, targetStoreId: string, pathOverrides?: TemplatePathOverrides): TemplateUseResolution
+}
+```
+
+> `resolveForUse` runs `assertTemplateUsable(..., 'copy')` first (a rejection propagates unchanged), reads the template backend exactly once, validates the final path with the custom-file rules, classifies it once via `classifyTemplateFile`, and sets `riskAcknowledgementRequired` (the sole definition of D3) only for a flagged template from a folder store. `targetStoreId` is the target project's store (`StoreRegistry.locate(projectId).storeId`).
 
 ## Orchestration (`src/orchestration/`)
 
@@ -1457,6 +1516,29 @@ function customFileContentPath(file: Pick<CustomFile, 'Id' | 'FileName'>): strin
 >
 > **`serialiseProject()` contract:** throws when a `Repositories` ID has no matching reference in `repoRefs`; a folder backend must pass references covering every ID (aliased records preserved). An absent/empty reference `Url` is accepted on parse (alias-only); a non-empty one must pass `isSafeStoreRepositoryUrl()`.
 
+### Store Template File (`store-template-file.ts`) — pure (no fs)
+
+The only module that knows the store template layout (paths relative to the store root): `templates/{id}/template.json` (definition, no content) and `templates/{id}/content/{FileName}` (raw bytes; the `content/` level keeps a file named `template.json` from colliding with the definition). Reads through `StoreFileSource` rooted at the store root.
+
+```typescript
+const STORE_TEMPLATES_DIR = 'templates';
+const STORE_TEMPLATE_FILE = 'template.json';
+const STORE_MAX_TEMPLATES = 200;
+const STORE_TEMPLATE_FILE_MAX_BYTES = 64 * 1024;
+type ParseTemplateResult = { ok: true; template: FileTemplate } | { ok: false; problems: StoreProblem[] };
+interface ParseTemplatesResult { templates: FileTemplate[]; problems: StoreProblem[] }
+interface TemplateContentBudget { totalBytes: number }
+
+function serialiseTemplate(template: FileTemplate): StoreFileSet   // content first, definition last; throws when invalid
+function parseTemplate(source: StoreFileSource, templateId: string, budget?: TemplateContentBudget): ParseTemplateResult
+function parseTemplates(source: StoreFileSource): ParseTemplatesResult // sorted; caps at STORE_MAX_TEMPLATES
+function computeTemplateFingerprint(template: FileTemplate): string    // sha256 hex; excludes DateModified
+function templateDefinitionPath(id: string): string
+function templateContentPath(template: Pick<FileTemplate, 'Id' | 'FileName'>): string
+```
+
+> Problem codes: `invalid-template`, `too-many-templates`. Hostile input (bad IDs, symlinked or missing content, oversized content, an exceeded `STORE_MAX_TOTAL_CONTENT_BYTES` budget shared across a store read, marker text) excludes the template with a `StoreProblem`; output is bounded to 50 problems. Field validation reuses `validateFileTemplateInput`.
+
 ### Store Local State (`store-local-state.ts`)
 
 Machine-local overlay of ONE folder store: `{storageFolder}/stores-state/{storeId}.json` (`SchemaVersion: 1`). Holds Activity, Notes, repository aliases, the last-known project snapshot and the reviewed fingerprint. Model layer: imports Storage and `src/utils` only.
@@ -1551,6 +1633,22 @@ class DefaultProjectStore implements ProjectStoreBackend {
 > **ID validation:** every path-building entry point requires a kebab-case project ID. `read`/`has`/`readLocalState` report not found for an invalid ID without touching the filesystem; `write`/`remove`/`rename`/`writeLocalState` throw a plain `Error` before creating or changing any file (closes path traversal such as `../repositories`). `ProjectManager` validates IDs itself before delegating (`create`, `rename`, `assertIdFree`).
 
 ```typescript
+// template-store-backend.ts — ProjectStoreBackend extends this, so one backend per store serves projects and templates
+interface TemplateStoreListResult { templates: FileTemplate[]; problems: StoreProblem[] }
+interface TemplateStoreBackend {
+    listTemplates(): TemplateStoreListResult          // valid templates; invalid ones excluded with a StoreProblem (code 'invalid-template'); an unreadable store lists none
+    readTemplate(id: string): FileTemplate | undefined   // undefined when absent, invalid or the ID is invalid
+    writeTemplate(template: FileTemplate): void       // create or replace by Id; Error for an invalid template/ID; StoreReadOnlyError unless writable (folder store)
+    removeTemplate(id: string): void                  // NotFoundError when absent; Error for an invalid ID; StoreReadOnlyError unless writable
+}
+// store-template-file.ts additionally exports isValidTemplateId(id): id is string
+```
+
+> **Templates in `DefaultProjectStore`:** one lazily created document `{storageFolder}/file-templates.json` (`{ SchemaVersion: 1, Templates: [...] }`, content inline), written with `writeJsonFileAtomic`. A read never creates it, so a store without templates keeps its files byte-identical; `projects-index.json` is never touched by template operations. Entries failing validation are excluded with an `invalid-template` problem; an unreadable, malformed or newer-schema file yields one problem and no templates.
+>
+> **Templates in `FolderProjectStore`:** `.workspace/templates/{id}/template.json` plus raw content at `.workspace/templates/{id}/content/{FileName}`, read through `store-template-file.ts` (`parseTemplate`/`parseTemplates`, rooted at `.workspace/`) and written by `writeTemplate()`/`removeTemplate()`, which are part of the write funnel: `assertWritable()`, `guardedStorePath()` on every write, atomic files (content first, definition last), orphan removal under `content/` for a renamed file. A symlinked `templates/` folder is refused (`StoreReadOnlyError` on writes, a `path-refused` problem on reads). `computeContentFingerprint()` appends one `@template:{id}:{fingerprint}` line per template (ID order, via `computeTemplateFingerprint()`) only when at least one template exists, so a store without templates keeps its pre-templates fingerprint.
+
+```typescript
 // folder-project-store.ts
 export { STORE_PATH_REFUSED }   // re-export; declared in store.types.ts (avoids an import cycle with store-marker.ts)
 const ALIAS_COLLISION = 'alias-collision'
@@ -1564,9 +1662,11 @@ class FolderProjectStore implements ProjectStoreBackend {
         repositories: LocalRepositoryLookup,
         locations: FolderStoreLocations,        // required: see overlap note below
     )                                           // kind 'folder', storeId = registration.id
+    writeTemplate(template: FileTemplate): void // funnel writer, see TemplateStoreBackend
+    removeTemplate(id: string): void            // funnel writer, see TemplateStoreBackend
     writeMarker(marker: StoreMarker): void      // the only store.json writer; atomic; StoreReadOnlyError on overlap
     getMarker(): StoreMarker | undefined        // parsed store.json; undefined when missing/unreadable/unsupported
-    computeContentFingerprint(): string | undefined   // sha256 over per-project fingerprints in ID order; machine-local state never contributes; undefined when unreadable
+    computeContentFingerprint(): string | undefined   // sha256 over per-project fingerprints in ID order, plus template fingerprints only when templates exist; machine-local state never contributes; undefined when unreadable
     readStoreSide(id: string): ParsedProject | undefined  // project as the store holds it (store-side repo IDs, no alias translation, no local state, plus repository references); undefined when absent/invalid/unreadable; used by StoreOrchestrator.previewStore
 }
 ```
@@ -1652,7 +1752,8 @@ interface StorePreviewCustomFile { path: string; label: string; executable: bool
 interface StorePreviewRepository { id: string; name: string; url: string }
 interface StorePreviewProject { id: string; name: string; directives: { project: number; workspaces: number }; customFiles: StorePreviewCustomFile[]; repositories: StorePreviewRepository[] }
 interface StoreConflictEntry { projectId: string; ownerStoreId: string }
-interface StorePreview { path: string; marker: { id: string; name: string; description?: string }; status: StoreStatusCode; problems: StoreProblem[]; projects: StorePreviewProject[]; conflicts: StoreConflictEntry[]; idRegistered: boolean; hasLocalState: boolean }
+interface StorePreviewTemplate { id: string; path: string /* default directory/fileName */; label: string; executable: boolean; autoExecuting: boolean }   // classified by classifyTemplateFile, like StorePreviewCustomFile
+interface StorePreview { path: string; marker: { id: string; name: string; description?: string }; status: StoreStatusCode; problems: StoreProblem[]; projects: StorePreviewProject[]; templates: StorePreviewTemplate[]; conflicts: StoreConflictEntry[]; idRegistered: boolean; hasLocalState: boolean }
 interface CreateStoreInput { path: string; id: string; name: string; description?: string }
 interface EditStoreInput { name?: string; description?: string; path?: string; trustAcknowledged?: boolean }   // empty description clears it; trustAcknowledged must be strictly `true` to re-point
 class StoreTrustRequiredError extends Error {   // exported from store-orchestrator.ts; deliberately not a ConflictError (missing consent, not a state clash)
@@ -1969,7 +2070,7 @@ Non-interactive `paralizer custom-files <list|show|add|update|delete|copy|move|h
 ```typescript
 const EXIT_OK = 0; const EXIT_ERROR = 1; const EXIT_SYNC_FAILED = 2;   // 2 = saved, workspace sync failed
 interface CustomFilesCliDeps {
-    projectManager: Pick<ProjectManager, 'listCustomFiles' | 'addCustomFile' | 'updateCustomFile' | 'removeCustomFile' | 'listWorkspaceCustomFiles' | 'transferCustomFile'>;
+    projectManager: Pick<ProjectManager, 'listCustomFiles' | 'addCustomFile' | 'updateCustomFile' | 'removeCustomFile' | 'listWorkspaceCustomFiles' | 'addWorkspaceCustomFile' | 'updateWorkspaceCustomFile' | 'removeWorkspaceCustomFile' | 'transferCustomFile'>;
     artifacts: Pick<WorkspaceArtifactsOrchestrator, 'regenerateProject' | 'removeCustomFileCopies' | 'regenerateWorkspace' | 'removeWorkspaceCustomFileCopy'>;
     readStdin: () => Promise<string>; out: (text: string) => void; err: (text: string) => void;   // raw writers: runCustomFilesCommand wraps them once with terminalSafeWriters()
     stdoutIsTerminal: boolean;   // required; default factory sets process.stdout.isTTY === true; only false makes `show` content byte-exact
@@ -2025,6 +2126,7 @@ createDefaultRepoRolesDeps(): RepoRolesCliDeps                              // l
 - **Subcommands:** `list <project-id> [repo-id]` reports every repository of the project (or only `repo-id`), showing `(no role)` for an empty role; `--json` prints `[{ repositoryId, role }]`. `set <project-id> <repo-id> --text <text>` requires a non-blank `--text`; `clear <project-id> <repo-id>` removes the role (stores an empty text).
 - **Validation:** the project must exist and `repo-id` must be listed in it (checked before mutating); role text is validated by `ProjectManager.setRepositoryRole()` (single paragraph, max 500 characters, no generated-marker text).
 - **Sync and exit codes:** every `set`/`clear` is followed by `refreshProjectIndexes()`. 0 = success, 1 = error (nothing changed), 2 = saved but sync failed. `help` exits 0; calling with no subcommand prints help and exits 1.
+
 
 #### `src/cli/remotes.ts`
 
@@ -2130,6 +2232,23 @@ createStoreServices(): StoreServices   // createCoreServices() plus both store o
 > **Exit codes:** `0` ok, `1` usage error or refused/unknown input, `2` a sync/regeneration step failed.
 >
 > **Shared wiring:** `createDefaultStorageDeps()` and `createDefaultRegenerateDeps()` both use `createStoreServices()`; `createDefaultCustomFilesDeps()`, `createDefaultDirectivesDeps()`, `createDefaultRepoFilesDeps()` and `createDefaultRepoRolesDeps()` take their collaborators from `createCoreServices()` (same return shapes, no store orchestrators built). Store registrations from every CLI group are therefore read from and written to `getConfigPath()` (honours `PARALIZER_CONFIG_PATH`).
+
+## Templates CLI (`src/cli/templates.ts`)
+
+`paralizer templates <list|show|add|update|delete|save|use>`; see the CLI/REST parity entry for `templates` in `constraints.md`.
+
+```ts
+interface TemplatesCliDeps {
+    templateManager: Pick<TemplateManager, 'list' | 'listInStore' | 'get' | 'create' | 'update' | 'remove' | 'createFromCustomFile' | 'resolveForUse'>;
+    projectManager: Pick<ProjectManager, 'getStoreIdOf' | 'listCustomFiles' | 'listWorkspaceCustomFiles' | 'createCustomFileFromTemplate'>;
+    artifacts: Pick<WorkspaceArtifactsOrchestrator, 'regenerateProject' | 'regenerateWorkspace'>;
+    readStdin: () => Promise<string>; out: (text: string) => void; err: (text: string) => void;   // raw writers, wrapped once with terminalSafeWriters()
+    stdoutIsTerminal: boolean;
+}
+const TEMPLATES_HELP: string
+runTemplatesCommand(args: string[], deps: TemplatesCliDeps): Promise<number>   // args after "templates"; exit 0 / 1 (error, nothing changed) / 2 (saved, sync failed)
+createDefaultTemplatesDeps(): TemplatesCliDeps                                  // from createCoreServices()
+```
 
 ## Regenerate CLI (`src/cli/regenerate.ts`)
 

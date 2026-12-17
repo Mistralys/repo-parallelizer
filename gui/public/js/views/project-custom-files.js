@@ -28,6 +28,10 @@ import { showToast } from '../components/toast.js';
 import { showConfirm } from '../components/confirm-dialog.js';
 import { buildFileDefinitionTable, buildFileDefinitionEditor } from '../components/file-definition-editor.js';
 import { showCustomFileTransferDialog } from '../components/custom-file-transfer-dialog.js';
+import { showCustomFileFromTemplateDialog } from '../components/custom-file-from-template-dialog.js';
+import { showCustomFileSaveAsTemplateDialog } from '../components/custom-file-save-as-template-dialog.js';
+import { normaliseTemplate, storeLabel } from './templates.js';
+import { DEFAULT_STORE_ID } from '../utils/constants.js';
 
 /** Extensions that the server marks executable (mirror of `isExecutableFile`). */
 const EXECUTABLE_EXTENSIONS = ['.sh', '.bash', '.zsh', '.ksh', '.command'];
@@ -93,6 +97,16 @@ export function isExecutableHint(fileName, content) {
  *   The owners a file can be copied/moved to (same hierarchy level; the file's own owner flagged `self`).
  * @property {function(string, { mode: string, targetId: string, directory: string, fileName: string }): Promise<Object>} transfer -
  *   Copies/moves a file (by ID) to the target, already bound to the source owner.
+ * @property {string} [templateContextLabel] - Context line of the from-template dialog (names the project or workspace).
+ * @property {function(): Promise<{ templates: Object[], unavailableStores: Array<{ id: string, name: string }> }>} [loadTemplates] -
+ *   Merged template list (raw API shape). When absent, the **New from template** button is not rendered.
+ * @property {function(string, string, { directory?: string, fileName?: string }): Promise<Object>} [resolveTemplate] -
+ *   Advisory resolve of `(storeId, templateId, overrides)` for this owner.
+ * @property {function({ templateStoreId: string, templateId: string, directory?: string, fileName?: string, acknowledgeRisk?: boolean }): Promise<Object>} [createFromTemplate] -
+ *   Copies a template into this owner as a custom file.
+ * @property {function(string, string): Promise<Object>} [saveAsTemplate] -
+ *   `(fileId, storeId)`: saves a file of this owner as a new template in the store, already bound to the owner.
+ *   When absent, the row menu has no **Save as template** item.
  */
 
 /**
@@ -121,6 +135,11 @@ function projectScope(projectId) {
         transfer: (fileId, t) => api.projects.customFiles.transfer(projectId, fileId, {
             mode: t.mode, targetProjectId: t.targetId, directory: t.directory, fileName: t.fileName,
         }),
+        templateContextLabel: `Project "${projectId}"`,
+        loadTemplates: () => api.templates.list(),
+        resolveTemplate: (storeId, templateId, overrides) => api.templates.resolve(storeId, templateId, { projectId, ...overrides }),
+        createFromTemplate: (payload) => api.projects.customFiles.fromTemplate(projectId, payload),
+        saveAsTemplate: (fileId, storeId) => api.templates.fromCustomFile(storeId, { projectId, fileId }),
     };
 }
 
@@ -171,6 +190,13 @@ export function buildCustomFilesSection(projectId, rawFiles, onRefresh, scope = 
 
     addBtn.addEventListener('click', () => openEditor(null));
 
+    const templateBtn = document.createElement('button');
+    templateBtn.type = 'button';
+    templateBtn.className = 'btn btn-secondary btn-sm';
+    templateBtn.textContent = 'New from template';
+    templateBtn.hidden = typeof scope.loadTemplates !== 'function';
+    templateBtn.addEventListener('click', () => openFromTemplateDialog(scope, templateBtn, onRefresh));
+
     if (files.length === 0) {
         const empty = document.createElement('p');
         empty.className = 'empty-state-inline text-secondary';
@@ -182,7 +208,8 @@ export function buildCustomFilesSection(projectId, rawFiles, onRefresh, scope = 
 
     const toolbar = document.createElement('div');
     toolbar.className = 'custom-files-toolbar';
-    toolbar.appendChild(addBtn);
+    toolbar.append(addBtn);
+    if (!templateBtn.hidden) toolbar.append(templateBtn);
     section.appendChild(toolbar);
     section.appendChild(editorSlot);
 
@@ -209,6 +236,7 @@ function buildFileTable(scope, files, openEditor, onRefresh) {
         },
         onEdit: openEditor,
         onTransfer: (file) => openTransferDialog(scope, file, onRefresh),
+        onSaveAsTemplate: typeof scope.saveAsTemplate === 'function' ? (file) => openSaveAsTemplateDialog(scope, file) : undefined,
         onDelete: async (file) => {
             // Lets a cancel/Escape rejection from showConfirm propagate unchanged — the
             // table's own catch just re-enables the Delete button, with no toast, matching
@@ -286,4 +314,73 @@ async function openTransferDialog(scope, file, onRefresh) {
     if (mode === null) return;
     showToast(`Custom file "${file.label}" ${mode === 'move' ? 'moved' : 'copied'}.`, 'success');
     await onRefresh();
+}
+
+/**
+ * Opens the from-template dialog; refreshes the list after a successful copy.
+ * A failure to load the templates is reported with an error toast (no dialog).
+ *
+ * @param {CustomFilesScope} scope
+ * @param {HTMLElement} opener - The button that opened the dialog (receives focus back).
+ * @param {function(): Promise<void>} onRefresh
+ * @returns {Promise<void>}
+ */
+async function openFromTemplateDialog(scope, opener, onRefresh) {
+    let loaded;
+    try {
+        loaded = await scope.loadTemplates();
+    } catch (err) {
+        showToast(err.message || 'Failed to load the templates.', 'error');
+        return;
+    }
+    const templates = (loaded.templates || []).map((raw) => {
+        const t = normaliseTemplate(raw);
+        return { id: t.id, storeId: t.storeId, storeLabel: storeLabel(t.storeId, t.storeName), label: t.label, directory: t.directory, fileName: t.fileName };
+    });
+    // Keep the opener as the focus-restore target even if the click moved focus.
+    opener.focus();
+    const created = await showCustomFileFromTemplateDialog({
+        contextLabel: scope.templateContextLabel,
+        templates,
+        unavailableStores: loaded.unavailableStores || [],
+        resolve: (t, overrides) => scope.resolveTemplate(t.storeId, t.id, overrides),
+        loadContent: async (t) => normaliseTemplate(await api.templates.get(t.storeId, t.id)).content,
+        submit: (payload) => scope.createFromTemplate(payload),
+    });
+    if (created === null) return;
+    showToast('Custom file created from the template.', 'success');
+    await onRefresh();
+}
+
+/**
+ * Opens the save-as-template dialog for `file` and reports the result with a
+ * toast. The list does not change, so nothing is refreshed. A failure to load
+ * the stores is reported with an error toast (no dialog).
+ *
+ * @param {CustomFilesScope} scope
+ * @param {ReturnType<typeof normaliseCustomFile>} file
+ * @returns {Promise<void>}
+ */
+async function openSaveAsTemplateDialog(scope, file) {
+    let all;
+    try {
+        all = await api.stores.list();
+    } catch (err) {
+        showToast(err.message || 'Failed to load the stores.', 'error');
+        return;
+    }
+    // Only stores that are ready (and not read-only) can take a template.
+    const stores = (Array.isArray(all) ? all : [])
+        .filter((s) => s.status === 'ready' && s.writable !== false)
+        .map((s) => ({ value: s.storeId, label: storeLabel(s.storeId, s.name) }));
+    const saved = await showCustomFileSaveAsTemplateDialog({
+        file,
+        path: formatCustomFilePath(file.directory, file.fileName),
+        stores,
+        defaultStoreId: DEFAULT_STORE_ID,
+        save: (storeId) => scope.saveAsTemplate(file.id, storeId),
+    });
+    if (saved === null) return;
+    const name = normaliseTemplate(saved.template || {}).label || file.label;
+    showToast(`Template "${name}" saved to ${saved.storeLabel}.`, 'success');
 }

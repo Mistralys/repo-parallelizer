@@ -107,3 +107,51 @@ test('a load failure is shown as an alert instead of the list', async () => {
     assert.ok(alert);
     assert.equal(alert.textContent, 'Workspace not found.');
 });
+
+test('New from template: lists templates, resolves per project, and posts to the workspace endpoint', async () => {
+    stored = [];
+    const tpl = { Id: 't1', StoreId: 'default', StoreName: 'Default', Label: 'Notes', Directory: 'docs', FileName: 'notes.md' };
+    api.templates.list = async () => ({ templates: [tpl], unavailableStores: [] });
+    api.templates.get = async () => ({ ...tpl, Content: 'hello' });
+    api.templates.resolve = async (sid, tid, data) => {
+        calls.push({ op: 'resolve', sid, tid, data });
+        return { directory: 'docs', fileName: 'notes.md', notices: { executable: false, autoExecuting: false, crossStore: false }, riskAcknowledgementRequired: false };
+    };
+    api.workspaces.customFiles.fromTemplate = async (pid, wid, data) => { calls.push({ op: 'fromTemplate', pid, wid, data }); return { Id: 'n1' }; };
+    const section = await mount();
+    const btn = [...section.querySelectorAll('button')].find((b) => b.textContent === 'New from template');
+    assert.ok(btn, 'button rendered');
+    btn.click();
+    await tick(); await tick();
+    const overlay = document.body.querySelector('.modal-overlay');
+    assert.ok(overlay, 'dialog open');
+    assert.match(overlay.textContent, /Workspace "DEV"/);
+    assert.equal(calls.find((c) => c.op === 'resolve').data.projectId, 'proj-a');
+    overlay.querySelector('form').dispatchEvent(new window.Event('submit', { cancelable: true }));
+    await tick(); await tick();
+    const call = calls.find((c) => c.op === 'fromTemplate');
+    assert.equal(call.pid, 'proj-a');
+    assert.equal(call.wid, 'DEV');
+    assert.equal(call.data.templateId, 't1');
+    assert.equal(call.data.templateStoreId, 'default');
+    assert.equal(document.body.querySelector('.modal-overlay'), null);
+    assert.equal(calls.filter((c) => c.op === 'list').length >= 2, true, 'list re-read after the copy');
+});
+
+test('row menu "Save as template" sends project, workspace and file ids', async () => {
+    document.body.querySelectorAll('.modal-overlay').forEach((e) => e.remove());
+    api.stores.list = async () => [{ storeId: 'default', name: 'Default', status: 'ready', writable: true }];
+    const saved = [];
+    api.templates.fromCustomFile = async (storeId, data) => { saved.push({ storeId, data }); return { Label: 'Marker tpl' }; };
+    stored = [{ Id: 'f9', Directory: '', FileName: 'DEV-WORKSPACE', Label: 'Dev marker', Content: 'dev' }];
+    const section = await mount();
+    const item = [...section.querySelectorAll('.row-actions-panel button')].find((b) => b.textContent === 'Save as template');
+    assert.ok(item, 'menu item present');
+    item.click();
+    await tick();
+    document.querySelector('.modal-actions .btn-primary').click();
+    await tick();
+    await tick();
+    assert.deepEqual(saved, [{ storeId: 'default', data: { projectId: 'proj-a', workspaceId: 'DEV', fileId: 'f9' } }]);
+    assert.equal(document.querySelector('.modal-overlay'), null);
+});

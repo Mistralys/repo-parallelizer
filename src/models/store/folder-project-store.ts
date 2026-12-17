@@ -19,8 +19,11 @@
  *   back to store IDs, so no alias ever leaks into a store file.
  *
  * **Write funnel:** every mutation of the store tree goes through `write`,
- * `remove`, `rename` or `writeMarker`, so these four methods are the single
- * place where store-tree writes happen.
+ * `remove`, `rename`, `writeMarker`, `writeTemplate` or `removeTemplate`, so
+ * these methods are the single place where store-tree writes happen.
+ * File templates live beside the projects:
+ * `{root}/.workspace/templates/{id}/template.json` plus
+ * `{root}/.workspace/templates/{id}/content/{FileName}`.
  *
  * **Write order:** content files, then `project.json`, then orphan removal;
  * every file is written atomically (temp file + rename), so an interrupted
@@ -45,7 +48,17 @@ import { hasOwnKey } from '../../utils/own-property.js';
 import { pathsOverlap, pruneEmptyParents } from '../../utils/path-guard.js';
 import { isValidKebabCase } from '../../utils/slug.js';
 import type { ProjectData, ProjectIndexEntry } from '../project/project.types.js';
+import type { FileTemplate } from '../template/file-template.js';
 import type { ProjectStoreBackend, ProjectStoreListResult } from './project-store-backend.js';
+import type { TemplateStoreListResult } from './template-store-backend.js';
+import {
+    computeTemplateFingerprint,
+    isValidTemplateId,
+    parseTemplate,
+    parseTemplates,
+    serialiseTemplate,
+    STORE_TEMPLATES_DIR,
+} from './store-template-file.js';
 import { RepositoryAliasMap } from './repository-alias.js';
 import { buildReferences, type RepositoryReference } from './repository-reference.js';
 import { parseStoreMarker, serialiseStoreMarker } from './store-marker.js';
@@ -271,7 +284,8 @@ export class FolderProjectStore implements ProjectStoreBackend {
     /**
      * Content fingerprint of the whole store: a SHA-256 over the per-project
      * fingerprints (`computeProjectFingerprint`) of every valid project, in
-     * ID order. Machine-local state never contributes. `undefined` when the
+     * ID order, followed by the template fingerprints when any template exists.
+     * Machine-local state never contributes. `undefined` when the
      * store cannot be read.
      */
     computeContentFingerprint(): string | undefined {
@@ -283,6 +297,12 @@ export class FolderProjectStore implements ProjectStoreBackend {
             if (!parsed.ok) continue;
             lines.push(`${name}:${computeProjectFingerprint(parsed.parsed)}`);
             if (lines.length >= STORE_MAX_PROJECTS) break;
+        }
+        // Templates only contribute when present, so a store without templates keeps its
+        // pre-templates fingerprint. The `@template:` prefix can never collide with a
+        // project line, since a project ID is kebab-case.
+        for (const template of this.listTemplates().templates) {
+            lines.push(`@template:${template.Id}:${computeTemplateFingerprint(template)}`);
         }
         return createHash('sha256').update(lines.join('\n'), 'utf8').digest('hex');
     }
@@ -657,6 +677,75 @@ export class FolderProjectStore implements ProjectStoreBackend {
         this.writeProjectFiles(data, this.existingReferences(oldId));
         fs.rmSync(this.writePath(this.projectRelativeDir(oldId)), { recursive: true, force: true });
         this.localState.renameProject(oldId, data.Id);
+    }
+
+    // -------------------------------------------------------------------------
+    // Templates
+    // -------------------------------------------------------------------------
+
+    /** Source rooted at `.workspace/`, where `templates/` lives. */
+    private templateSource(): StoreFileSource {
+        return new FolderFileSource(this.root, STORE_FOLDER_NAME);
+    }
+
+    private templateRelativeDir(id: string): string {
+        return `${STORE_FOLDER_NAME}/${STORE_TEMPLATES_DIR}/${id}`;
+    }
+
+    listTemplates(): TemplateStoreListResult {
+        if (!this.isReadable()) return { templates: [], problems: [] };
+        try {
+            const dir = guardedStorePath(this.root, `${STORE_FOLDER_NAME}/${STORE_TEMPLATES_DIR}`);
+            if (fs.lstatSync(dir).isSymbolicLink()) throw new Error('symbolic link');
+        } catch (error) {
+            // A missing `templates/` is simply "no templates"; a refused path is reported.
+            if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { templates: [], problems: [] };
+            return {
+                templates: [],
+                problems: [{ code: STORE_PATH_REFUSED, message: `The templates folder is refused: ${errorMessage(error)}` }],
+            };
+        }
+        return parseTemplates(this.templateSource());
+    }
+
+    readTemplate(id: string): FileTemplate | undefined {
+        if (!isValidTemplateId(id) || !this.isReadable()) return undefined;
+        const result = parseTemplate(this.templateSource(), id);
+        return result.ok ? result.template : undefined;
+    }
+
+    writeTemplate(template: FileTemplate): void {
+        // Serialising validates everything first, so nothing is written for an invalid template.
+        const files = serialiseTemplate(template);
+        this.assertWritable('write template');
+        const base = this.templateRelativeDir(template.Id);
+        for (const file of files) {
+            const relative = `${STORE_FOLDER_NAME}/${file.path}`;
+            const target = this.writePath(relative);
+            ensureDirectory(path.dirname(target));
+            // A directory may have been swapped for a symlink in between: guard again.
+            this.writePath(relative);
+            writeFileAtomic(target, file.content);
+        }
+        this.removeOrphans(base, 'content', new Set([`content/${template.FileName}`]));
+    }
+
+    removeTemplate(id: string): void {
+        if (!isValidTemplateId(id)) {
+            throw new Error(`Cannot remove template: invalid template ID "${String(id)}".`);
+        }
+        this.assertWritable('remove template');
+        const relative = this.templateRelativeDir(id);
+        let exists = false;
+        try {
+            exists = fs.lstatSync(guardedStorePath(this.root, relative)).isDirectory();
+        } catch {
+            exists = false;
+        }
+        if (!exists) {
+            throw new NotFoundError(`Cannot remove: template with ID "${id}" does not exist.`);
+        }
+        fs.rmSync(this.writePath(relative), { recursive: true, force: true });
     }
 
     /**

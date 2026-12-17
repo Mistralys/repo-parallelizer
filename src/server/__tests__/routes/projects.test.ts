@@ -42,6 +42,10 @@ class MockWorkspaceArtifacts {
     regenerateProject(projectId: string): void {
         this.record('regenerateProject', [projectId]);
     }
+
+    removeCustomFileCopies(projectId: string, file: unknown): void {
+        this.record('removeCustomFileCopies', [projectId, file]);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1141,4 +1145,97 @@ test('PUT /api/projects/:id and custom-file reads: Store*Error -> 409', async ()
     mock = mockResponse();
     router.handle(mockRequest('GET', '/api/projects/a/custom-files'), mock.res);
     assert.strictEqual(mock.statusCode, 409);
+});
+
+// ---------------------------------------------------------------------------
+// POST /api/projects/:id/custom-files/:fileId/transfer
+// ---------------------------------------------------------------------------
+
+const TRANSFER_FILE = {
+    Id: 'f1', Directory: '', FileName: 'a.txt', Label: 'A', Description: '', Content: 'x',
+    ListInAgents: false, DateModified: '2026-01-01T00:00:00.000Z',
+};
+
+type TransferCall = { source: unknown; fileId: string; target: unknown; mode: string; overrides: unknown };
+
+/** Sut whose manager fakes `transferCustomFile` with the real method's observable error contract. */
+function buildTransferSut() {
+    const sut = buildSut();
+    sut.pm.seed([makeProject('a', 'A'), makeProject('b', 'B')]);
+    const transfers: TransferCall[] = [];
+    (sut.pm as unknown as Record<string, unknown>)['transferCustomFile'] = (
+        source: { projectId: string }, fileId: string, target: { projectId: string }, mode: string, overrides: { FileName?: string },
+    ) => {
+        transfers.push({ source, fileId, target, mode, overrides });
+        if (fileId !== 'f1') throw new NotFoundError(`Custom file "${fileId}" does not exist in the source.`);
+        if (target.projectId === 'ghost') throw new NotFoundError('Project "ghost" does not exist.');
+        if (mode === 'move' && target.projectId === source.projectId) throw new Error('Choose a different target to move the file to.');
+        if (overrides.FileName === 'bad/../name') throw new Error('Invalid file name.');
+        const created = { ...TRANSFER_FILE, Id: 'f2', FileName: overrides.FileName ?? TRANSFER_FILE.FileName };
+        return mode === 'move' ? { created, removed: TRANSFER_FILE } : { created };
+    };
+    return { ...sut, transfers };
+}
+
+async function sendTransfer(router: Router, url: string, body?: unknown): Promise<MockResponse> {
+    const mock = mockResponse();
+    router.handle(mockRequest('POST', url, body), mock.res);
+    await flushAsync();
+    return mock;
+}
+
+test('POST custom-files/:fileId/transfer copy: 201 with the created file, target synced, source untouched on disk', async () => {
+    const { router, artifacts, transfers } = buildTransferSut();
+    const res = await sendTransfer(router, '/api/projects/a/custom-files/f1/transfer', { mode: 'copy', targetProjectId: 'b', fileName: 'c.txt' });
+    assert.strictEqual(res.statusCode, 201);
+    assert.strictEqual(JSON.parse(res.body).FileName, 'c.txt');
+    assert.deepEqual(transfers[0].source, { kind: 'project', projectId: 'a' });
+    assert.deepEqual(transfers[0].target, { kind: 'project', projectId: 'b' });
+    assert.deepEqual(transfers[0].overrides, { FileName: 'c.txt' });
+    assert.deepEqual(artifacts.calls, [
+        { method: 'regenerateProject', args: ['b'] },
+        { method: 'regenerateProject', args: ['a'] },
+    ]);
+});
+
+test('POST custom-files/:fileId/transfer copy into the same project regenerates it once', async () => {
+    const { router, artifacts } = buildTransferSut();
+    const res = await sendTransfer(router, '/api/projects/a/custom-files/f1/transfer', { mode: 'copy', targetProjectId: 'a', fileName: 'c.txt' });
+    assert.strictEqual(res.statusCode, 201);
+    assert.deepEqual(artifacts.calls, [{ method: 'regenerateProject', args: ['a'] }]);
+});
+
+test('POST custom-files/:fileId/transfer move: source copy removed first, then target and source regenerated', async () => {
+    const { router, artifacts } = buildTransferSut();
+    const res = await sendTransfer(router, '/api/projects/a/custom-files/f1/transfer', { mode: 'move', targetProjectId: 'b' });
+    assert.strictEqual(res.statusCode, 201);
+    assert.deepEqual(artifacts.calls.map((c) => c.method), ['removeCustomFileCopies', 'regenerateProject', 'regenerateProject']);
+    assert.deepEqual(artifacts.calls[0].args, ['a', TRANSFER_FILE]);
+    assert.deepEqual(artifacts.calls[1].args, ['b']);
+    assert.deepEqual(artifacts.calls[2].args, ['a']);
+});
+
+test('POST custom-files/:fileId/transfer: 400 for a bad body or a validation failure, 404 for unknown project or file', async () => {
+    const { router, artifacts, transfers } = buildTransferSut();
+    const url = '/api/projects/a/custom-files/f1/transfer';
+    assert.strictEqual((await sendTransfer(router, url, { targetProjectId: 'b' })).statusCode, 400);
+    assert.strictEqual((await sendTransfer(router, url, { mode: 'copy' })).statusCode, 400);
+    assert.strictEqual((await sendTransfer(router, url, { mode: 'copy', targetProjectId: 'b', fileName: 5 })).statusCode, 400);
+    assert.strictEqual((await sendTransfer(router, url, [])).statusCode, 400);
+    assert.deepEqual(transfers, [], 'a malformed body never reaches the manager');
+
+    assert.strictEqual((await sendTransfer(router, url, { mode: 'move', targetProjectId: 'a' })).statusCode, 400);
+    assert.strictEqual((await sendTransfer(router, url, { mode: 'copy', targetProjectId: 'b', fileName: 'bad/../name' })).statusCode, 400);
+    assert.strictEqual((await sendTransfer(router, '/api/projects/nope/custom-files/f1/transfer', { mode: 'copy', targetProjectId: 'b' })).statusCode, 404);
+    assert.strictEqual((await sendTransfer(router, '/api/projects/a/custom-files/zzz/transfer', { mode: 'copy', targetProjectId: 'b' })).statusCode, 404);
+    assert.strictEqual((await sendTransfer(router, url, { mode: 'copy', targetProjectId: 'ghost' })).statusCode, 404);
+    assert.deepEqual(artifacts.calls, [], 'a failed transfer syncs nothing');
+});
+
+test('POST custom-files/:fileId/transfer: a sync failure is tolerated and logged as a warning', async () => {
+    const { router, artifacts, errorLog } = buildTransferSut();
+    artifacts.shouldThrow = true;
+    const res = await sendTransfer(router, '/api/projects/a/custom-files/f1/transfer', { mode: 'move', targetProjectId: 'b' });
+    assert.strictEqual(res.statusCode, 201);
+    assert.ok(errorLog.appendedEntries.some((e) => e.Severity === 'warning'));
 });

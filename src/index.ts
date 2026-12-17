@@ -15,6 +15,7 @@
  *   paralizer repo-roles <subcommand> → Manage per-project repository roles (non-interactive)
  *   paralizer remotes <subcommand> → Inspect, re-point and switch repository remotes (non-interactive)
  *   paralizer storage <subcommand> → Manage project stores (non-interactive)
+ *   paralizer templates <subcommand> → Manage and use file templates (non-interactive)
  *   paralizer regenerate [<project-id>] → Re-render generated workspace files (non-interactive)
  *   paralizer help      → Print the full command documentation and exit with code 0
  *   paralizer <other>   → Print usage help and exit with code 1
@@ -58,6 +59,11 @@ import {
     createDefaultStorageDeps,
     runStorageCommand,
 } from './cli/storage.js';
+import {
+    TEMPLATES_HELP,
+    createDefaultTemplatesDeps,
+    runTemplatesCommand,
+} from './cli/templates.js';
 import {
     REGENERATE_HELP,
     createDefaultRegenerateDeps,
@@ -135,6 +141,15 @@ const command = process.argv[2] ?? 'menu';
                 help: STORAGE_HELP,
                 createDeps: createDefaultStorageDeps,
                 run: runStorageCommand,
+                emptyArgsShowsHelp: true,
+            });
+            break;
+
+        case 'templates':
+            await runCommandGroup({
+                help: TEMPLATES_HELP,
+                createDeps: createDefaultTemplatesDeps,
+                run: runTemplatesCommand,
                 emptyArgsShowsHelp: true,
             });
             break;
@@ -271,6 +286,7 @@ function printFullHelp(): void {
     console.log(`\n${REPO_ROLES_HELP}`);
     console.log(`\n${REMOTES_HELP}`);
     console.log(`\n${STORAGE_HELP}`);
+    console.log(`\n${TEMPLATES_HELP}`);
     console.log(`\n${REGENERATE_HELP}`);
 }
 
@@ -290,6 +306,7 @@ Commands:
   repo-roles    Manage per-project repository roles (list, set, clear)
   remotes       Inspect, re-point and switch repository remotes (list, repoint, test, switch-credential)
   storage       Manage project stores (list, show, create, connect, edit, disconnect, materialize, ...)
+  templates     Manage and use file templates (list, show, add, update, delete, save, use)
   regenerate    Re-render the generated workspace files of all or one project/workspace
   help    Show this help including the full command documentation
 

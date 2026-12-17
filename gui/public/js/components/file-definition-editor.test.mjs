@@ -115,6 +115,95 @@ test('table: Edit button calls onEdit with the file; accessible names use the la
     wrap.remove();
 });
 
+function menuTable(extra = {}) {
+    const wrap = buildFileDefinitionTable({
+        files: [file({ id: '1', label: 'Alpha' }), file({ id: '2', label: 'Beta' })],
+        formatPath: (f) => f.fileName,
+        onEdit: () => {},
+        onDelete: () => {},
+        ...extra,
+    });
+    document.body.appendChild(wrap);
+    return wrap;
+}
+
+const trigger = (wrap, label) => wrap.querySelector(`button[aria-label="More actions for ${label}"]`);
+const panelOf = (t) => document.getElementById(t.getAttribute('aria-controls'));
+
+test('menu: no trigger without onTransfer / onSaveAsTemplate; Copy / Move and Save as template only in the panel', () => {
+    let wrap = menuTable();
+    assert.equal(wrap.querySelector('.row-actions-menu'), null);
+    wrap.remove();
+
+    const calls = [];
+    wrap = menuTable({ onTransfer: (f) => calls.push(['transfer', f.label]), onSaveAsTemplate: (f) => calls.push(['template', f.label]) });
+    const t = trigger(wrap, 'Alpha');
+    assert.ok(t);
+    assert.ok(wrap.querySelector('button[aria-label="Edit Alpha"]'));
+    assert.ok(wrap.querySelector('button[aria-label="Delete Alpha"]'));
+    const panel = panelOf(t);
+    const texts = [...panel.querySelectorAll('button')].map((b) => b.textContent);
+    assert.deepEqual(texts, ['Copy / Move', 'Save as template']);
+    // Not a direct (always visible) button of the actions cell.
+    const cellButtons = [...t.closest('td').children].filter((c) => c.tagName === 'BUTTON').map((b) => b.textContent);
+    assert.deepEqual(cellButtons, ['Edit', 'Delete']);
+    wrap.remove();
+});
+
+test('menu: trigger is a button with aria-expanded/aria-controls, no role=menu, panel inside the actions cell and not absolutely positioned', () => {
+    const wrap = menuTable({ onTransfer: () => {} });
+    const t = trigger(wrap, 'Alpha');
+    assert.equal(t.tagName, 'BUTTON');
+    assert.equal(t.getAttribute('aria-expanded'), 'false');
+    const panel = panelOf(t);
+    assert.ok(panel.hidden);
+    assert.ok(t.closest('td.table-actions').contains(panel));
+    assert.equal(wrap.querySelector('[role="menu"]'), null);
+    assert.equal(panel.style.position, '');
+    t.click();
+    assert.equal(t.getAttribute('aria-expanded'), 'true');
+    assert.ok(!panel.hidden);
+    t.click();
+    assert.equal(t.getAttribute('aria-expanded'), 'false');
+    assert.ok(panel.hidden);
+    wrap.remove();
+});
+
+test('menu: Escape closes and refocuses the trigger; an outside click closes; opening another menu closes the first', () => {
+    const wrap = menuTable({ onTransfer: () => {} });
+    const a = trigger(wrap, 'Alpha');
+    const b = trigger(wrap, 'Beta');
+
+    a.click();
+    panelOf(a).querySelector('button').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    assert.equal(a.getAttribute('aria-expanded'), 'false');
+    assert.equal(document.activeElement, a);
+
+    a.click();
+    document.body.click();
+    assert.equal(a.getAttribute('aria-expanded'), 'false');
+
+    a.click();
+    b.click();
+    assert.equal(a.getAttribute('aria-expanded'), 'false');
+    assert.equal(b.getAttribute('aria-expanded'), 'true');
+    wrap.remove();
+});
+
+test('menu: choosing an item closes the menu and invokes its callback with the file', () => {
+    const calls = [];
+    const wrap = menuTable({ onTransfer: (f) => calls.push(['transfer', f.label]), onSaveAsTemplate: (f) => calls.push(['template', f.label]) });
+    const t = trigger(wrap, 'Beta');
+    t.click();
+    [...panelOf(t).querySelectorAll('button')].find((x) => x.textContent === 'Save as template').click();
+    assert.deepEqual(calls, [['template', 'Beta']]);
+    assert.equal(t.getAttribute('aria-expanded'), 'false');
+    t.click();
+    panelOf(t).querySelector('button').click();
+    assert.deepEqual(calls[1], ['transfer', 'Beta']);
+    wrap.remove();
+});
+
 test('table: Delete button disables itself for a pending onDelete, and re-enables only on rejection', async () => {
     let resolveDelete;
     const pending = new Promise((r) => { resolveDelete = r; });

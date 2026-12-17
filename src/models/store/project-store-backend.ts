@@ -5,6 +5,7 @@
  * folder) and, later, a folder store. Callers never touch project files
  * directly; they go through a backend.
  */
+import type { TemplateStoreBackend } from './template-store-backend.js';
 import type { ProjectData, ProjectIndexEntry } from '../project/project.types.js';
 import type {
     BackendStatus,
@@ -20,7 +21,7 @@ export interface ProjectStoreListResult {
     problems: StoreProblem[];
 }
 
-export interface ProjectStoreBackend {
+export interface ProjectStoreBackend extends TemplateStoreBackend {
     /** ID of the store this backend serves. */
     readonly storeId: string;
 

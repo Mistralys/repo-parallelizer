@@ -12,6 +12,8 @@ import { RepositoryManager } from '../models/repository/repository.manager.js';
 import { StoreRegistry } from '../models/store/store-registry.js';
 import { STORE_DISCONNECT_NOTICE, STORE_TRUST_WARNING } from '../models/store/store-trust.js';
 import { StoreOrchestrator, StoreTrustRequiredError, STORE_AUDIT_SOURCE, type StoreOrchestratorDeps } from '../orchestration/store-orchestrator.js';
+import { TemplateManager } from '../models/template/template.manager.js';
+import { createTemplateAuditListener } from '../orchestration/template-audit.js';
 import { createTempDirTracker, makeTestConfig } from './test-helpers.js';
 import { handWriteProject, storeProjectJson, tree } from './fixtures/folder-store-fixture.js';
 
@@ -100,6 +102,44 @@ test('previewStore lists projects, executable flag, conflicts and local state; r
     assert.strictEqual(preview.idRegistered, false);
     assert.strictEqual(preview.hasLocalState, true); // Left behind by the disconnect.
     assert.strictEqual(JSON.stringify(readConfigStores(s)), storesBefore);
+});
+
+test('previewStore lists the store templates with executable and auto-executing flags', () => {
+    const s = setup();
+    const root = newStore(s, 'team', 'Team');
+    const backend = s.registry.getBackend('team')!;
+    const base = { Description: '', ListInAgents: false, DateModified: '2026-12-17T00:00:00.000Z' };
+    backend.writeTemplate({ Id: 'tpl-a', Directory: '', FileName: 'run.sh', Label: 'Runner', Content: '#!/bin/sh\n', ...base });
+    backend.writeTemplate({ Id: 'tpl-b', Directory: '.vscode', FileName: 'tasks.json', Label: 'Tasks', Content: '{}', ...base });
+    backend.writeTemplate({ Id: 'tpl-c', Directory: 'docs', FileName: 'n.md', Label: 'Notes', Content: 'x', ...base });
+
+    const { templates } = s.orchestrator.previewStore(root);
+    const byId = Object.fromEntries(templates.map((t) => [t.id, t]));
+    assert.deepStrictEqual(templates.map((t) => t.path).sort(), ['.vscode/tasks.json', 'docs/n.md', 'run.sh']);
+    assert.strictEqual(byId['tpl-a'].executable, true);
+    assert.strictEqual(byId['tpl-b'].autoExecuting, true);
+    assert.deepStrictEqual([byId['tpl-c'].executable, byId['tpl-c'].autoExecuting], [false, false]);
+});
+
+test('template mutations in a folder store write store-audit entries; the default store writes none', () => {
+    const s = setup();
+    newStore(s, 'team', 'Team');
+    const manager = new TemplateManager(s.registry, undefined, createTemplateAuditListener(s.errorLog));
+    const input = { Directory: '', FileName: 'a.txt', Label: 'A', Description: '', Content: 'x', ListInAgents: false };
+
+    const created = manager.create('team', input);
+    manager.update({ storeId: 'team', templateId: created.Id }, { ...input, Label: 'B' });
+    manager.remove({ storeId: 'team', templateId: created.Id });
+    assert.deepStrictEqual(
+        auditEntries(s).filter((e) => e.Operation.endsWith('-template')).map((e) => e.Operation).sort(),
+        ['create-template', 'delete-template', 'update-template'],
+    );
+    assert.strictEqual(JSON.parse(auditEntries(s, 'create-template')[0].Details ?? '{}').StoreId, 'team');
+
+    const before = auditEntries(s).length;
+    const local = manager.create('default', input);
+    manager.remove({ storeId: 'default', templateId: local.Id });
+    assert.strictEqual(auditEntries(s).length, before);
 });
 
 test('previewStore reports no local state for a fresh store and rejects a folder without a marker', () => {

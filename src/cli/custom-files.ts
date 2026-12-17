@@ -42,12 +42,16 @@ import { terminalSafeWriters, type SafeCliWriters } from './terminal-safe-io.js'
 /** Exit codes returned by {@link runCustomFilesCommand}. */
 export { EXIT_OK, EXIT_ERROR, EXIT_SYNC_FAILED };
 
+/** The `--workspace <ID>` option shared by the per-owner subcommands. */
+const WORKSPACE_OPTION = { workspace: { type: 'string' } } as const;
+
 /** Collaborators of the command; replaced by fakes in tests. */
 export interface CustomFilesCliDeps {
     projectManager: Pick<
         ProjectManager,
         'listCustomFiles' | 'addCustomFile' | 'updateCustomFile' | 'removeCustomFile'
-        | 'listWorkspaceCustomFiles' | 'transferCustomFile'
+        | 'listWorkspaceCustomFiles' | 'addWorkspaceCustomFile' | 'updateWorkspaceCustomFile'
+        | 'removeWorkspaceCustomFile' | 'transferCustomFile'
     >;
     artifacts: Pick<
         WorkspaceArtifactsOrchestrator,
@@ -97,6 +101,10 @@ Options for add / update:
   --content <text>          Use the given text as content
   (add requires exactly one content source; update changes the content only when one is given)
 
+Options for add / update / delete:
+  --workspace <ID>          Act on the files of this workspace instead of the project's:
+                            only that workspace is changed and synced; project files stay untouched
+
 Options for copy / move:
   --to <target>             Target project ID (with --workspace: target workspace ID)
   --workspace <ID>          Work on the files of this workspace instead of the project's:
@@ -112,7 +120,8 @@ Options for list / show:
   --workspace <ID>          List/show the files of that workspace only (written into it only)
 
 Notes:
-  - Every change is validated and then synced to all workspaces of the project.
+  - Every change is validated and then synced to all workspaces of the project
+    (with --workspace: to that workspace only).
     Workspace copies are overwritten on each sync: edit the definition with this
     command, never the copy inside a workspace.
   - Moving or renaming a file (update --directory / --file-name) removes the old copies.
@@ -128,6 +137,10 @@ Examples:
   paralizer custom-files add my-project --directory scripts --file-name build.sh \\
       --label "Build script" --list-in-agents --content-file ./build.sh
   paralizer custom-files delete my-project scripts/build.sh
+  paralizer custom-files add my-project --workspace DEV --file-name marker.txt \\
+      --label "Marker" --content "dev only"
+  paralizer custom-files update my-project marker.txt --workspace DEV --content "changed"
+  paralizer custom-files delete my-project marker.txt --workspace DEV
   paralizer custom-files copy my-project scripts/build.sh --to other-project
   paralizer custom-files move my-project scripts/marker.txt --workspace DEV --to TEST`;
 
@@ -236,10 +249,10 @@ function handleShow(args: string[], deps: SafeDeps): number {
 }
 
 async function handleAdd(args: string[], deps: SafeDeps): Promise<number> {
-    const { values, positionals } = parseCommandArgs(args, FILE_FIELD_OPTIONS);
+    const { values, positionals } = parseCommandArgs(args, { ...FILE_FIELD_OPTIONS, ...WORKSPACE_OPTION });
     requirePositionals(
         positionals, 1,
-        'add <project-id> --file-name <name> --label <text> (--content-file <path> | --stdin | --content <text>)',
+        'add <project-id> [--workspace <ID>] --file-name <name> --label <text> (--content-file <path> | --stdin | --content <text>)',
         'custom-files',
     );
     const projectId = positionals[0];
@@ -253,25 +266,30 @@ async function handleAdd(args: string[], deps: SafeDeps): Promise<number> {
     }
     const listFlag = readFlagPair(values, 'list-in-agents');
 
-    const created = deps.projectManager.addCustomFile(projectId, {
+    const input: CustomFileInput = {
         Directory: values.directory ?? '',
         FileName: values['file-name'],
         Label: values.label,
         Description: values.description ?? '',
         Content: content,
         ListInAgents: listFlag === true,
-    });
+    };
+    const workspaceId = values.workspace;
+    const created = workspaceId === undefined
+        ? deps.projectManager.addCustomFile(projectId, input)
+        : deps.projectManager.addWorkspaceCustomFile(projectId, workspaceId, input);
 
-    const syncFailure = syncProject(deps, projectId, undefined);
+    const syncFailure = syncOwner(deps, projectId, workspaceId, undefined);
     return report(deps, `Created ${describe(created)}.`, syncFailure);
 }
 
 async function handleUpdate(args: string[], deps: SafeDeps): Promise<number> {
-    const { values, positionals } = parseCommandArgs(args, FILE_FIELD_OPTIONS);
-    requirePositionals(positionals, 2, 'update <project-id> <file> [options]', 'custom-files');
+    const { values, positionals } = parseCommandArgs(args, { ...FILE_FIELD_OPTIONS, ...WORKSPACE_OPTION });
+    requirePositionals(positionals, 2, 'update <project-id> <file> [--workspace <ID>] [options]', 'custom-files');
     const projectId = positionals[0];
+    const workspaceId = values.workspace;
 
-    const current = resolveCustomFile(deps.projectManager.listCustomFiles(projectId), positionals[1]);
+    const current = resolveCustomFile(listFiles(deps, projectId, workspaceId), positionals[1]);
     const content = await readContentSource(values, deps.readStdin);
     const listFlag = readFlagPair(values, 'list-in-agents');
 
@@ -284,28 +302,27 @@ async function handleUpdate(args: string[], deps: SafeDeps): Promise<number> {
         ListInAgents: listFlag ?? current.ListInAgents,
     };
 
-    const { previous, updated } = deps.projectManager.updateCustomFile(projectId, current.Id, input);
+    const { previous, updated } = workspaceId === undefined
+        ? deps.projectManager.updateCustomFile(projectId, current.Id, input)
+        : deps.projectManager.updateWorkspaceCustomFile(projectId, workspaceId, current.Id, input);
     const moved = previous.Directory !== updated.Directory || previous.FileName !== updated.FileName;
 
-    const syncFailure = syncProject(deps, projectId, moved ? previous : undefined);
+    const syncFailure = syncOwner(deps, projectId, workspaceId, moved ? previous : undefined);
     return report(deps, `Updated ${describe(updated)}.`, syncFailure);
 }
 
 function handleDelete(args: string[], deps: SafeDeps): number {
-    const { positionals } = parseCommandArgs(args, {});
-    requirePositionals(positionals, 2, 'delete <project-id> <file>', 'custom-files');
+    const { values, positionals } = parseCommandArgs(args, WORKSPACE_OPTION);
+    requirePositionals(positionals, 2, 'delete <project-id> <file> [--workspace <ID>]', 'custom-files');
     const projectId = positionals[0];
+    const workspaceId = values.workspace;
 
-    const file = resolveCustomFile(deps.projectManager.listCustomFiles(projectId), positionals[1]);
-    const removed = deps.projectManager.removeCustomFile(projectId, file.Id);
+    const file = resolveCustomFile(listFiles(deps, projectId, workspaceId), positionals[1]);
+    const removed = workspaceId === undefined
+        ? deps.projectManager.removeCustomFile(projectId, file.Id)
+        : deps.projectManager.removeWorkspaceCustomFile(projectId, workspaceId, file.Id);
 
-    let syncFailure: string | undefined;
-    try {
-        deps.artifacts.removeCustomFileCopies(projectId, removed);
-        deps.artifacts.regenerateProject(projectId);
-    } catch (err) {
-        syncFailure = err instanceof Error ? err.message : String(err);
-    }
+    const syncFailure = syncOwner(deps, projectId, workspaceId, removed);
     return report(deps, `Deleted ${customFileRelativePath(removed)} (id: ${removed.Id}).`, syncFailure);
 }
 
@@ -388,6 +405,30 @@ function syncProject(deps: SafeDeps, projectId: string, previous: CustomFile | u
     try {
         if (previous !== undefined) deps.artifacts.removeCustomFileCopies(projectId, previous);
         deps.artifacts.regenerateProject(projectId);
+        return undefined;
+    } catch (err) {
+        return err instanceof Error ? err.message : String(err);
+    }
+}
+
+/**
+ * Syncs after a mutation of the project's files (`workspaceId` undefined: all
+ * workspaces) or of one workspace's own files (that workspace only). Mirrors
+ * the REST handlers: the previous copy is purged first.
+ *
+ * @param previous - Definition whose copy to purge first (moved, renamed or deleted file).
+ * @returns A failure message, or `undefined` on success.
+ */
+function syncOwner(
+    deps: SafeDeps,
+    projectId: string,
+    workspaceId: string | undefined,
+    previous: CustomFile | undefined,
+): string | undefined {
+    if (workspaceId === undefined) return syncProject(deps, projectId, previous);
+    try {
+        if (previous !== undefined) deps.artifacts.removeWorkspaceCustomFileCopy(projectId, workspaceId, previous);
+        deps.artifacts.regenerateWorkspace(projectId, workspaceId);
         return undefined;
     } catch (err) {
         return err instanceof Error ? err.message : String(err);

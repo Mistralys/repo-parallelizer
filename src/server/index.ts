@@ -3,6 +3,8 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { AppConfig } from '../config/config.types.js';
 import { RepositoryManager } from '../models/repository/repository.manager.js';
 import { RepositoryFileManager } from '../models/repository/repository-file.manager.js';
+import { createTemplateAuditListener } from '../orchestration/template-audit.js';
+import { TemplateManager } from '../models/template/template.manager.js';
 import { ProjectManager } from '../models/project/project.manager.js';
 import { WorkspaceManager } from '../models/workspace/workspace.manager.js';
 import { WorkspaceOrchestrator } from '../orchestration/workspace-orchestrator.js';
@@ -30,6 +32,7 @@ import { registerErrorLogRoutes } from './routes/error-log.js';
 import { registerNotesRoutes } from './routes/notes.js';
 import { registerVersionRoute } from './routes/version.js';
 import { registerStoreRoutes } from './routes/stores.js';
+import { registerTemplateRoutes } from './routes/templates.js';
 import { migrateWorkspaceFiles } from '../orchestration/vscode-workspace.js';
 import { StoreRegistry } from '../models/store/store-registry.js';
 import { StoreOrchestrator } from '../orchestration/store-orchestrator.js';
@@ -119,6 +122,7 @@ export function startServer(config: ServerConfig): Promise<void> {
     const projectManager = new ProjectManager(config.appConfig, repoManager, storeRegistry);
     const workspaceManager = new WorkspaceManager(projectManager);
     const errorLogManager = new ErrorLogManager(config.appConfig);
+    const templateManager = new TemplateManager(storeRegistry, undefined, createTemplateAuditListener(errorLogManager));
     const repositoryInfoSyncOrchestrator = new RepositoryInfoSyncOrchestrator(
         config.appConfig,
         repoManager,
@@ -227,11 +231,12 @@ export function startServer(config: ServerConfig): Promise<void> {
     registerRepositoryRoutes(router, repoManager, config.appConfig, workspaceArtifactsOrchestrator, repositoryOrchestrator, remoteRepointOrchestrator, credentialSwitchOrchestrator, errorLogManager);
     registerRepositoryInfoSyncRoutes(router, repoManager, repositoryInfoSyncOrchestrator, workspaceArtifactsOrchestrator, errorLogManager);
     registerRepositoryFileRoutes(router, repoManager, repositoryFileManager, repositoryInfoSyncOrchestrator, workspaceArtifactsOrchestrator, errorLogManager);
-    registerProjectRoutes(router, projectManager, workspaceArtifactsOrchestrator, repositoryOrchestrator, errorLogManager, storeOrchestrator);
-    registerWorkspaceRoutes(router, workspaceManager, workspaceOrchestrator, config.appConfig, projectManager, errorLogManager, workspaceArtifactsOrchestrator);
+    registerProjectRoutes(router, projectManager, workspaceArtifactsOrchestrator, repositoryOrchestrator, errorLogManager, storeOrchestrator, templateManager);
+    registerWorkspaceRoutes(router, workspaceManager, workspaceOrchestrator, config.appConfig, projectManager, errorLogManager, workspaceArtifactsOrchestrator, undefined, undefined, templateManager);
     registerBranchRoutes(router, branchOrchestrator, workspaceManager);
     registerStatusRoutes(router, pollingManager, projectManager, workspaceManager, config.appConfig);
     registerStoreRoutes(router, storeOrchestrator, storeMaterializeOrchestrator, storeRegistry);
+    registerTemplateRoutes(router, templateManager, projectManager);
     registerConfigRoutes({ router, appConfig: config.appConfig, configPath, pollingManager, errorLogManager });
     registerErrorLogRoutes(router, errorLogManager);
     registerNotesRoutes(router, projectManager, workspaceManager);

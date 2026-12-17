@@ -393,6 +393,7 @@ function hostileDeps() {
         path: `/tmp/a${ESC}b`,
         marker: { id: 'evil', name: 'Evil' },
         status: 'ok', problems: [], conflicts: [], idRegistered: false, hasLocalState: false,
+        templates: [],
         projects: [{
             id: 'p1', name: `Proj${ESC}[31mX\rY`, directives: { project: 0, workspaces: 0 },
             customFiles: [{ path: `dir/${ESC}[31mfile\r.md`, label: 'l', executable: false, autoExecuting: false }],
@@ -542,6 +543,9 @@ function repointPreview(autoExecuting: boolean): StorePreview {
         path: '/tmp/new-root',
         marker: { id: 'team', name: 'Team' },
         status: 'ok', problems: [], conflicts: [], idRegistered: true, hasLocalState: false,
+        templates: autoExecuting
+            ? [{ id: 't1', path: 'run.sh', label: 'Runner', executable: true, autoExecuting: false }, { id: 't2', path: '.vscode/tasks.json', label: 'Tasks', executable: false, autoExecuting: true }]
+            : [],
         projects: [{
             id: 'p1', name: 'Proj', directives: { project: 0, workspaces: 0 },
             customFiles: [{ path: '.husky/pre-commit', label: 'hook', executable: true, autoExecuting }],
@@ -575,6 +579,8 @@ test('edit --path without --trust prints warning, preview with [AUTO-RUN CONFIG]
     assert.strictEqual(await runStorageCommand(['edit', 'team', '--path', '/tmp/new-root'], h.deps), EXIT_ERROR);
     assert.ok(h.err().includes(STORE_TRUST_WARNING));
     assert.match(h.out(), /file \.husky\/pre-commit \[EXECUTABLE\] \[AUTO-RUN CONFIG\]/);
+    assert.match(h.out(), /template run\.sh \(Runner\) \[EXECUTABLE\]\n/);
+    assert.match(h.out(), /template \.vscode\/tasks\.json \(Tasks\) \[AUTO-RUN CONFIG\]\n/);
     assert.match(h.err(), /Nothing was changed\. Review the preview, then re-run with --trust\./);
     assert.strictEqual(h.calls[0].trustAcknowledged, false);
 

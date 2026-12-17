@@ -179,6 +179,7 @@ toast UI.
 {storageFolder}/
   ├── repositories.json              # { Repositories: [...], SchemaVersion: 1 }
   ├── projects-index.json            # { Projects: [{ Id, Name }], SchemaVersion: 1 }
+  ├── file-templates.json            # Created lazily on the first template write: { SchemaVersion: 1, Templates: [...] }, content inline; never created by a read
   ├── error-log.json                 # { Entries: [...], SchemaVersion: 1 }
   ├── projects/
   │    └── {project-id}.json         # Full ProjectData (workspaces embedded)
@@ -222,10 +223,26 @@ toast UI.
 
 ### 11a. Folder Store Layout and Write Order
 
-A folder store (`FolderProjectStore`) lives at a registered root: `.workspace/store.json` (marker, written only by `writeMarker()`; read by `readStoreMarkerAt()` in `store-marker-reader.ts`), `.workspace/projects/{id}/project.json` and `.workspace/projects/{id}/custom-files/{id}/{FileName}`. `LastActivity` and `Notes` never enter this tree; they live in the machine-local `stores-state/{storeId}.json` via `StoreLocalState`.
+A folder store (`FolderProjectStore`) lives at a registered root: `.workspace/store.json` (marker, written only by `writeMarker()`; read by `readStoreMarkerAt()` in `store-marker-reader.ts`), `.workspace/projects/{id}/project.json` and `.workspace/projects/{id}/custom-files/{id}/{FileName}`. File templates sit beside the projects: `.workspace/templates/{id}/template.json` and `.workspace/templates/{id}/content/{FileName}` (written only by `writeTemplate()`/`removeTemplate()`). Orphan removal on a template rewrite prunes only under `templates/{id}/content/`; stray files beside `template.json` are not swept (reads ignore them). `LastActivity` and `Notes` never enter this tree; they live in the machine-local `stores-state/{storeId}.json` via `StoreLocalState`.
 
 `write(project)`: assert writable (status `ready`) -> check alias write collisions (`StoreConflictError`) -> translate local repository IDs to store IDs -> serialise -> write content files atomically -> write `project.json` atomically -> remove orphaned content files (symlinks unlinked, not followed). An interruption leaves the old or the new `project.json`. `rename()` writes the new directory, removes the old one, then re-keys local state; `remove()` deletes the directory and the local-state entries. `read(id)` reverses the alias translation, validates via `parseProject()` and merges local state.
 
+
+### 11a-ter. Create a Custom File from a Template (data layer)
+
+`TemplateManager.resolveForUse(ref, targetStoreId, overrides?)` is the lookup half; `ProjectManager.createCustomFileFromTemplate(template, owner, path)` is the add half.
+
+1. The caller resolves the target store (`StoreRegistry.locate(projectId).storeId`) and calls `resolveForUse` once.
+2. `assertTemplateUsable({ mode: 'copy' })` runs first; a rejection propagates unchanged.
+3. The template's store must be available (`StoreUnavailableError` otherwise); its backend is read exactly once.
+4. The final directory and file name (template defaults, replaced by overrides) are validated with the custom-file rules, then classified once (`classifyTemplateFile`).
+5. The returned `TemplateUseResolution` carries `crossStore`, `executable`, `autoExecuting` and `riskAcknowledgementRequired` (flagged template from a folder store, D3). The caller applies the gate against it and passes the same `template` and final path to `createCustomFileFromTemplate`, so the gate and the copy never see different content. The copy gets a fresh `Id` and holds no reference to the template.
+
+### 11a-quater. Store Preview and Content Fingerprint with Templates
+
+`StoreOrchestrator.previewStore()` lists the store's templates (`StorePreview.templates`: id, default path, label, `executable`, `autoExecuting`) beside the projects, so templates are visible before connect, re-point and review (`formatPreview` prints `template {path} ({label})` lines with `[EXECUTABLE]` / `[AUTO-RUN CONFIG]`). Template entries and custom-file entries are classified by the same `classifyTemplateFile()` that `resolveForUse` uses. `STORE_TRUST_WARNING` is unchanged.
+
+`FolderProjectStore.computeContentFingerprint()` appends one `@template:{id}:{fingerprint}` line per template only when at least one exists, so a store without templates keeps its pre-templates fingerprint and a template create, edit or delete flags the store as changed since review. Template create, update and delete in a folder store write `store-audit` entries (`create-template`, `update-template`, `delete-template`) through the `TemplateManager` mutation listener.
 
 ### 11a-bis. ProjectManager Persistence Routing
 

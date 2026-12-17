@@ -915,6 +915,9 @@ td.mono {
     overflow-y: auto;
 }
 
+/* Breakpoint ownership: this 640 px block owns `.modal--form` (and the overlay
+   padding); the 768 px block further down owns `.modal--wide`. A dialog that
+   carries both modifiers is covered by both. Do not add a third modal rule. */
 @media (max-width: 640px) {
     .modal-overlay {
         padding: 16px;
@@ -2124,6 +2127,28 @@ input.notes-display-input {
     margin-left: 6px;
 }
 
+.custom-files-table .row-actions-menu {
+    display: inline-block;
+    margin-left: 6px;
+    vertical-align: top;
+}
+
+.custom-files-table .row-actions-menu + .btn {
+    margin-left: 6px;
+}
+
+/* In normal flow (never absolutely positioned) so the table wrapper's overflow cannot clip it. */
+.custom-files-table .row-actions-panel {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    margin-top: 4px;
+}
+
+.custom-files-table .row-actions-panel[hidden] {
+    display: none;
+}
+
 .custom-file-desc {
     margin-top: 2px;
     font-size: var(--font-size-xs);
@@ -2169,6 +2194,22 @@ input.notes-display-input {
 
 .custom-files-table-wrap {
     overflow-x: auto;
+}
+
+/* Long labels and paths wrap instead of widening the table. */
+.wrap-anywhere {
+    overflow-wrap: anywhere;
+}
+
+/* Templates view (views/templates.js) */
+.templates-view .templates-notice {
+    margin-bottom: 16px;
+    overflow-wrap: anywhere;
+}
+
+.templates-view .template-store-readonly {
+    margin: 0 0 12px;
+    overflow-wrap: anywhere;
 }
 
 /* --------------------------------------------------------------------------
@@ -2841,9 +2882,44 @@ input.notes-display-input {
     gap: 8px;
 }
 
+/* Read-only content preview of the from-template dialog: bounded, scrolls both ways. */
+.template-preview {
+    max-height: 240px;
+    overflow-y: auto;
+}
+
+.template-preview-content {
+    margin: 0;
+    padding: 8px;
+    white-space: pre;
+    font-family: var(--font-mono, monospace);
+}
+
+.template-notice {
+    margin: 4px 0;
+    font-weight: 600;
+}
+
+/* Breakpoint ownership: this 768 px block owns `.modal--wide`; the 640 px
+   block near `.modal--form` owns `.modal--form`. */
 @media (max-width: 768px) {
     .modal--wide {
         min-width: 0;
         width: 100%;
+    }
+}
+
+/* Header nav: wrap the links and let the bar grow instead of overflowing. */
+@media (max-width: 768px) {
+    .top-nav {
+        height: auto;
+        min-height: var(--nav-height);
+        flex-wrap: wrap;
+        padding-top: 8px;
+        padding-bottom: 8px;
+    }
+
+    .nav-links {
+        flex-wrap: wrap;
     }
 }

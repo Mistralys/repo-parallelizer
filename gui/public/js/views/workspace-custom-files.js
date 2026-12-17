@@ -58,6 +58,12 @@ export function buildWorkspaceCustomFilesSection(projectId, wid) {
         transfer: (fileId, t) => api.workspaces.customFiles.transfer(projectId, wid, fileId, {
             mode: t.mode, targetWorkspaceId: t.targetId, directory: t.directory, fileName: t.fileName,
         }),
+        templateContextLabel: `Workspace "${wid}"`,
+        loadTemplates: () => api.templates.list(),
+        // The resolve route is project-scoped; it only previews the final path and risk notices.
+        resolveTemplate: (storeId, templateId, overrides) => api.templates.resolve(storeId, templateId, { projectId, ...overrides }),
+        createFromTemplate: (payload) => api.workspaces.customFiles.fromTemplate(projectId, wid, payload),
+        saveAsTemplate: (fileId, storeId) => api.templates.fromCustomFile(storeId, { projectId, workspaceId: wid, fileId }),
     };
 
     /** Re-reads the list and replaces the body; a load failure is shown inline. */

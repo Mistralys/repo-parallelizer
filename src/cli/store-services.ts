@@ -24,6 +24,7 @@ import { ErrorLogManager } from '../error-log/error-log.manager.js';
 import { RepositoryManager } from '../models/repository/repository.manager.js';
 import { RepositoryFileManager } from '../models/repository/repository-file.manager.js';
 import { ProjectManager } from '../models/project/project.manager.js';
+import { TemplateManager } from '../models/template/template.manager.js';
 import { StoreRegistry } from '../models/store/store-registry.js';
 import { WorkspaceArtifactsOrchestrator } from '../orchestration/workspace-artifacts.js';
 import { RepositoryInfoSyncOrchestrator } from '../orchestration/repository-info-sync.js';
@@ -31,6 +32,7 @@ import { RemoteRepointOrchestrator } from '../orchestration/remote-repoint.js';
 import { CredentialSwitchOrchestrator } from '../orchestration/credential-switch.js';
 import { StoreOrchestrator } from '../orchestration/store-orchestrator.js';
 import { StoreMaterializeOrchestrator } from '../orchestration/store-materialize-orchestrator.js';
+import { createTemplateAuditListener } from '../orchestration/template-audit.js';
 import { getConfigPath } from '../utils/paths.js';
 
 /** The collaborators built by {@link createCoreServices}. */
@@ -40,6 +42,7 @@ export interface CoreServices {
     repositoryFileManager: RepositoryFileManager;
     registry: StoreRegistry;
     projectManager: ProjectManager;
+    templateManager: TemplateManager;
     errorLogManager: ErrorLogManager;
     repositoryInfoSync: RepositoryInfoSyncOrchestrator;
     artifacts: WorkspaceArtifactsOrchestrator;
@@ -67,6 +70,7 @@ export function createCoreServices(): CoreServices {
     const registry = new StoreRegistry(config, { configPath, repositories: repositoryManager });
     const projectManager = new ProjectManager(config, repositoryManager, registry);
     const errorLogManager = new ErrorLogManager(config);
+    const templateManager = new TemplateManager(registry, undefined, createTemplateAuditListener(errorLogManager));
     const repositoryInfoSync = new RepositoryInfoSyncOrchestrator(
         config, repositoryManager, repositoryFileManager, errorLogManager,
     );
@@ -85,6 +89,7 @@ export function createCoreServices(): CoreServices {
         repositoryFileManager,
         registry,
         projectManager,
+        templateManager,
         errorLogManager,
         repositoryInfoSync,
         artifacts,

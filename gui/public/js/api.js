@@ -685,6 +685,16 @@ const projects = {
                 data,
             );
         },
+
+        /**
+         * Copy a template into this project as an independent custom file.
+         * @param {string} projectId
+         * @param {{ templateStoreId: string, templateId: string, directory?: string, fileName?: string, acknowledgeRisk?: boolean }} data
+         * @returns {Promise<Object>} The created custom file plus `notices: { executable, autoExecuting, crossStore }`.
+         */
+        fromTemplate(projectId, data) {
+            return request('POST', `/api/projects/${encodeURIComponent(projectId)}/custom-files/from-template`, data);
+        },
     },
 
     /**
@@ -1052,6 +1062,17 @@ const workspaces = {
          */
         transfer(projectId, wid, fileId, data) {
             return request('POST', `${workspaceCustomFilesUrl(projectId, wid)}/${encodeURIComponent(fileId)}/transfer`, data);
+        },
+
+        /**
+         * Copy a template into this workspace as an independent custom file.
+         * @param {string} projectId
+         * @param {string} wid
+         * @param {{ templateStoreId: string, templateId: string, directory?: string, fileName?: string, acknowledgeRisk?: boolean }} data
+         * @returns {Promise<Object>} The created custom file plus `notices: { executable, autoExecuting, crossStore }`.
+         */
+        fromTemplate(projectId, wid, data) {
+            return request('POST', `${workspaceCustomFilesUrl(projectId, wid)}/from-template`, data);
         },
     },
 };
@@ -1444,6 +1465,109 @@ const notes = {
 // ---------------------------------------------------------------------------
 
 /**
+ * File template endpoints (`/api/templates`, `/api/stores/:storeId/templates`).
+ * A template is a reusable file definition kept in a store. Request bodies
+ * are camelCase; responses carry templates as stored (PascalCase), with
+ * `StoreId`, `StoreName`, `Executable` and `AutoExecuting` added on lists.
+ * @namespace api.templates
+ */
+const templates = {
+    /**
+     * Merged list over all available stores, without `Content`. Unavailable
+     * stores are skipped and named in `unavailableStores`.
+     * @returns {Promise<{ templates: Object[], unavailableStores: Array<{ id: string, name: string }> }>}
+     */
+    list() {
+        return request('GET', '/api/templates');
+    },
+
+    /**
+     * Templates of one store (no `Content`).
+     * @param {string} storeId
+     * @returns {Promise<Object>}
+     */
+    listForStore(storeId) {
+        return request('GET', templatesUrl(storeId));
+    },
+
+    /**
+     * Read one template including `Content`.
+     * @param {string} storeId
+     * @param {string} templateId
+     * @returns {Promise<Object>}
+     */
+    get(storeId, templateId) {
+        return request('GET', `${templatesUrl(storeId)}/${encodeURIComponent(templateId)}`);
+    },
+
+    /**
+     * Create a template in a store.
+     * @param {string} storeId
+     * @param {{ fileName: string, label: string, content: string, directory?: string, description?: string, listInAgents?: boolean }} data
+     * @returns {Promise<Object>}
+     */
+    create(storeId, data) {
+        return request('POST', templatesUrl(storeId), data);
+    },
+
+    /**
+     * Replace the editable fields of a template (ID and store are kept).
+     * @param {string} storeId
+     * @param {string} templateId
+     * @param {Object} data - Same body as {@link api.templates.create}.
+     * @returns {Promise<Object>}
+     */
+    update(storeId, templateId, data) {
+        return request('PUT', `${templatesUrl(storeId)}/${encodeURIComponent(templateId)}`, data);
+    },
+
+    /**
+     * Delete a template (a top-level entity, so `delete`, not `remove`).
+     * @param {string} storeId
+     * @param {string} templateId
+     * @returns {Promise<Object>} The removed template.
+     */
+    delete(storeId, templateId) {
+        return request('DELETE', `${templatesUrl(storeId)}/${encodeURIComponent(templateId)}`);
+    },
+
+    /**
+     * Save a custom file as a new template (fresh ID, no back-reference).
+     * @param {string} storeId
+     * @param {{ projectId: string, workspaceId?: string, fileId: string }} data
+     * @returns {Promise<Object>}
+     */
+    fromCustomFile(storeId, data) {
+        return request('POST', `${templatesUrl(storeId)}/from-custom-file`, data);
+    },
+
+    /**
+     * Read-only preview of copying a template into a project. Advisory only:
+     * the from-template calls re-resolve on submit and stay the risk gate.
+     * @param {string} storeId
+     * @param {string} templateId
+     * @param {{ projectId: string, directory?: string, fileName?: string }} data
+     * @returns {Promise<{ directory: string, fileName: string, notices: Object, riskAcknowledgementRequired: boolean }>}
+     */
+    resolve(storeId, templateId, data) {
+        return request('POST', `${templatesUrl(storeId)}/${encodeURIComponent(templateId)}/resolve`, data);
+    },
+};
+
+/**
+ * Base URL of a store's template collection.
+ * @param {string} storeId
+ * @returns {string}
+ */
+function templatesUrl(storeId) {
+    return `/api/stores/${encodeURIComponent(storeId)}/templates`;
+}
+
+// ---------------------------------------------------------------------------
+// Public export
+// ---------------------------------------------------------------------------
+
+/**
  * Project store endpoints (`/api/stores`): lifecycle, review, repository
  * aliases, materialize and regeneration. Responses are passed through as
  * returned by the server.
@@ -1600,6 +1724,7 @@ const stores = {
  *   repositories: typeof repositories,
  *   projects:     typeof projects,
  *   stores:       typeof stores,
+ *   templates:    typeof templates,
  *   workspaces:   typeof workspaces,
  *   branches:     typeof branches,
  *   status:       typeof status,
@@ -1613,6 +1738,7 @@ export const api = {
     repositories,
     projects,
     stores,
+    templates,
     workspaces,
     branches,
     status,

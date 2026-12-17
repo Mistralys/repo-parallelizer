@@ -7,7 +7,9 @@ import type { StoreOrchestrator } from '../../orchestration/store-orchestrator.j
 import type { ErrorLogManager } from '../../error-log/error-log.manager.js';
 import { errorStatus, sendJson, sendError, readStringField, readObjectBody } from '../requestUtils.js';
 import type { ProjectData } from '../../models/project/project.types.js';
-import { readCustomFileBody, readCustomFileTransferBody } from '../custom-file-body.js';
+import type { TemplateManager } from '../../models/template/template.manager.js';
+import { readCustomFileBody, readCustomFileFromTemplateBody, readCustomFileTransferBody } from '../custom-file-body.js';
+import { copyTemplateIntoOwner } from '../template-copy.js';
 
 // ---------------------------------------------------------------------------
 // Route registration
@@ -36,6 +38,7 @@ import { readCustomFileBody, readCustomFileTransferBody } from '../custom-file-b
  * | POST   | /api/projects/:id/custom-files            | 201     | 404/400 |
  * | PUT    | /api/projects/:id/custom-files/:fileId    | 200     | 404/400 |
  * | DELETE | /api/projects/:id/custom-files/:fileId    | 204     | 404     |
+ * | POST   | /api/projects/:id/custom-files/from-template | 201  | 404/400/409 |
  * | GET    | /api/projects/:id/directives              | 200     | 404     |
  * | POST   | /api/projects/:id/directives              | 201     | 404/400 |
  * | PUT    | /api/projects/:id/directives/:directiveId | 200     | 404/400 |
@@ -97,6 +100,11 @@ export function registerProjectRoutes(
      * move writes the `move-project` audit entry, as the CLI does.
      */
     storeOrchestrator: StoreOrchestrator,
+    /**
+     * Template manager; enables `POST /:id/custom-files/from-template`. The
+     * route is not registered when omitted.
+     */
+    templateManager?: TemplateManager,
 ): void {
     /**
      * Records a `Severity: 'warning'` entry when an artefact-choke-point call
@@ -439,6 +447,39 @@ export function registerProjectRoutes(
             sendError(res, errorStatus(err, 400), err instanceof Error ? err.message : 'Could not add custom file.');
         }
     });
+
+    // POST /api/projects/:id/custom-files/from-template
+    //   Body `{ templateStoreId, templateId, directory?, fileName?, acknowledgeRisk? }`.
+    //   Copies the template into this project as an independent custom file
+    //   (201 with the file plus `notices`). Registered before the `:fileId`
+    //   routes. The target project is re-synced, best-effort.
+    if (templateManager !== undefined) {
+        router.post('/api/projects/:id/custom-files/from-template', async (
+            req: IncomingMessage,
+            res: ServerResponse,
+            params: Record<string, string>,
+        ): Promise<void> => {
+            const projectId = params['id'];
+            if (resolveProject(res, projectId) === undefined) return;
+
+            const body = await readCustomFileFromTemplateBody(req, res);
+            if (body === undefined) return;
+
+            try {
+                const { created, notices } = copyTemplateIntoOwner(
+                    templateManager, projectManager, { kind: 'project', projectId }, body,
+                );
+                try {
+                    workspaceArtifacts.regenerateProject(projectId);
+                } catch (err) {
+                    logArtifactWarning('add-custom-file-from-template', projectId, undefined, err);
+                }
+                sendJson(res, 201, { ...created, notices });
+            } catch (err) {
+                sendError(res, errorStatus(err, 400), err instanceof Error ? err.message : 'Could not copy the template.');
+            }
+        });
+    }
 
     router.put('/api/projects/:id/custom-files/:fileId', async (
         req: IncomingMessage,

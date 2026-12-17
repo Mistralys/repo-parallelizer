@@ -478,6 +478,12 @@ function formatPreview(preview: StorePreview): string {
             lines.push(`      repository ${repository.id} <- ${repository.url}`);
         }
     }
+    if (preview.templates.length > 0) {
+        lines.push('  Templates:');
+        for (const template of preview.templates) {
+            lines.push(`    template ${template.path} (${template.label})${template.executable ? ' [EXECUTABLE]' : ''}${template.autoExecuting ? ' [AUTO-RUN CONFIG]' : ''}`);
+        }
+    }
     return `${lines.join('\n')}\n`;
 }
 

@@ -47,11 +47,26 @@ test('`paralizer help` lists the storage command', () => {
     assert.match(result.stdout, /paralizer storage <subcommand>/);
 });
 
+test('`paralizer help` lists the templates command', () => {
+    const result = spawnSync(process.execPath, [ENTRY, 'help'], { encoding: 'utf8' });
+
+    assert.strictEqual(result.status, 0);
+    assert.match(result.stdout, /^\s+templates\s/m);
+    assert.match(result.stdout, /paralizer templates <subcommand>/);
+});
+
+test('`paralizer help` documents --workspace for custom-files add / update / delete', () => {
+    const result = spawnSync(process.execPath, [ENTRY, 'help'], { encoding: 'utf8' });
+
+    assert.strictEqual(result.status, 0);
+    assert.match(result.stdout, /Options for add \/ update \/ delete:\n\s+--workspace <ID>/);
+});
+
 // ---------------------------------------------------------------------------
 // Command-group runner behaviour (shared runCommandGroup)
 // ---------------------------------------------------------------------------
 
-const GROUPS = ['custom-files', 'directives', 'repo-files', 'repo-roles', 'remotes', 'storage', 'regenerate'];
+const GROUPS = ['custom-files', 'directives', 'repo-files', 'repo-roles', 'remotes', 'storage', 'templates', 'regenerate'];
 const MISSING_CONFIG_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'paralizer-cli-help-'));
 process.on('exit', () => fs.rmSync(MISSING_CONFIG_DIR, { recursive: true, force: true }));
 

@@ -64,6 +64,36 @@ function buildList(title, items) {
 }
 
 /**
+ * Append the "Executable files" and "Auto-runs" lists (with the auto-runs
+ * badge) for a set of previewed files; shared by project custom files and
+ * templates so both render with the same markup.
+ *
+ * @param {HTMLElement} parent
+ * @param {Array<{ path: string, label: string, executable: boolean, autoExecuting: boolean }>} files
+ */
+function appendRiskLists(parent, files) {
+    const executables = files
+        .filter((f) => f.executable)
+        .map((f) => `${f.path} (${f.label})`);
+    const execList = buildList('Executable files', executables);
+    if (execList) parent.appendChild(execList);
+
+    const autoRuns = files.filter((f) => f.autoExecuting);
+    if (autoRuns.length > 0) {
+        const list = buildList('Auto-runs', autoRuns.map((f) => `${f.path} (${f.label})`));
+        if (list) {
+            list.classList.add('store-preview-auto-runs');
+            const badge = document.createElement('span');
+            badge.className = 'store-status-badge store-status-badge--auto-runs';
+            badge.textContent = 'auto-runs';
+            badge.title = 'This file is a configuration file that tools run automatically.';
+            list.insertBefore(badge, list.firstChild);
+            parent.appendChild(list);
+        }
+    }
+}
+
+/**
  * Render a store preview into `target` (replacing its content).
  *
  * @param {HTMLElement} target
@@ -97,25 +127,7 @@ export function renderStorePreview(target, preview) {
             `${project.directives.project} project-wide, ${project.directives.workspaces} across workspaces`,
         ));
 
-        const executables = (project.customFiles || [])
-            .filter((f) => f.executable)
-            .map((f) => `${f.path} (${f.label})`);
-        const execList = buildList('Executable files', executables);
-        if (execList) box.appendChild(execList);
-
-        const autoRuns = (project.customFiles || []).filter((f) => f.autoExecuting);
-        if (autoRuns.length > 0) {
-            const list = buildList('Auto-runs', autoRuns.map((f) => `${f.path} (${f.label})`));
-            if (list) {
-                list.classList.add('store-preview-auto-runs');
-                const badge = document.createElement('span');
-                badge.className = 'store-status-badge store-status-badge--auto-runs';
-                badge.textContent = 'auto-runs';
-                badge.title = 'This file is a configuration file that tools run automatically.';
-                list.insertBefore(badge, list.firstChild);
-                box.appendChild(list);
-            }
-        }
+        appendRiskLists(box, project.customFiles || []);
 
         const repoList = buildList(
             'Repositories to be cloned',
@@ -125,6 +137,16 @@ export function renderStorePreview(target, preview) {
 
         target.appendChild(box);
     });
+
+    const templates = preview.templates || [];
+    if (templates.length > 0) {
+        const tplBox = document.createElement('div');
+        const tplList = buildList('Templates', templates.map((t) => `${t.path} (${t.label})`));
+        if (tplList) tplBox.appendChild(tplList);
+        // Same lists and badge as the project custom files.
+        appendRiskLists(tplBox, templates);
+        target.appendChild(tplBox);
+    }
 
     const conflictList = buildList(
         'Project ID conflicts',

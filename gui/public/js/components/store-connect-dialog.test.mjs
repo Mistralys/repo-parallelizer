@@ -141,6 +141,39 @@ test('an autoExecuting custom file shows the auto-runs badge as a text node (T-2
     await assert.rejects(p, /User cancelled/);
 });
 
+test('preview templates render through the same list and auto-runs badge markup', async () => {
+    const saved = PREVIEW.templates;
+    PREVIEW.templates = [
+        { id: 't1', path: 'docs/notes.md', label: 'Notes', executable: false, autoExecuting: false },
+        { id: 't2', path: '.husky/pre-commit', label: 'Hook', executable: true, autoExecuting: true },
+    ];
+    try {
+        const p = showStoreConnectDialog();
+        await toPreview();
+        const titles = [...document.querySelectorAll('.store-preview .store-preview-list-title')].map((e) => e.textContent);
+        assert.ok(titles.includes('Templates'));
+        const tplTitle = [...document.querySelectorAll('.store-preview-list-title')].find((e) => e.textContent === 'Templates');
+        const items = [...tplTitle.parentElement.querySelectorAll('ul.store-preview-list > li')].map((li) => li.textContent);
+        assert.deepEqual(items, ['docs/notes.md (Notes)', '.husky/pre-commit (Hook)']);
+        const autoLists = [...document.querySelectorAll('.store-preview-auto-runs')];
+        const tplAuto = autoLists.find((l) => l.textContent.includes('Hook'));
+        assert.ok(tplAuto.querySelector('.store-status-badge.store-status-badge--auto-runs'));
+        btn('Cancel').click();
+        await assert.rejects(p, /User cancelled/);
+    } finally {
+        PREVIEW.templates = saved;
+    }
+});
+
+test('a preview without templates renders no Templates block', async () => {
+    const p = showStoreConnectDialog();
+    await toPreview();
+    const titles = [...document.querySelectorAll('.store-preview-list-title')].map((e) => e.textContent);
+    assert.ok(!titles.includes('Templates'));
+    btn('Cancel').click();
+    await assert.rejects(p, /User cancelled/);
+});
+
 test('styles.css styles the auto-runs badge as a warning and gives the preview list a warning left border', () => {
     const css = readFileSync(new URL('../../css/styles.css', import.meta.url), 'utf8');
     const badgeRule = css.match(/([^{}]*\.store-status-badge--auto-runs[^{}]*)\{([^}]*)\}/);

@@ -29,7 +29,7 @@ import { MAX_STORE_DESCRIPTION_LENGTH } from '../config/config.constants.js';
 import type { AppConfig, StoreRegistrationConfig } from '../config/config.types.js';
 import type { ErrorLogManager } from '../error-log/error-log.manager.js';
 import { NotFoundError, StoreConflictError, StoreReadOnlyError } from '../errors.js';
-import { isExecutableFile } from '../models/file-definition.js';
+import { classifyTemplateFile, type FileTemplate } from '../models/template/file-template.js';
 import { customFileRelativePath, type CustomFile } from '../models/project/custom-file.js';
 import type { ProjectManager } from '../models/project/project.manager.js';
 import type { ProjectData } from '../models/project/project.types.js';
@@ -39,7 +39,7 @@ import { StoreLocalState } from '../models/store/store-local-state.js';
 import { MAX_STORE_NAME_LENGTH, serialiseStoreMarker } from '../models/store/store-marker.js';
 import { readStoreMarkerAt } from '../models/store/store-marker-reader.js';
 import type { StoreRegistry } from '../models/store/store-registry.js';
-import { STORE_DISCONNECT_NOTICE, STORE_TRUST_WARNING, isAutoExecutingConfigPath } from '../models/store/store-trust.js';
+import { STORE_DISCONNECT_NOTICE, STORE_TRUST_WARNING } from '../models/store/store-trust.js';
 import {
     DEFAULT_STORE_ID,
     STORE_FOLDER_NAME,
@@ -59,6 +59,31 @@ import { isValidKebabCase } from '../utils/slug.js';
 
 /** `Source` of every audit entry written by this orchestrator. */
 export const STORE_AUDIT_SOURCE = 'store-audit';
+
+/**
+ * Appends one `store-audit` entry. Never throws: a failing audit write is
+ * reported on stderr and must not fail the audited operation.
+ */
+export function appendStoreAudit(
+    errorLogManager: Pick<ErrorLogManager, 'append'>,
+    operation: string,
+    storeId: string,
+    message: string,
+    details: Record<string, unknown> = {},
+): void {
+    try {
+        errorLogManager.append({
+            Severity: 'audit',
+            Source: STORE_AUDIT_SOURCE,
+            Operation: operation,
+            Context: {},
+            Message: message,
+            Details: JSON.stringify({ StoreId: storeId, ...details }),
+        });
+    } catch (error) {
+        process.stderr.write(`[store-audit] could not write the audit entry for "${operation}": ${errorMessage(error)}\n`);
+    }
+}
 
 /** Statuses of a previewed store in which it may be connected. */
 const CONNECTABLE_STATUSES: ReadonlySet<StoreStatusCode> = new Set<StoreStatusCode>([
@@ -95,13 +120,23 @@ export interface StorePreviewCustomFile {
     path: string;
     label: string;
 
-    /** True for a script (shebang or executable extension), see `isExecutableFile`. */
+    /** True for a script (shebang or executable extension), see `classifyTemplateFile`. */
     executable: boolean;
 
     /**
      * True when the path is tool configuration that may run code automatically
-     * (see `isAutoExecutingConfigPath`). A heuristic flag, never a rejection.
+     * (see `classifyTemplateFile`). A heuristic flag, never a rejection.
      */
+    autoExecuting: boolean;
+}
+
+/** A file template of a previewed store; classified like a custom file at its default path. */
+export interface StorePreviewTemplate {
+    id: string;
+    /** Default path (`directory/fileName`). */
+    path: string;
+    label: string;
+    executable: boolean;
     autoExecuting: boolean;
 }
 
@@ -141,6 +176,9 @@ export interface StorePreview {
     status: StoreStatusCode;
     problems: StoreProblem[];
     projects: StorePreviewProject[];
+
+    /** The store's file templates. */
+    templates: StorePreviewTemplate[];
 
     /** Project IDs already held by a registered store other than the one with the marker's ID. */
     conflicts: StoreConflictEntry[];
@@ -253,18 +291,7 @@ export class StoreOrchestrator {
     // -------------------------------------------------------------------------
 
     private audit(operation: string, storeId: string, message: string, details: Record<string, unknown> = {}): void {
-        try {
-            this.errorLogManager.append({
-                Severity: 'audit',
-                Source: STORE_AUDIT_SOURCE,
-                Operation: operation,
-                Context: {},
-                Message: message,
-                Details: JSON.stringify({ StoreId: storeId, ...details }),
-            });
-        } catch (error) {
-            process.stderr.write(`[store-audit] could not write the audit entry for "${operation}": ${errorMessage(error)}\n`);
-        }
+        appendStoreAudit(this.errorLogManager, operation, storeId, message, details);
     }
 
     // -------------------------------------------------------------------------
@@ -368,12 +395,15 @@ export class StoreOrchestrator {
             projects.push(this.summariseProject(parsed.project, parsed.references));
         }
 
+        const templates = backend.listTemplates().templates.map((template) => previewTemplate(template));
+
         const preview: StorePreview = {
             path: root,
             marker: { id: marker.Id, name: marker.Name },
             status: status.status,
             problems: status.problems,
             projects,
+            templates,
             conflicts: this.findConflicts(projects.map((project) => project.id), marker.Id),
             idRegistered: this.registry.registrations().some((registration) => registration.id === marker.Id),
             hasLocalState: fs.existsSync(this.localStateOf(marker.Id).getFilePath()),
@@ -829,9 +859,13 @@ function previewFile(file: CustomFile, workspace?: string): StorePreviewCustomFi
     const entry: StorePreviewCustomFile = {
         path: filePath,
         label: file.Label,
-        executable: isExecutableFile(file.FileName, file.Content),
-        autoExecuting: isAutoExecutingConfigPath(filePath),
+        ...classifyTemplateFile(filePath, file.Content),
     };
     if (workspace !== undefined) entry.workspace = workspace;
     return entry;
+}
+
+function previewTemplate(template: FileTemplate): StorePreviewTemplate {
+    const filePath = customFileRelativePath(template);
+    return { id: template.Id, path: filePath, label: template.Label, ...classifyTemplateFile(filePath, template.Content) };
 }

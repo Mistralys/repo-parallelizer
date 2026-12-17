@@ -218,3 +218,68 @@ test('confirming a file delete calls customFiles.remove(projectId, fileId)', asy
     assert.deepEqual(calls.find((c) => c.op === 'remove'), { op: 'remove', pid: 'proj-a', fid: 'f9' });
     s.remove();
 });
+
+test('New from template: project scope renders the button; a scope without loadTemplates hides it', async () => {
+    document.body.replaceChildren();
+    const withBtn = mount([]);
+    assert.ok([...withBtn.querySelectorAll('button')].some((b) => b.textContent === 'New from template'));
+
+    const bare = buildCustomFilesSection('proj-a', [], async () => {}, {
+        intro: 'i', caption: 'c', deleteEffect: 'd', pathPrefixLabel: 'p/',
+        create: async () => ({}), update: async () => ({}), remove: async () => {},
+    });
+    assert.equal([...bare.querySelectorAll('button')].some((b) => b.textContent === 'New from template'), false);
+});
+
+test('New from template: project scope posts to the project endpoint', async () => {
+    document.body.replaceChildren();
+    const tpl = { Id: 't1', StoreId: 'default', StoreName: 'Default', Label: 'Notes', Directory: 'docs', FileName: 'notes.md' };
+    api.templates.list = async () => ({ templates: [tpl], unavailableStores: [] });
+    api.templates.get = async () => ({ ...tpl, Content: 'hello' });
+    api.templates.resolve = async (sid, tid, data) => {
+        calls.push({ op: 'resolve', data });
+        return { directory: 'docs', fileName: 'notes.md', notices: { executable: false, autoExecuting: false, crossStore: false }, riskAcknowledgementRequired: false };
+    };
+    api.projects.customFiles.fromTemplate = async (pid, data) => { calls.push({ op: 'fromTemplate', pid, data }); return { Id: 'n1' }; };
+    const section = mount([]);
+    [...section.querySelectorAll('button')].find((b) => b.textContent === 'New from template').click();
+    await tick(); await tick();
+    const overlay = document.body.querySelector('.modal-overlay');
+    assert.match(overlay.textContent, /Project "proj-a"/);
+    overlay.querySelector('form').dispatchEvent(new window.Event('submit', { cancelable: true }));
+    await tick(); await tick();
+    const call = calls.filter((c) => c.op === 'fromTemplate').at(-1);
+    assert.equal(call.pid, 'proj-a');
+    assert.equal(call.data.templateId, 't1');
+    assert.ok(calls.filter((c) => c.op === 'resolve').at(-1).data.projectId === 'proj-a');
+});
+
+test('row menu "Save as template" saves into the chosen store with the project and file ids', async () => {
+    document.body.querySelectorAll('.project-custom-files-section, .modal-overlay').forEach((e) => e.remove());
+    if (!document.getElementById('toast-container')) {
+        const c = document.createElement('div');
+        c.id = 'toast-container';
+        document.body.appendChild(c);
+    }
+    api.stores.list = async () => [
+        { storeId: 'default', name: 'Default', status: 'ready', writable: true },
+        { storeId: 'broken', name: 'Broken', status: 'unavailable', writable: true },
+        { storeId: 'team', name: 'Team', status: 'ready', writable: true },
+    ];
+    const saved = [];
+    api.templates.fromCustomFile = async (storeId, data) => { saved.push({ storeId, data }); return { Label: 'Runner tpl' }; };
+    const section = mount([{ Id: 'f1', Directory: 'bin', FileName: 'run.sh', Label: 'Runner', Content: 'x' }]);
+    const item = [...section.querySelectorAll('.row-actions-panel button')].find((b) => b.textContent === 'Save as template');
+    assert.ok(item, 'menu item present');
+    item.click();
+    await tick();
+    const sel = document.querySelector('.modal select[name="store"]');
+    assert.deepEqual([...sel.options].map((o) => o.textContent), ['Default (this machine)', 'Team'], 'only ready stores');
+    sel.value = 'team';
+    document.querySelector('.modal-actions .btn-primary').click();
+    await tick();
+    await tick();
+    assert.deepEqual(saved, [{ storeId: 'team', data: { projectId: 'proj-a', fileId: 'f1' } }]);
+    assert.match(document.getElementById('toast-container').textContent, /Template "Runner tpl" saved to Team\./);
+    assert.equal(document.querySelector('.modal-overlay'), null);
+});

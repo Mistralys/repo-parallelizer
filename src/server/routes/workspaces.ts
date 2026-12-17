@@ -12,7 +12,9 @@ import type { WorkspaceInfo } from '../../models/workspace/workspace.types.js';
 import { errorStatus, sendJson, sendError, readStringField, readObjectBody } from '../requestUtils.js';
 import { getWorkspaceFilePath } from '../../orchestration/vscode-workspace.js';
 import { checkWorkspaceHealth } from '../../orchestration/workspace-health.js';
-import { readCustomFileBody, readCustomFileTransferBody } from '../custom-file-body.js';
+import type { TemplateManager } from '../../models/template/template.manager.js';
+import { readCustomFileBody, readCustomFileFromTemplateBody, readCustomFileTransferBody } from '../custom-file-body.js';
+import { copyTemplateIntoOwner } from '../template-copy.js';
 import { launchApplication, launchTerminal } from '../app-launcher.js';
 
 // ---------------------------------------------------------------------------
@@ -49,6 +51,7 @@ import { launchApplication, launchTerminal } from '../app-launcher.js';
  * | POST   | /api/projects/:id/workspaces/:wid/custom-files                   | 201     | 400/404     |
  * | PUT    | /api/projects/:id/workspaces/:wid/custom-files/:fileId           | 200     | 400/404     |
  * | DELETE | /api/projects/:id/workspaces/:wid/custom-files/:fileId           | 204     | 404         |
+ * | POST   | /api/projects/:id/workspaces/:wid/custom-files/from-template     | 201     | 400/404/409 |
  *
  * The workspace directive mutations (body `{ text }`) are followed by a
  * best-effort `regenerateWorkspace()` of that workspace only; a failure is
@@ -97,6 +100,11 @@ export function registerWorkspaceRoutes(
      *                      or rejects with an `Error` if the OS-level spawn fails.
      */
     launchTerminalFn: (directoryPath: string) => Promise<void> = launchTerminal,
+    /**
+     * Template manager; enables `POST /:wid/custom-files/from-template`. The
+     * route is not registered when omitted.
+     */
+    templateManager?: TemplateManager,
 ): void {
 
     // Helper: compute absolute workspace folder path.
@@ -281,6 +289,34 @@ export function registerWorkspaceRoutes(
             sendError(res, errorStatus(err, 400), err instanceof Error ? err.message : 'Could not add custom file.');
         }
     });
+
+    // POST /api/projects/:id/workspaces/:wid/custom-files/from-template
+    //   Body `{ templateStoreId, templateId, directory?, fileName?, acknowledgeRisk? }`.
+    //   Copies the template into this workspace as an independent custom file
+    //   (201 with the file plus `notices`). Only this workspace is regenerated,
+    //   best-effort.
+    if (templateManager !== undefined) {
+        router.post('/api/projects/:id/workspaces/:wid/custom-files/from-template', async (
+            req: IncomingMessage,
+            res: ServerResponse,
+            params: Record<string, string>,
+        ): Promise<void> => {
+            const projectId = params['id'];
+            const workspaceId = params['wid'];
+            const body = await readCustomFileFromTemplateBody(req, res);
+            if (body === undefined) return;
+
+            try {
+                const { created, notices } = copyTemplateIntoOwner(
+                    templateManager, projectManager, { kind: 'workspace', projectId, workspaceId }, body,
+                );
+                regenerateBestEffort('add-workspace-custom-file-from-template', projectId, workspaceId);
+                sendJson(res, 201, { ...created, notices });
+            } catch (err) {
+                sendError(res, errorStatus(err, 400), err instanceof Error ? err.message : 'Could not copy the template.');
+            }
+        });
+    }
 
     router.put('/api/projects/:id/workspaces/:wid/custom-files/:fileId', async (
         req: IncomingMessage,

@@ -21,6 +21,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { validateDirectiveInput, type AgentDirective, type AgentDirectiveInput, type DirectiveScope } from './directive.js';
 import { validateRepositoryRole } from './repository-role.js';
 import { validateCustomFileInput, type CustomFile, type CustomFileInput } from './custom-file.js';
+import type { FileTemplate } from '../template/file-template.js';
 
 const SCHEMA_VERSION = 1;
 
@@ -825,10 +826,7 @@ export class ProjectManager {
             throw new Error('Choose a different target to move the file to — edit the file to change its path.');
         }
 
-        const original = (source.kind === 'project'
-            ? this.listCustomFiles(source.projectId)
-            : this.listWorkspaceCustomFiles(source.projectId, source.workspaceId)
-        ).find((f) => f.Id === fileId);
+        const original = this.listFilesOf(source).find((f) => f.Id === fileId);
         if (!original) {
             throw new NotFoundError(`Custom file "${fileId}" does not exist in the source.`);
         }
@@ -841,15 +839,63 @@ export class ProjectManager {
             Content: original.Content,
             ListInAgents: original.ListInAgents,
         };
-        const created = target.kind === 'project'
-            ? this.addCustomFile(target.projectId, input)
-            : this.addWorkspaceCustomFile(target.projectId, target.workspaceId, input);
+        const created = this.addFileTo(target, input);
         if (mode === 'copy') return { created };
 
-        const removed = source.kind === 'project'
-            ? this.removeCustomFile(source.projectId, fileId)
-            : this.removeWorkspaceCustomFile(source.projectId, source.workspaceId, fileId);
+        const removed = this.removeFileFrom(source, fileId);
         return { created, removed };
+    }
+
+    /**
+     * Creates a custom file from an already-resolved template: the template's
+     * label, description, content (verbatim) and `ListInAgents` flag, at the
+     * given path. The copy gets a fresh `Id` and carries no reference back to
+     * the template, so it is independent afterwards.
+     *
+     * Reading, policy checks and risk classification are the caller's job; this
+     * only builds and adds the file, so collisions, reserved names and limits
+     * are reported exactly as for the add methods.
+     *
+     * @param template Template as read from its store.
+     * @param target   Project or workspace that receives the file.
+     * @param filePath Final `directory` and `fileName` (the caller resolved any override).
+     * @throws {NotFoundError} If the project or workspace does not exist.
+     * @throws {Error} If validation, collision or limit checks fail.
+     */
+    createCustomFileFromTemplate(
+        template: FileTemplate,
+        target: CustomFileOwner,
+        filePath: { directory: string; fileName: string },
+    ): CustomFile {
+        return this.addFileTo(target, {
+            Directory: filePath.directory,
+            FileName: filePath.fileName,
+            Label: template.Label,
+            Description: template.Description,
+            Content: template.Content,
+            ListInAgents: template.ListInAgents,
+        });
+    }
+
+    /** Custom files of an owner (project or workspace level). */
+    private listFilesOf(owner: CustomFileOwner): CustomFile[] {
+        return owner.kind === 'project'
+            ? this.listCustomFiles(owner.projectId)
+            : this.listWorkspaceCustomFiles(owner.projectId, owner.workspaceId);
+    }
+
+    /** Adds a custom file to an owner; validation, collisions and limits are those of the add methods. */
+    private addFileTo(owner: CustomFileOwner, input: CustomFileInput): CustomFile {
+        return owner.kind === 'project'
+            ? this.addCustomFile(owner.projectId, input)
+            : this.addWorkspaceCustomFile(owner.projectId, owner.workspaceId, input);
+    }
+
+    /** Removes a custom file from an owner and returns the removed definition. */
+    private removeFileFrom(owner: CustomFileOwner, fileId: string): CustomFile {
+        return owner.kind === 'project'
+            ? this.removeCustomFile(owner.projectId, fileId)
+            : this.removeWorkspaceCustomFile(owner.projectId, owner.workspaceId, fileId);
     }
 
     // -------------------------------------------------------------------------

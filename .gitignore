@@ -150,6 +150,7 @@ vite.config.ts.timestamp-*
 /docs/agents/**/work/
 /docs/agents/**/audit.md
 /docs/agents/**/design-review.md
+/docs/agents/**/gui-review.md
 /docs/agents/**/dependency-analysis.md
 /docs/agents/**/work-packages-draft.md
 /docs/agents/**/pipeline-configuration.md
