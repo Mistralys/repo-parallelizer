@@ -83,7 +83,7 @@ import { buildRepoStatusCells, makeBranchTrigger, updateRepoStatusCells } from '
 import { buildHealthAlert } from '../components/health-alert.js';
 import { createFormField, validateRequired, WORKSPACE_ID_PATTERN } from '../components/form-helpers.js';
 import { normaliseProject, normaliseWorkspace } from '../utils/normalise.js';
-import { STABLE_WS_ID, APP_NAME_SHORT, CREDENTIAL_MISSING_SENTINEL } from '../utils/constants.js';
+import { STABLE_WS_ID, APP_NAME_SHORT, CREDENTIAL_MISSING_SENTINEL, REPOSITORY_UNREGISTERED_SENTINEL } from '../utils/constants.js';
 import { clearElement } from '../utils/dom.js';
 import { buildWorkspaceDirectivesSection } from './workspace-directives.js';
 import { buildWorkspaceCustomFilesSection } from './workspace-custom-files.js';
@@ -242,7 +242,11 @@ function buildMissingCredentialBadge(repoId) {
  * When one or more clone failures are caused by missing credentials (detected
  * via {@link CREDENTIAL_MISSING_SENTINEL}), the toast message specifically
  * mentions the credential issue so the user knows where to go to fix it.
- * Non-credential failures continue to show the generic "Failed to clone" message.
+ * Repositories that are referenced by the project but not registered in the
+ * repository store (detected via {@link REPOSITORY_UNREGISTERED_SENTINEL}) are
+ * reported as "not registered" rather than as clone failures, since no clone
+ * was ever attempted.
+ * Other failures continue to show the generic "Failed to clone" message.
  *
  * @param {string} projectId
  * @param {string} workspaceId
@@ -254,14 +258,32 @@ async function runSetup(projectId, workspaceId, successMessage) {
     const result = await api.workspaces.setup(projectId, workspaceId);
     const failures = (result && result.results || []).filter((r) => !r.success);
     if (failures.length > 0) {
+        const hasError = (f, sentinel) => typeof f.error === 'string' && f.error.includes(sentinel);
+        const unregisteredFailures = failures.filter((f) => hasError(f, REPOSITORY_UNREGISTERED_SENTINEL));
         const credentialFailures = failures.filter(
-            (f) => typeof f.error === 'string' && f.error.includes(CREDENTIAL_MISSING_SENTINEL),
+            (f) => !hasError(f, REPOSITORY_UNREGISTERED_SENTINEL) && hasError(f, CREDENTIAL_MISSING_SENTINEL),
         );
         const otherFailures = failures.filter(
-            (f) => !(typeof f.error === 'string' && f.error.includes(CREDENTIAL_MISSING_SENTINEL)),
+            (f) => !hasError(f, REPOSITORY_UNREGISTERED_SENTINEL) && !hasError(f, CREDENTIAL_MISSING_SENTINEL),
         );
 
-        if (credentialFailures.length > 0 && otherFailures.length === 0) {
+        if (unregisteredFailures.length > 0) {
+            // At least one repository is not registered: explain that, and
+            // append any other failure categories as extra clauses.
+            const ids = (list) => list.map((f) => f.repositoryId).join(', ');
+            const parts = [
+                `Repository not registered: ${ids(unregisteredFailures)}. ` +
+                'The project references it, but it is missing from the repository list. ' +
+                'Register it under Repositories (or remove it from the project), then run setup again.',
+            ];
+            if (credentialFailures.length > 0) {
+                parts.push(`Missing credentials for: ${ids(credentialFailures)}.`);
+            }
+            if (otherFailures.length > 0) {
+                parts.push(`Failed to clone: ${ids(otherFailures)}.`);
+            }
+            showToast(`Setup complete with errors. ${parts.join(' ')}`, 'warning', 12000);
+        } else if (credentialFailures.length > 0 && otherFailures.length === 0) {
             // All failures are credential-related.
             const names = credentialFailures.map((f) => f.repositoryId).join(', ');
             showToast(

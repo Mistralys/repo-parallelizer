@@ -544,6 +544,46 @@ test('T3: when no failures are credential-related, toast uses the original messa
 });
 
 // ---------------------------------------------------------------------------
+// T4 — Toast message for repositories that are not registered
+// ---------------------------------------------------------------------------
+
+test('T4: unregistered repositories are reported as "not registered", not as clone failures', async () => {
+    setupResult = {
+        results: [
+            {
+                repositoryId: 'repo-alpha',
+                success: false,
+                error: 'Repository with ID "repo-alpha" does not exist in the repository store.',
+            },
+            { repositoryId: 'repo-beta', success: false, error: 'fatal: not found' },
+        ],
+    };
+
+    const { container, cleanup } = await renderView();
+    try {
+        await clickSetupAndWait(container);
+
+        const toastContainer = document.getElementById('toast-container');
+        const toastText = toastContainer ? toastContainer.textContent : '';
+
+        assert.ok(
+            toastText.includes('Repository not registered: repo-alpha'),
+            `toast should explain that repo-alpha is not registered, got: "${toastText}"`,
+        );
+        assert.ok(
+            toastText.includes('Failed to clone: repo-beta'),
+            `toast should still list repo-beta as a clone failure, got: "${toastText}"`,
+        );
+        assert.ok(
+            !toastText.includes('Failed to clone: repo-alpha'),
+            `repo-alpha must not be reported as a clone failure, got: "${toastText}"`,
+        );
+    } finally {
+        cleanup();
+    }
+});
+
+// ---------------------------------------------------------------------------
 // Health-report badge persistence (WP-002)
 // ---------------------------------------------------------------------------
 

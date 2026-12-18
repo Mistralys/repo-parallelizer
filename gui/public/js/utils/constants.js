@@ -55,3 +55,16 @@ export const APP_NAME_SHORT = 'Paralizer';
  * @type {string}
  */
 export const CREDENTIAL_MISSING_SENTINEL = 'requires a credential for host';
+
+/**
+ * Sentinel substring present in the error emitted by workspace setup when a
+ * project references a repository ID that is not registered in the repository
+ * store (e.g. a connected store whose repositories are missing from the local
+ * workspace configuration).
+ *
+ * Must remain in sync with the error message template in:
+ *   src/orchestration/workspace-orchestrator.ts
+ *
+ * @type {string}
+ */
+export const REPOSITORY_UNREGISTERED_SENTINEL = 'does not exist in the repository store';
