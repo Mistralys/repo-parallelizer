@@ -1,4 +1,35 @@
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+
+/**
+ * Checks whether `command` can be resolved on the PATH.
+ *
+ * Only meaningful on **Windows**, where launches go through `cmd.exe`
+ * (`shell: true`): `cmd.exe` always starts successfully, so a missing
+ * executable would otherwise surface as a successful spawn and an error
+ * message that is thrown away (`stdio: 'ignore'`). Resolving the command
+ * up front, with the Windows `where` utility, turns that into a clear error.
+ *
+ * On other platforms this always returns `true`: spawning without a shell
+ * reports a missing executable itself (`ENOENT` on the `error` event).
+ *
+ * @param command  - The executable name to look up (e.g. `"code"`).
+ * @param platform - The platform to check for; defaults to `process.platform`.
+ *   Exposed so the platform branch is unit-testable.
+ */
+export function isCommandOnPath(
+    command: string,
+    platform: NodeJS.Platform = process.platform,
+): boolean {
+    if (platform !== 'win32') {
+        return true;
+    }
+
+    // `where` exits 0 when it finds a match and 1 when it does not. A failure
+    // to run `where` itself (`error` set) is not proof the command is missing,
+    // so it is treated as found and left to the normal spawn error handling.
+    const result = spawnSync('where', [command], { stdio: 'ignore', windowsHide: true });
+    return result.error !== undefined || result.status === 0;
+}
 
 /**
  * Options accepted by the internal {@link spawnDetached} helper.
@@ -31,6 +62,8 @@ interface SpawnDetachedOptions {
  *   `'Failed to launch application: command must not be empty.'`
  * @throws {Error} If the OS-level spawn fails (e.g. command not found) — message
  *   format: `'Failed to launch application "<command>": <os-error-message>'`
+ * @throws {Error} On Windows, if the command is not found on the PATH — message
+ *   format: `'Failed to launch application "<command>": it was not found on the PATH. ...'`
  */
 function spawnDetached(
     command: string,
@@ -49,6 +82,19 @@ function spawnDetached(
         }
 
         const useShell = process.platform === 'win32';
+
+        // On Windows a missing command would still "spawn" (cmd.exe starts),
+        // so detect it here and report it with an actionable message.
+        if (!isCommandOnPath(command)) {
+            reject(
+                new Error(
+                    `Failed to launch application "${command}": it was not found on the PATH. ` +
+                    `Make sure it is installed and its folder is on the PATH environment variable ` +
+                    `(for VS Code, the "code" command), then restart Paralizer from a new terminal.`,
+                ),
+            );
+            return;
+        }
 
         const child = spawn(command, args, {
             shell: useShell,

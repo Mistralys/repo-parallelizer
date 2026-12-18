@@ -37,6 +37,8 @@ Exports `launchApplication(command, args)` as a **module-internal utility** — 
 import { launchApplication } from './app-launcher.js';
 ```
 
+On Windows, launches run through `cmd.exe`, which always starts even when the target command does not exist. `isCommandOnPath()` therefore looks the command up with `where` first, and the launch rejects with a "not found on the PATH" message instead of reporting a false success.
+
 This is intentional. `launchApplication` is a low-level process-spawning primitive specific to the menu's "open browser" use case; exposing it on the server barrel would imply it is part of the server's REST API surface, which it is not. Future contributors should import it directly rather than adding it to the barrel export.
 
 ## Integration Points

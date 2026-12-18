@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { launchApplication, buildTerminalCommand } from '../app-launcher.js';
+import { launchApplication, buildTerminalCommand, isCommandOnPath } from '../app-launcher.js';
 
 // ---------------------------------------------------------------------------
 // launchApplication
@@ -64,4 +64,32 @@ test('buildTerminalCommand: returns the "x-terminal-emulator" command with cwd f
         args: [],
         cwd: '/some/dir',
     });
+});
+
+// ---------------------------------------------------------------------------
+// isCommandOnPath
+// ---------------------------------------------------------------------------
+
+test('isCommandOnPath: always true on non-Windows platforms (spawn reports ENOENT itself)', () => {
+    assert.strictEqual(isCommandOnPath('__non_existent_command_paralizer_test__', 'linux'), true);
+    assert.strictEqual(isCommandOnPath('__non_existent_command_paralizer_test__', 'darwin'), true);
+});
+
+test('isCommandOnPath: on Windows, finds a command that is on the PATH', { skip: process.platform !== 'win32' }, () => {
+    assert.strictEqual(isCommandOnPath('node', 'win32'), true);
+});
+
+test('isCommandOnPath: on Windows, reports a missing command as not found', { skip: process.platform !== 'win32' }, () => {
+    assert.strictEqual(isCommandOnPath('__non_existent_command_paralizer_test__', 'win32'), false);
+});
+
+test('launchApplication: on Windows, a command missing from the PATH rejects with a PATH hint', { skip: process.platform !== 'win32' }, async () => {
+    await assert.rejects(
+        () => launchApplication('__non_existent_command_paralizer_test__', []),
+        (err: unknown) => {
+            assert.ok(err instanceof Error);
+            assert.ok(err.message.includes('not found on the PATH'), `got: ${err.message}`);
+            return true;
+        },
+    );
 });
