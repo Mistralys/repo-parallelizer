@@ -53,7 +53,7 @@ import { createFormField, validateRequired, WORKSPACE_ID_PATTERN } from '../comp
 import { normaliseProject, normaliseRepo, normaliseWorkspace } from '../utils/normalise.js';
 import { STABLE_WS_ID, APP_NAME_SHORT } from '../utils/constants.js';
 import { buildCredentialBadge } from '../utils/dom.js';
-import { buildCustomFilesSection } from './project-custom-files.js';
+import { buildCustomFilesSection, projectScope } from './project-custom-files.js';
 import { buildTabs } from '../components/tabs.js';
 import { buildProjectDirectivesSection } from './project-directives.js';
 import { buildRepositoryRoleCell } from './project-repository-roles.js';
@@ -1001,7 +1001,10 @@ export async function renderProjectDetail(container, params) {
 
     // ---- Custom Files panel ----
     panels['custom-files'].appendChild(
-        buildCustomFilesSection(normProject.id, normProject.customFiles, refresh),
+        buildCustomFilesSection(
+            normProject.id, normProject.customFiles, refresh,
+            projectScope(normProject.id, { projectName: normProject.name, workspaces: normWorkspaces }),
+        ),
     );
     container.appendChild(panels['custom-files']);
 

@@ -93,3 +93,26 @@ test('naming rule: templates are top-level, so delete exists and remove does not
     assert.equal(typeof api.templates.delete, 'function');
     assert.equal(api.templates.remove, undefined);
 });
+
+test('thrown API errors keep message and status and gain code and issues', async () => {
+    const issues = [{ kind: 'syntax', message: 'Bad.', line: 2 }];
+    nextResponse = { status: 400, body: { error: 'Variable problems.', code: 'variable-usage', issues } };
+    await assert.rejects(() => api.templates.get('s', 't'), (err) => {
+        assert.equal(err.message, 'Variable problems.');
+        assert.equal(err.status, 400);
+        assert.equal(err.code, 'variable-usage');
+        assert.deepEqual(err.issues, issues);
+        return true;
+    });
+});
+
+test('thrown API errors without code or issues carry neither property', async () => {
+    nextResponse = { status: 404, body: { error: 'Nope.' } };
+    await assert.rejects(() => api.templates.get('s', 't'), (err) => {
+        assert.equal(err.message, 'Nope.');
+        assert.equal(err.status, 404);
+        assert.equal('code' in err, false);
+        assert.equal('issues' in err, false);
+        return true;
+    });
+});

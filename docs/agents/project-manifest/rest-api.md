@@ -18,6 +18,20 @@ The GUI client always sends JSON, so it is unaffected; scripts calling the API m
 
 ---
 
+## Error Response Shape
+
+Error bodies are JSON `{ error }`. Routes that answer through `sendErrorFrom()` (`src/server/requestUtils.ts`) use the extended shape `{ error, code?, issues? }`:
+
+| Field | Present when | Description |
+|---|---|---|
+| `error` | always | Human-readable message (the error's own message). |
+| `code` | the error is a `CodedError` | Stable machine-readable code; clients match on it, never on message text. |
+| `issues` | the error is a `VariableIssueError` | Array of `VariableIssue` (`{ kind: 'syntax' \| 'undefined-variable' \| 'too-large', message, line?, column?, variable? }`). |
+
+Codes: `variable-usage` (`VariableIssueError`, carries `issues`) and `risk-acknowledgement-required` (`RiskAcknowledgementRequiredError`). The custom-file, template and from-template routes (project and workspace level, and the per-store template routes) answer through it, keeping their existing fallback statuses: a usage failure on save is 400 `{ error, code: 'variable-usage', issues }`, and the from-template risk gate is 400 with code `risk-acknowledgement-required`. Directive, repository-role and project routes still use inline `sendError(errorStatus(...))`. The status comes from `errorStatus()` (`NotFoundError` 404, any `ConflictError` 409) or the route's fallback status. `sendError()` is unchanged and still answers `{ error }` only.
+
+---
+
 ## Repositories
 
 | Method | Path | Success | Error Codes | Description |
@@ -321,7 +335,7 @@ Project store lifecycle, review, repository aliases, materialize and store-wide 
 | `POST` | `/api/stores/:id/acknowledge` | 200 | 404, 409 | Acknowledge the store's current content as reviewed. |
 | `GET` | `/api/stores/:id/materialize` | 200 | 404, 409 | Materialize preview: classify each store project's repository references against local repositories. |
 | `POST` | `/api/stores/:id/materialize` | 200 | 400, 404, 409 | Apply materialize. Body: `{ resolutions? }`. The list is validated by `parseMaterializeResolutions`: an array whose every element is an object with string `storeRepositoryId`, `action` of `alias` or `create-as`, and string `localId`; otherwise 400 with the parser message (for example `resolutions[0].action must be one of: alias, create-as.`). Values are judged later by the orchestrator. |
-| `POST` | `/api/stores/:id/regenerate` | 200 | 404, 409 | Regenerate workspace artefacts of every project in the store. |
+| `POST` | `/api/stores/:id/regenerate` | 200 | 404, 409 | Regenerate workspace artefacts of every project in the store. Response: `{ projects: [{ projectId, refreshed, failed, renderFailures }] }`; `renderFailures` is always present (empty when none) and lists `{ workspaceId, path, message }` for custom files whose variable commands failed to render. Such a workspace still counts as `refreshed`. The `regenerate` part of a materialize apply carries the same shape. |
 
 **Trust gate:** the server has no authentication and binds to `127.0.0.1`, so `POST /api/stores/connect` enforces trust from request content. Without `trustAcknowledged: true` it answers 400 with `{ error, trustWarning, preview }` (`trustWarning` is `STORE_TRUST_WARNING`; `preview` is `null` when the folder cannot be previewed) and registers nothing. **Edit trust gate** (flow: [data-flows.md, 11b-bis. Store Re-point Trust Flow](data-flows.md#11b-bis-store-re-point-trust-flow-editstore)): `PUT /api/stores/:id` passes `trustAcknowledged` unchanged to `editStore` with no route pre-check. When the orchestrator throws `StoreTrustRequiredError` (a `path` that resolves to a different folder without `trustAcknowledged: true`), the route answers 400 with the same `{ error, trustWarning, preview }` shape as connect, where `preview` describes the new folder and is non-null; a `path` equal to the current one, or an edit of name/description only, needs no acknowledgement. Every other error keeps its `errorStatus` mapping. Success statuses: create and connect 201, everything else 200.
 
@@ -329,13 +343,13 @@ Project store lifecycle, review, repository aliases, materialize and store-wide 
 
 ## File Templates (`/api/templates`, `/api/stores/:storeId/templates`)
 
-A template is a reusable file definition kept in a store (default or folder). Request bodies are camelCase (`directory`, `fileName`, `label`, `description`, `content`, `listInAgents`, the same reader as custom files); responses carry templates as stored (PascalCase: `Id`, `Directory`, `FileName`, `Label`, `Description`, `Content`, `ListInAgents`, `DateModified`).
+A template is a reusable file definition kept in a store (default or folder). Request bodies are camelCase (`directory`, `fileName`, `label`, `description`, `content`, `listInAgents`, `lineEnding`, the same reader as custom files); responses carry templates as stored (PascalCase: `Id`, `Directory`, `FileName`, `Label`, `Description`, `Content`, `ListInAgents`, `LineEnding`, `DateModified`; `LineEnding` is absent when never set).
 
 | Method | Path | Success | Failure | Description |
 |---|---|---|---|---|
 | `GET` | `/api/templates` | 200 | — | Merged list over all available stores, **without `Content`**. Response `{ templates, unavailableStores: [{ id, name }] }`; each template adds `StoreId`, `StoreName`, `Executable`, `AutoExecuting`. Unavailable stores are skipped and named in `unavailableStores`. |
 | `GET` | `/api/stores/:storeId/templates` | 200 | 404, 409 | Templates of one store (no `Content`, same entry shape as the merged list). |
-| `POST` | `/api/stores/:storeId/templates` | 201 | 400, 404, 409 | Create a template. Body: `{ fileName, label, content, directory?, description?, listInAgents? }`. Invalid input answers 400 and writes nothing. |
+| `POST` | `/api/stores/:storeId/templates` | 201 | 400, 404, 409 | Create a template. Body: `{ fileName, label, content, directory?, description?, listInAgents?, lineEnding? }`. Invalid input answers 400 and writes nothing. |
 | `POST` | `/api/stores/:storeId/templates/from-custom-file` | 201 | 400, 404, 409 | Save a custom file as a new template (fresh ID, no back-reference). Body: `{ projectId, workspaceId?, fileId }`; without `workspaceId` the file is project-level. Registered before the `:templateId` routes, so a template whose ID is `from-custom-file` cannot shadow it. |
 | `GET` | `/api/stores/:storeId/templates/:templateId` | 200 | 404, 409 | Read one template including `Content`. |
 | `PUT` | `/api/stores/:storeId/templates/:templateId` | 200 | 400, 404, 409 | Replace the editable fields (same body as create). ID and store are kept. |
@@ -358,7 +372,8 @@ An unavailable store answers 409 on every per-store route (a read-only store als
 | `POST` | `/api/projects/:id/repositories` | 200 | 400, 404 | Add repository to project. Body: `{ repositoryId }`. Best-effort regenerates every workspace's artefact set so the new repository appears in each generated index (see **Artefact reconciliation** below). |
 | `DELETE` | `/api/projects/:id/repositories/:repoId` | 204 | 404, 500 | Unlink a repository from one project via `RepositoryOrchestrator.removeRepositoryFromProject()` (see **Repository unlink delegation** below) — deletes the repository's clone folder from every workspace under a two-layer path-traversal guard, updates the project's data record, and emits an `unlink-repository` audit entry, before best-effort regenerating every workspace's artefact set so the removed repository disappears from each generated index (see **Artefact reconciliation** below). 404 for an unknown project or a repository not listed on the project (checked before the orchestrator is called, no mutation in either case); 500 if the orchestrator's path guard rejects a clone path. |
 | `GET` | `/api/projects/:id/custom-files` | 200 | 404 | List the project's custom files (array of `CustomFile`, PascalCase; empty when none). |
-| `POST` | `/api/projects/:id/custom-files` | 201 | 400, 404 | Create a custom file. Body (camelCase): `{ label, fileName, content, directory?, description?, listInAgents? }`. Returns the created `CustomFile`. |
+| `POST` | `/api/projects/:id/custom-files` | 201 | 400, 404 | Create a custom file. Body (camelCase): `{ label, fileName, content, directory?, description?, listInAgents?, lineEnding? }`. Returns the created `CustomFile`. |
+| `POST` | `/api/projects/:id/custom-files/preview` | 200 | 400, 404 | Render **unsaved** content for one workspace; writes nothing. Body (camelCase): `{ workspaceId, fileName, content, directory?, lineEnding? }` (no label/description; content and location follow the save rules, reserved-name and collision checks are skipped). Answers 200 `{ ok: true, content, executable, lineEnding }` (`lineEnding` is `null` when absent, i.e. the legacy policy) or 200 `{ ok: false, issues }` for render problems (variable issues). Unknown project or `workspaceId` is 404. The rendering goes through `renderCustomFileForWorkspace` only (the function the write path uses), so the preview equals what `writeCustomFiles` writes. Registered before the `:fileId` routes; only registered when `registerProjectRoutes` receives `appConfig`. |
 | `POST` | `/api/projects/:id/custom-files/from-template` | 201 | 400, 404, 409 | Copy a template into this project as an independent custom file (fresh `Id`, no provenance, verbatim content). Body: `{ templateStoreId, templateId, directory?, fileName?, acknowledgeRisk? }` (no `mode`). Answers 201 with the created `CustomFile` plus `notices: { executable, autoExecuting, crossStore }`. The handler resolves the template once (`resolveForUse`); the risk gate, `notices` and the copy all use that one result. **Risk gate (D3):** a flagged (executable or auto-executing, evaluated on the final path) template from a folder store is refused with 400 unless `acknowledgeRisk: true`; shebang content flags a file as executable on any path, so a path override cannot lift the requirement; default-store or unflagged templates need none. Collisions, reserved names and limits answer 400 as for add; unknown project/workspace/template/store 404; unavailable store 409. The project's workspaces are re-synced best-effort; a failure is logged as a warning and does not change the response. Registered before the `:fileId` routes. |
 | `PUT` | `/api/projects/:id/custom-files/:fileId` | 200 | 400, 404 | Replace a custom file's editable fields (same body as `POST`). If `directory` or `fileName` changed, the old on-disk copies are removed from every workspace first. |
 | `DELETE` | `/api/projects/:id/custom-files/:fileId` | 204 | 404 | Delete the definition and its copies in every workspace (empty directories are pruned). |
@@ -370,6 +385,10 @@ An unavailable store answers 409 on every per-store route (a read-only store als
 | `PUT` | `/api/projects/:id/repositories/:repoId/role` | 200 | 400, 404 | Set or clear the repository's "Role / relations" text for this project. Body: `{ role }` (empty string clears). Response: `{ role }` (the stored text, empty when cleared). 404 for an unknown project or a repository not listed on it. Best-effort `refreshProjectIndexes(projectId)`. |
 
 **Directives and roles (validation and regeneration):** directive routes call `ProjectManager` with project scope (`{ kind: 'project' }`); validation is the manager's (single paragraph, length and count limits, case-insensitive uniqueness, no generated-marker text — see `constraints.md`), so a violation is a 400, and a `NotFoundError` is a 404. A missing or non-string `text`/`role` field is a 400. Project-scope mutations refresh every workspace's index files via `refreshProjectIndexes()` (index-only; no `.code-workspace`, custom files or repository-info sync) because project directives and roles appear in every workspace's `AGENTS.md`/`README.md`. The refresh is best-effort: a failure is logged as a `warning` (Source: `'workspace-index'`) and never changes the response. `GET /api/projects/:id` returns `Directives` and `RepositoryRoles` as part of `ProjectData` (absent on legacy records).
+
+**Custom-file `lineEnding`:** optional `'lf'` or `'crlf'` on create/update bodies (custom files and templates); any other value is a 400. It is stored as `LineEnding` and returned as stored (absent when not set). Stored content is never rewritten; the setting applies only when the file is written into a workspace.
+
+**Preview body (`readCustomFilePreviewBody`):** the body reader for the rendered-preview routes: `{ content, fileName, directory?, lineEnding?, workspaceId? }`. `content` and `fileName` are required strings; `workspaceId` is required only on the project-level route; there is no label or description. 400 for a missing/non-string field, an invalid `lineEnding`, content over 256 KB or containing NUL, a file name with a separator or `..`, or an invalid/absolute directory. Reserved-name and path-collision checks are skipped.
 
 **Custom-file validation (400):** `label` and `fileName` required; `fileName` has no path separators; `directory` is relative to the workspace root (no leading `/`, drive letter, `.`/`..`/empty segments, characters `< > : " | ? *`, Windows-reserved names); the path must not be `README.md`/`AGENTS.md`/`CLAUDE.md` at the root, may point into a repository folder (only files Paralizer created are overwritten; a pre-existing file is never touched), and must be unique (case-insensitive) among the project's custom files; content is UTF-8 text without NUL, max 256 KB. Every mutation then syncs all workspaces through the artefact choke-point (best-effort: a failure is logged as a `warning` and does not change the response).
 
@@ -400,7 +419,8 @@ The project/workspace lifecycle routes above (rename/delete a project, link a re
 | `PUT` | `/api/projects/:id/workspaces/:wid/directives/:directiveId` | 200 | 400, 404 | Replace a workspace directive's text. Body: `{ text }`. Best-effort `regenerateWorkspace(projectId, wid)`. |
 | `DELETE` | `/api/projects/:id/workspaces/:wid/directives/:directiveId` | 204 | 400, 404 | Delete a workspace directive. Best-effort `regenerateWorkspace(projectId, wid)` after a successful delete only. |
 | `GET` | `/api/projects/:id/workspaces/:wid/custom-files` | 200 | 404 | List the custom files of this workspace only (array of `CustomFile`, PascalCase; empty when none). |
-| `POST` | `/api/projects/:id/workspaces/:wid/custom-files` | 201 | 400, 404 | Create a workspace custom file. Body (camelCase, same as the project route): `{ label, fileName, content, directory?, description?, listInAgents? }`. Returns the created `CustomFile`. |
+| `POST` | `/api/projects/:id/workspaces/:wid/custom-files` | 201 | 400, 404 | Create a workspace custom file. Body (camelCase, same as the project route): `{ label, fileName, content, directory?, description?, listInAgents?, lineEnding? }`. Returns the created `CustomFile`. |
+| `POST` | `/api/projects/:id/workspaces/:wid/custom-files/preview` | 200 | 400, 404 | Same as the project preview route, for the workspace in the path (body has no `workspaceId`: `{ fileName, content, directory?, lineEnding? }`). Unknown project or workspace is 404. Registered before the `:fileId` routes. |
 | `POST` | `/api/projects/:id/workspaces/:wid/custom-files/from-template` | 201 | 400, 404, 409 | Copy a template into this workspace as an independent custom file (fresh `Id`, no provenance, verbatim content). Body: `{ templateStoreId, templateId, directory?, fileName?, acknowledgeRisk? }` (no `mode`). Answers 201 with the created `CustomFile` plus `notices: { executable, autoExecuting, crossStore }`. The handler resolves the template once (`resolveForUse`); the risk gate, `notices` and the copy all use that one result. **Risk gate (D3):** a flagged (executable or auto-executing, evaluated on the final path) template from a folder store is refused with 400 unless `acknowledgeRisk: true`; shebang content flags a file as executable on any path, so a path override cannot lift the requirement; default-store or unflagged templates need none. Collisions, reserved names and limits answer 400 as for add; unknown project/workspace/template/store 404; unavailable store 409. Only this workspace is regenerated, best-effort; a failure is logged as a warning and does not change the response. Registered before the `:fileId` routes. |
 | `PUT` | `/api/projects/:id/workspaces/:wid/custom-files/:fileId` | 200 | 400, 404 | Replace a workspace custom file's editable fields. If `directory` or `fileName` changed, the old copy is removed from this workspace first. |
 | `DELETE` | `/api/projects/:id/workspaces/:wid/custom-files/:fileId` | 204 | 404 | Delete the definition and its copy in this workspace (empty directories are pruned). |
@@ -856,6 +876,12 @@ Aggregate endpoint that returns the `Notes` field for every workspace across all
 ```
 
 ---
+
+## Variables (`/api/variables`)
+
+| Method | Path | Success | Failure | Description |
+|---|---|---|---|---|
+| `GET` | `/api/variables/builtins` | 200 | — | Help data for custom-file variable commands. Answers `{ variables: [{ name, description, safety }], commands: [{ name, usage }] }`; variable names are given without the `$`, `commands` lists the variable commands (e.g. `showvar`) with their usage. Projected from the built-in variable registry and the command registry. |
 
 ## Version (`/api/version`)
 

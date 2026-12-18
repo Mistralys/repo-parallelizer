@@ -138,6 +138,7 @@ test('resolveForUse reads the backend exactly once and uses template defaults', 
     const fake: TemplateManagerRegistry = {
         listStores: () => registry.listStores(),
         getBackend: (id) => (id === 'team' ? backend : registry.getBackend(id)),
+        runOwnWrite: (id, action) => registry.runOwnWrite(id, action),
     };
 
     const resolution = new TemplateManager(fake).resolveForUse({ storeId: 'team', templateId: created.Id }, 'team');
@@ -194,4 +195,33 @@ test('resolveForUse propagates a policy rejection unchanged and reads nothing', 
         () => strict.resolveForUse({ storeId: 'team', templateId: 'missing' }, 'team'),
         NotFoundError,
     );
+});
+
+// ---------------------------------------------------------------------------
+// Own-write protocol: a user's own template edit never flags the store as changed
+// ---------------------------------------------------------------------------
+
+test('own template create, update and delete leave contentChangedSinceReview false; a foreign edit sets it', () => {
+    const { manager, registry, root } = setup();
+    registry.acknowledge('team');
+    const changed = () => registry.listStores().find((st) => st.storeId === 'team')!.contentChangedSinceReview;
+    assert.equal(changed(), false);
+
+    const created = manager.create('team', input());
+    assert.equal(changed(), false);
+    manager.update({ storeId: 'team', templateId: created.Id }, input({ Label: 'Changed', Content: 'new\n' }));
+    assert.equal(changed(), false);
+    const second = manager.createFromCustomFile('team', {
+        Id: 'f1', Directory: '', FileName: 'x.txt', Label: 'X', Description: '', Content: 'x', ListInAgents: false, DateModified: '2026-01-01T00:00:00.000Z',
+    });
+    assert.equal(changed(), false);
+    manager.remove({ storeId: 'team', templateId: created.Id });
+    manager.remove({ storeId: 'team', templateId: second.Id });
+    assert.equal(changed(), false);
+
+    // Foreign edit: a template file changed behind Paralizer's back.
+    const kept = manager.create('team', input({ Label: 'Kept' }));
+    assert.equal(changed(), false);
+    fs.writeFileSync(path.join(root, '.workspace', 'templates', kept.Id, 'content', 'NOTES.md'), 'tampered\n');
+    assert.equal(changed(), true);
 });

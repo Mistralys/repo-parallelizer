@@ -5,10 +5,11 @@ import * as path from 'node:path';
 import * as os from 'node:os';
 import { Router } from '../../router.js';
 import { registerWorkspaceRoutes } from '../../routes/workspaces.js';
-import { NotFoundError } from '../../../errors.js';
+import { NotFoundError, VariableIssueError } from '../../../errors.js';
 import type { WorkspaceInfo } from '../../../models/workspace/workspace.types.js';
 import { mockRequest, mockResponse, type MockResponse } from '../helpers/mock-http.js';
 import { makeMockErrorLogManager } from '../helpers/mock-error-log-manager.js';
+import { STORED_FILE, makeMockCustomFileOwner, makeStoredCustomFile, makeStubTemplateManager } from '../helpers/mock-custom-file-owner.js';
 import { StoreUnavailableError } from '../../../errors.js';
 
 // ---------------------------------------------------------------------------
@@ -176,6 +177,7 @@ class MockWorkspaceManager {
 function buildSut(overrides?: {
     projectManager?: unknown;
     appConfig?: unknown;
+    templateManager?: unknown;
 }): {
     router: Router;
     wm: MockWorkspaceManager;
@@ -196,7 +198,7 @@ function buildSut(overrides?: {
     const stubProjectManager = overrides?.projectManager ?? ({} as never);
     const artifacts = new MockWorkspaceArtifacts();
     const errorLog = makeMockErrorLogManager();
-    registerWorkspaceRoutes(router, wm as never, stubOrchestrator, stubConfig as never, stubProjectManager as never, errorLog, artifacts as never);
+    registerWorkspaceRoutes(router, wm as never, stubOrchestrator, stubConfig as never, stubProjectManager as never, errorLog, artifacts as never, undefined, undefined, overrides?.templateManager as never);
     return { router, wm, artifacts, errorLog };
 }
 
@@ -916,10 +918,8 @@ test('GET .../health: getById throwing StoreUnavailableError is answered 409 by 
 
 function buildCustomFileSut() {
     const calls: { method: string; args: unknown[] }[] = [];
-    const stored = (id: string, over: Record<string, unknown> = {}) => ({
-        Id: id, Directory: '', FileName: 'DEV-MARKER', Label: 'Marker', Description: '', Content: 'dev\n',
-        ListInAgents: true, DateModified: '2026-01-01T00:00:00.000Z', ...over,
-    });
+    const stored = (id: string, over: Record<string, unknown> = {}) =>
+        makeStoredCustomFile(id, { FileName: 'DEV-MARKER', Label: 'Marker', Content: 'dev\n', ListInAgents: true, ...over });
     const guard = (projectId: string, workspaceId: string): void => {
         if (projectId !== 'proj-a') throw new NotFoundError(`project "${projectId}" does not exist`);
         if (workspaceId !== 'DEV') throw new NotFoundError(`workspace "${workspaceId}" does not exist`);
@@ -1003,26 +1003,10 @@ test('workspace custom-file mutation still succeeds when the artefact sync fails
 // Workspace custom-file transfer
 // ---------------------------------------------------------------------------
 
-function buildTransferSut() {
-    const transfers: { source: unknown; fileId: string; target: unknown; mode: string; overrides: unknown }[] = [];
-    const file = { Id: 'f1', Directory: '', FileName: 'DEV-MARKER', Label: 'Marker', Description: '', Content: 'dev\n', ListInAgents: true, DateModified: '2026-01-01T00:00:00.000Z' };
-    const known = ['DEV', 'TEST'];
-    const projectManager = {
-        transferCustomFile(
-            source: { projectId: string; workspaceId: string }, fileId: string,
-            target: { projectId: string; workspaceId: string }, mode: string, overrides: { FileName?: string },
-        ) {
-            transfers.push({ source, fileId, target, mode, overrides });
-            if (source.projectId !== 'proj-a') throw new NotFoundError(`project "${source.projectId}" does not exist`);
-            if (!known.includes(source.workspaceId) || !known.includes(target.workspaceId)) throw new NotFoundError('workspace does not exist');
-            if (fileId !== 'f1') throw new NotFoundError(`Custom file "${fileId}" does not exist in the source.`);
-            if (mode === 'move' && source.workspaceId === target.workspaceId) throw new Error('Choose a different target to move the file to.');
-            if (overrides.FileName === 'bad/../name') throw new Error('Invalid file name.');
-            const created = { ...file, Id: 'f2', FileName: overrides.FileName ?? file.FileName };
-            return mode === 'move' ? { created, removed: file } : { created };
-        },
-    };
-    return { ...buildSut({ projectManager }), transfers, file };
+function buildTransferSut(templateManager?: unknown) {
+    const owner = makeMockCustomFileOwner({ projects: ['proj-a'] });
+    const file = STORED_FILE;
+    return { ...buildSut({ projectManager: owner, templateManager }), transfers: owner.transfers, owner, file };
 }
 
 const WS_TRANSFER_URL = '/api/projects/proj-a/workspaces/DEV/custom-files/f1/transfer';
@@ -1077,4 +1061,102 @@ test('workspace transfer: a sync failure is tolerated', async () => {
     const { router, artifacts } = buildTransferSut();
     artifacts.shouldThrow = true;
     assert.strictEqual((await sendWs(router, 'POST', WS_TRANSFER_URL, { mode: 'move', targetWorkspaceId: 'TEST' })).statusCode, 201);
+});
+
+// ---------------------------------------------------------------------------
+// Workspace custom files: lineEnding, coded errors
+// ---------------------------------------------------------------------------
+
+test('workspace custom-files: lineEnding round-trips; an invalid value is a 400 that never reaches the manager', async () => {
+    const seen: Array<{ LineEnding?: string }> = [];
+    const projectManager = {
+        addWorkspaceCustomFile(_p: string, _w: string, input: { LineEnding?: string }) {
+            seen.push(input);
+            return makeStoredCustomFile('f2', { LineEnding: input.LineEnding });
+        },
+    };
+    const { router } = buildSut({ projectManager });
+    const url = '/api/projects/proj-a/workspaces/DEV/custom-files';
+    const ok = await sendWs(router, 'POST', url, { ...WS_FILE_BODY, lineEnding: 'crlf' });
+    assert.strictEqual(ok.statusCode, 201);
+    assert.strictEqual(JSON.parse(ok.body).LineEnding, 'crlf');
+    assert.strictEqual(seen[0].LineEnding, 'crlf');
+    assert.strictEqual((await sendWs(router, 'POST', url, { ...WS_FILE_BODY, lineEnding: 'bogus' })).statusCode, 400);
+    assert.strictEqual(seen.length, 1);
+});
+
+test('workspace custom-files: a variable-usage failure answers 400 with code and issues', async () => {
+    const issues = [{ message: 'Unknown variable.' }];
+    const projectManager = { addWorkspaceCustomFile() { throw new VariableIssueError('Bad variables.', issues as never); } };
+    const { router } = buildSut({ projectManager });
+    const res = await sendWs(router, 'POST', '/api/projects/proj-a/workspaces/DEV/custom-files', WS_FILE_BODY);
+    assert.strictEqual(res.statusCode, 400);
+    assert.strictEqual(JSON.parse(res.body).code, 'variable-usage');
+    assert.deepEqual(JSON.parse(res.body).issues, issues);
+});
+
+// ---------------------------------------------------------------------------
+// POST /api/projects/:id/workspaces/:wid/custom-files/from-template
+// ---------------------------------------------------------------------------
+
+const WS_FROM_TEMPLATE_URL = '/api/projects/proj-a/workspaces/DEV/custom-files/from-template';
+const WS_FROM_TEMPLATE = { templateStoreId: 'default', templateId: 't1' };
+
+test('workspace from-template: 201 with the copy and notices, only that workspace regenerated', async () => {
+    const { router, artifacts, owner } = buildTransferSut(makeStubTemplateManager({ fileName: 'copy.txt' }));
+    const res = await sendWs(router, 'POST', WS_FROM_TEMPLATE_URL, WS_FROM_TEMPLATE);
+    assert.strictEqual(res.statusCode, 201);
+    assert.strictEqual(JSON.parse(res.body).FileName, 'copy.txt');
+    assert.deepEqual(owner.created[0].owner, { kind: 'workspace', projectId: 'proj-a', workspaceId: 'DEV' });
+    assert.deepEqual(artifacts.calls, [{ method: 'regenerateWorkspace', args: ['proj-a', 'DEV'] }]);
+});
+
+test('workspace from-template: an unavailable template store answers 409', async () => {
+    const tm = makeStubTemplateManager({ throws: new StoreUnavailableError('Store "team" is not available.') });
+    const { router, artifacts } = buildTransferSut(tm);
+    assert.strictEqual((await sendWs(router, 'POST', WS_FROM_TEMPLATE_URL, WS_FROM_TEMPLATE)).statusCode, 409);
+    assert.deepEqual(artifacts.calls, []);
+});
+
+test('workspace from-template: the risk gate (also for an auto-executing path) answers 400 with its code', async () => {
+    const tm = makeStubTemplateManager({ autoExecuting: true, riskAcknowledgementRequired: true, directory: '.vscode', fileName: 'tasks.json' });
+    const { router, owner } = buildTransferSut(tm);
+    const body = { ...WS_FROM_TEMPLATE, directory: '.vscode', fileName: 'tasks.json' };
+    const refused = await sendWs(router, 'POST', WS_FROM_TEMPLATE_URL, body);
+    assert.strictEqual(refused.statusCode, 400);
+    assert.strictEqual(JSON.parse(refused.body).code, 'risk-acknowledgement-required');
+    assert.deepEqual(owner.created, []);
+    assert.strictEqual((await sendWs(router, 'POST', WS_FROM_TEMPLATE_URL, { ...body, acknowledgeRisk: true })).statusCode, 201);
+});
+
+test('workspace from-template: 404 for an unknown workspace before the template is read', async () => {
+    const tm = makeStubTemplateManager();
+    const { router } = buildTransferSut(tm);
+    assert.strictEqual((await sendWs(router, 'POST', '/api/projects/proj-a/workspaces/NOPE/custom-files/from-template', WS_FROM_TEMPLATE)).statusCode, 404);
+    assert.deepEqual(tm.calls, []);
+});
+
+// ---------------------------------------------------------------------------
+// POST /api/projects/:id/workspaces/:wid/custom-files/preview
+// ---------------------------------------------------------------------------
+
+test('workspace preview: renders unsaved content for the route workspace, CRLF once, and 404s unknown workspace', async () => {
+    const { router, wm } = buildSut({ appConfig: { projectsFolder: '/tmp/pf' } });
+    wm.seedProject('proj-a', ['DEV']);
+    const url = '/api/projects/proj-a/workspaces/DEV/custom-files/preview';
+    const ok = await sendWs(router, 'POST', url, {
+        fileName: 'a.txt', content: 'w={showvar: $WORKSPACE.ID}\nx\r\n', lineEnding: 'crlf',
+    });
+    assert.strictEqual(ok.statusCode, 200);
+    assert.deepEqual(JSON.parse(ok.body), { ok: true, content: 'w=DEV\r\nx\r\n', executable: false, lineEnding: 'crlf' });
+
+    const legacy = await sendWs(router, 'POST', url, { fileName: 'a.txt', content: 'p' });
+    assert.strictEqual(JSON.parse(legacy.body).lineEnding, null);
+
+    const bad = await sendWs(router, 'POST', url, { fileName: 'a.txt', content: '{showvar: $NOPE}' });
+    assert.strictEqual(bad.statusCode, 200);
+    assert.strictEqual(JSON.parse(bad.body).ok, false);
+
+    const missing = await sendWs(router, 'POST', '/api/projects/proj-a/workspaces/NOPE/custom-files/preview', { fileName: 'a', content: 'x' });
+    assert.strictEqual(missing.statusCode, 404);
 });

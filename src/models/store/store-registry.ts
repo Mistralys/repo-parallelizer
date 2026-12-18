@@ -472,6 +472,26 @@ export class StoreRegistry {
     }
 
     /**
+     * Runs a write `action` against a store under the own-write protocol: for a
+     * folder store the content fingerprint is captured first and the snapshot
+     * refreshed afterwards, so the user's own write never flags the store as
+     * changed since review. For the default store (or an unreadable store) the
+     * action simply runs. Every write to a store's content should go through
+     * this method.
+     *
+     * @returns Whatever `action` returns.
+     * @throws {NotFoundError} If the store does not exist.
+     */
+    runOwnWrite<T>(storeId: string, action: () => T): T {
+        const { backend } = this.requireEntry(storeId);
+        if (!(backend instanceof FolderProjectStore)) return action();
+        const fingerprintBefore = this.fingerprintOf(storeId);
+        const result = action();
+        this.refreshSnapshot(storeId, fingerprintBefore !== undefined ? { fingerprintBefore } : {});
+        return result;
+    }
+
+    /**
      * Explicit write: stores the last-known project list of a folder store
      * (the reservation source while the store is unavailable) and advances
      * the reviewed fingerprint when it matched before the write. A no-op for

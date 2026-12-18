@@ -169,7 +169,7 @@ test('submit: payload carries store, template, path and the acknowledgement; res
 });
 
 test('submit 400 for a missing acknowledgement: shown inline, reveals the checkbox, dialog stays open', async () => {
-    const err = Object.assign(new Error('This template needs review; set acknowledgeRisk to true to confirm the copy.'), { status: 400 });
+    const err = Object.assign(new Error('This template needs review; set acknowledgeRisk to true to confirm the copy.'), { status: 400, code: 'risk-acknowledgement-required' });
     const { promise, q } = open({ submit: async () => { throw err; } });
     await tick();
     q('form').dispatchEvent(new window.Event('submit', { cancelable: true }));
@@ -177,6 +177,87 @@ test('submit 400 for a missing acknowledgement: shown inline, reveals the checkb
     assert.match(q('[role="alert"]').textContent, /acknowledgeRisk/);
     assert.equal(q('[role="alert"]').hidden, false);
     assert.equal(q('input[name="acknowledgeRisk"]').closest('.form-group').hidden, false);
+    assert.equal(q('button[type="submit"]').disabled, true);
+    assert.ok(q('.modal-overlay'));
+    await close(promise, q);
+});
+
+test('a 400 with a matching message but no code does not reveal the checkbox', async () => {
+    const err = Object.assign(new Error('Please acknowledge the risk.'), { status: 400 });
+    const { promise, q } = open({ submit: async () => { throw err; } });
+    await tick();
+    q('form').dispatchEvent(new window.Event('submit', { cancelable: true }));
+    await tick();
+    assert.equal(q('input[name="acknowledgeRisk"]').closest('.form-group').hidden, true);
+    await close(promise, q);
+});
+
+test('a non-409 resolve error clears a previously required acknowledgement', async () => {
+    let fail = false;
+    const { promise, q } = open({
+        resolve: async (t) => { if (fail) throw Object.assign(new Error('boom'), { status: 500 }); return RISKY; },
+    });
+    await tick(); await tick();
+    assert.equal(q('input[name="acknowledgeRisk"]').closest('.form-group').hidden, false);
+    fail = true;
+    q('input[name="fileName"]').dispatchEvent(new window.Event('input'));
+    await wait(40);
+    assert.equal(q('input[name="acknowledgeRisk"]').closest('.form-group').hidden, true);
+    assert.match(q('[role="alert"]').textContent, /boom/);
+    await close(promise, q);
+});
+
+test('a later successful resolve resets the conflict state', async () => {
+    let fail = true;
+    const { promise, q } = open({
+        resolve: async () => { if (fail) throw Object.assign(new Error('gone'), { status: 409 }); return PLAIN; },
+    });
+    await tick(); await tick();
+    assert.equal(q('button[type="submit"]').disabled, true);
+    fail = false;
+    q('input[name="fileName"]').dispatchEvent(new window.Event('input'));
+    await wait(40);
+    assert.equal(q('button[type="submit"]').disabled, false);
+    assert.equal(q('[role="alert"]').hidden, true);
+    await close(promise, q);
+});
+
+const USAGE_ERR = () => Object.assign(new Error('Variable problems.'), {
+    status: 400, code: 'variable-usage',
+    issues: [{ kind: 'undefined-variable', message: 'Unknown variable $FOO.', line: 3, variable: '$FOO' }, { kind: 'syntax', message: 'Malformed command.', line: 7 }],
+});
+
+test('variable-usage on resolve: lists issues and lines, Create disabled, select usable, cleared on template change', async () => {
+    const { promise, q } = open({
+        resolve: async (t) => { if (t.id === 't1') throw USAGE_ERR(); return PLAIN; },
+    });
+    await tick(); await tick();
+    const usage = q('.template-variable-usage');
+    assert.equal(usage.hidden, false);
+    assert.match(usage.textContent, /Line 3: Unknown variable \$FOO\./);
+    assert.match(usage.textContent, /Line 7: Malformed command\./);
+    assert.equal(usage.querySelectorAll('li').length, 2);
+    assert.equal(q('button[type="submit"]').disabled, true);
+    assert.equal(q('select[name="template"]').disabled, false);
+    // A path edit keeps the explanation.
+    q('input[name="fileName"]').dispatchEvent(new window.Event('input'));
+    await wait(40);
+    assert.equal(usage.hidden, false);
+    choose(q, 't2');
+    await tick(); await tick();
+    assert.equal(usage.hidden, true);
+    assert.equal(usage.textContent, '');
+    await close(promise, q);
+});
+
+test('variable-usage on submit: lists issues, Create stays disabled, dialog stays open', async () => {
+    const { promise, q } = open({ submit: async () => { throw USAGE_ERR(); } });
+    await tick(); await tick();
+    q('form').dispatchEvent(new window.Event('submit', { cancelable: true }));
+    await tick();
+    const usage = q('.template-variable-usage');
+    assert.equal(usage.hidden, false);
+    assert.match(usage.textContent, /Line 3/);
     assert.equal(q('button[type="submit"]').disabled, true);
     assert.ok(q('.modal-overlay'));
     await close(promise, q);

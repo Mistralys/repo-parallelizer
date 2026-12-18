@@ -28,42 +28,8 @@ import { showConfirm } from '../components/confirm-dialog.js';
 import { createFormField } from '../components/form-helpers.js';
 import { buildFileDefinitionTable, buildFileDefinitionEditor } from '../components/file-definition-editor.js';
 import { formatCustomFilePath, isExecutableHint } from './project-custom-files.js';
+import { storeLabel, normaliseTemplate, selectableStores } from '../template-utils.js';
 import { APP_NAME_SHORT, DEFAULT_STORE_ID } from '../utils/constants.js';
-
-/** Label shown for the built-in default store. */
-export const DEFAULT_STORE_LABEL = 'Default (this machine)';
-
-/**
- * Display label of a store.
- *
- * @param {string} storeId
- * @param {string} [name] - The store's display name.
- * @returns {string}
- */
-export function storeLabel(storeId, name) {
-    if (storeId === DEFAULT_STORE_ID) return DEFAULT_STORE_LABEL;
-    return name || storeId;
-}
-
-/**
- * Normalise a template from the API (stored PascalCase, list entries carry store info).
- *
- * @param {Object} t
- * @returns {{ id: string, storeId: string, storeName: string, directory: string, fileName: string, label: string, description: string, content: string, listInAgents: boolean }}
- */
-export function normaliseTemplate(t) {
-    return {
-        id:           t.Id           ?? t.id           ?? '',
-        storeId:      t.StoreId      ?? t.storeId      ?? '',
-        storeName:    t.StoreName    ?? t.storeName    ?? '',
-        directory:    t.Directory    ?? t.directory    ?? '',
-        fileName:     t.FileName     ?? t.fileName     ?? '',
-        label:        t.Label        ?? t.label        ?? '',
-        description:  t.Description  ?? t.description  ?? '',
-        content:      t.Content      ?? t.content      ?? '',
-        listInAgents: (t.ListInAgents ?? t.listInAgents) === true,
-    };
-}
 
 /**
  * Render the Templates view.
@@ -233,8 +199,7 @@ export function renderTemplates(container, _params) {
      */
     async function buildCreateForm(onClose) {
         const stores = await api.stores.list();
-        const writable = (Array.isArray(stores) ? stores : [])
-            .filter((s) => s.status === 'ready' && s.writable !== false);
+        const writable = selectableStores(stores);
         if (writable.length === 0) {
             throw new Error('No writable store is available.');
         }
@@ -297,6 +262,7 @@ export function renderTemplates(container, _params) {
     function buildEditor(file, cb) {
         return buildFileDefinitionEditor({
             file,
+            noun: 'template',
             newTitle: 'New Template',
             pathPrefixLabel: '<workspace>/',
             computeExecutableHint: isExecutableHint,

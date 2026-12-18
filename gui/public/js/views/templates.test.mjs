@@ -119,7 +119,7 @@ test('edit form shows the store as read-only text and no select', async () => {
     click(btn('Edit', container.querySelector('tbody')));
     await tick();
     assert.ok(container.querySelector('form'));
-    assert.equal(container.querySelector('select'), null);
+    assert.equal(container.querySelector('select[name="storeId"]'), null);
     assert.match(container.querySelector('.template-store-readonly').textContent, /Team Store/);
     assert.equal(container.querySelector('textarea[name="content"]').value, 'echo hi');
 });
@@ -150,4 +150,23 @@ test('a late list result after cleanup does not touch the DOM', async () => {
     release({ templates: [tpl({})], unavailableStores: [] });
     await tick();
     assert.equal(container.querySelector('table'), null);
+});
+
+test('template editor shows no "custom file" wording and sends lineEnding', async () => {
+    await render();
+    click(btn('New template', container.querySelector('.empty-state')));
+    await tick();
+    const form = container.querySelector('form');
+    assert.doesNotMatch(form.querySelector('h4').textContent, /custom file/i);
+    assert.ok(form.querySelector('select[name="lineEnding"]'));
+});
+
+test('template editor offers the Variables help but no Preview', async () => {
+    await render();
+    click(btn('New template', container.querySelector('.empty-state')));
+    await tick();
+    const form = container.querySelector('form');
+    assert.equal(form.querySelector('details > summary').textContent, 'Variables');
+    assert.equal([...form.querySelectorAll('button')].some((b) => b.textContent === 'Preview'), false);
+    assert.equal(form.querySelector('select[name="previewWorkspace"]'), null);
 });

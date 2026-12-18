@@ -5,6 +5,7 @@ import * as path from 'node:path';
 
 import {
     validateCustomFileInput,
+    validateFileLocation,
     isExecutableFile,
     applyLineEndingPolicy,
     type CustomFile,
@@ -15,6 +16,9 @@ import { renderWorkspaceAgents, renderWorkspaceReadme, type WorkspaceIndexContex
 import { createTempDirTracker } from './test-helpers.js';
 
 const makeTempDir = createTempDirTracker('paralizer-custom-files-test-');
+
+/** A lookup that knows no variable. */
+const noVars = (): string | undefined => undefined;
 
 function input(overrides?: Partial<CustomFileInput>): CustomFileInput {
     return {
@@ -57,6 +61,29 @@ for (const bad of ['a/b.sh', 'a\\b.sh', '..', '.', 'x?.sh', '']) {
         assert.throws(() => validateCustomFileInput(input({ FileName: bad }), []));
     });
 }
+
+test('validateFileLocation: normalises and trims like validateCustomFileInput', () => {
+    assert.deepEqual(validateFileLocation(' a.md ', ' .\\docs\\notes\\ '), { fileName: 'a.md', directory: 'docs/notes' });
+    assert.deepEqual(validateFileLocation('a.md', ''), { fileName: 'a.md', directory: '' });
+});
+
+for (const bad of ['../x', 'a/../../x', '/etc', 'C:/x', 'a//b', 'a/./b', 'a/b.', 'con', 'a/b:c']) {
+    test(`validateFileLocation: rejects directory "${bad}" exactly as validateCustomFileInput does`, () => {
+        assert.throws(() => validateFileLocation('a.md', bad));
+        assert.throws(() => validateCustomFileInput(input({ Directory: bad }), []));
+    });
+}
+
+for (const bad of ['a/b.sh', 'a\\b.sh', '..', '.', 'x?.sh', '']) {
+    test(`validateFileLocation: rejects file name "${bad}" exactly as validateCustomFileInput does`, () => {
+        assert.throws(() => validateFileLocation(bad, ''));
+        assert.throws(() => validateCustomFileInput(input({ FileName: bad }), []));
+    });
+}
+
+test('validateFileLocation: does not apply the reserved-name rule', () => {
+    assert.deepEqual(validateFileLocation('AGENTS.md', ''), { fileName: 'AGENTS.md', directory: '' });
+});
 
 test('validate: rejects reserved generated root files, case-insensitively', () => {
     assert.throws(() => validateCustomFileInput(input({ Directory: '', FileName: 'agents.md' }), []), /generated/);
@@ -112,32 +139,32 @@ function makeWorkspace(): { root: string; ws: string } {
 test('write: creates directories, overwrites local edits, sets mode', () => {
     const { root, ws } = makeWorkspace();
     const f = file();
-    const res = writeCustomFiles(root, 'proj', 'DEV', [f], []);
+    const res = writeCustomFiles(root, 'proj', 'DEV', [f], [], noVars);
     assert.deepEqual(res.written, ['scripts/run.sh']);
 
     const target = path.join(ws, 'scripts', 'run.sh');
     fs.writeFileSync(target, 'local edit');
-    writeCustomFiles(root, 'proj', 'DEV', [f], []);
+    writeCustomFiles(root, 'proj', 'DEV', [f], [], noVars);
     assert.equal(fs.readFileSync(target, 'utf8'), f.Content);
 
     if (process.platform !== 'win32') {
         assert.equal(fs.statSync(target).mode & 0o111, 0o111);
-        writeCustomFiles(root, 'proj', 'DEV', [file({ FileName: 'notes.md', Content: '# n' })], []);
+        writeCustomFiles(root, 'proj', 'DEV', [file({ FileName: 'notes.md', Content: '# n' })], [], noVars);
         assert.equal(fs.statSync(path.join(ws, 'scripts', 'notes.md')).mode & 0o111, 0);
     }
 });
 
 test('write: no-op when the workspace folder does not exist', () => {
     const root = makeTempDir();
-    const res = writeCustomFiles(root, 'proj', 'NOPE', [file()], []);
-    assert.deepEqual(res, { written: [], skipped: [] });
+    const res = writeCustomFiles(root, 'proj', 'NOPE', [file()], [], noVars);
+    assert.deepEqual(res, { written: [], skipped: [], failed: [] });
     assert.equal(fs.existsSync(path.join(root, 'proj')), false);
 });
 
 test('write: skips reserved root targets', () => {
     const { root, ws } = makeWorkspace();
-    const res = writeCustomFiles(root, 'proj', 'DEV', [file({ Id: 'b', Directory: '', FileName: 'AGENTS.md' })], ['repo-a']);
-    assert.deepEqual(res, { written: [], skipped: ['AGENTS.md'] });
+    const res = writeCustomFiles(root, 'proj', 'DEV', [file({ Id: 'b', Directory: '', FileName: 'AGENTS.md' })], ['repo-a'], noVars);
+    assert.deepEqual(res, { written: [], skipped: ['AGENTS.md'], failed: [] });
     assert.equal(fs.existsSync(path.join(ws, 'AGENTS.md')), false);
 });
 
@@ -147,18 +174,18 @@ test('write: a repository-folder file Paralizer created stays overwritable; one 
     const marker = file({ Id: 'm', Directory: 'repo-a', FileName: '.dev-marker', Content: 'dev\n' });
     const target = path.join(ws, 'repo-a', '.dev-marker');
 
-    const first = writeCustomFiles(root, 'proj', 'DEV', [marker], ['Repo-A']);
+    const first = writeCustomFiles(root, 'proj', 'DEV', [marker], ['Repo-A'], noVars);
     assert.deepEqual(first.written, ['repo-a/.dev-marker']);
     assert.equal(fs.readFileSync(target, 'utf8'), 'dev\n');
 
     // Ours: updated content and local edits are overwritten like any other copy.
-    writeCustomFiles(root, 'proj', 'DEV', [{ ...marker, Content: 'dev v2\n' }], ['repo-a']);
+    writeCustomFiles(root, 'proj', 'DEV', [{ ...marker, Content: 'dev v2\n' }], ['repo-a'], noVars);
     assert.equal(fs.readFileSync(target, 'utf8'), 'dev v2\n');
 
     // Not ours: a file that pre-existed is left alone and not claimed.
     fs.writeFileSync(path.join(ws, 'repo-a', 'owned.txt'), 'repo owned');
     const owned = file({ Id: 'o', Directory: 'repo-a', FileName: 'owned.txt', Content: 'ours' });
-    assert.deepEqual(writeCustomFiles(root, 'proj', 'DEV', [owned], ['repo-a']), { written: [], skipped: [] });
+    assert.deepEqual(writeCustomFiles(root, 'proj', 'DEV', [owned], ['repo-a'], noVars), { written: [], skipped: [], failed: [] });
     assert.equal(fs.readFileSync(path.join(ws, 'repo-a', 'owned.txt'), 'utf8'), 'repo owned');
     assert.equal(removeCustomFileCopy(root, 'proj', 'DEV', owned, ['repo-a']), false);
     assert.equal(fs.existsSync(path.join(ws, 'repo-a', 'owned.txt')), true);
@@ -169,7 +196,7 @@ test('write: an unreadable managed-files record is treated as empty (nothing ove
     fs.mkdirSync(path.join(ws, 'repo-a'));
     fs.writeFileSync(path.join(ws, MANAGED_REPO_FILES_NAME), '{ not json');
     fs.writeFileSync(path.join(ws, 'repo-a', 'x.txt'), 'repo owned');
-    writeCustomFiles(root, 'proj', 'DEV', [file({ Directory: 'repo-a', FileName: 'x.txt', Content: 'ours' })], ['repo-a']);
+    writeCustomFiles(root, 'proj', 'DEV', [file({ Directory: 'repo-a', FileName: 'x.txt', Content: 'ours' })], ['repo-a'], noVars);
     assert.equal(fs.readFileSync(path.join(ws, 'repo-a', 'x.txt'), 'utf8'), 'repo owned');
 });
 
@@ -179,7 +206,7 @@ test('remove: a Paralizer-created repository-folder file is deleted with its def
     const marker = file({ Id: 'm', Directory: 'repo-a/conf', FileName: 'dev.flag', Content: 'dev\n' });
     const target = path.join(ws, 'repo-a', 'conf', 'dev.flag');
 
-    writeCustomFiles(root, 'proj', 'DEV', [marker], ['repo-a']);
+    writeCustomFiles(root, 'proj', 'DEV', [marker], ['repo-a'], noVars);
     assert.equal(removeCustomFileCopy(root, 'proj', 'DEV', marker, ['repo-a']), true);
     assert.equal(fs.existsSync(target), false);
     assert.equal(fs.existsSync(path.join(ws, 'repo-a', 'conf')), false, 'emptied sub-folder is pruned');
@@ -189,7 +216,7 @@ test('remove: a Paralizer-created repository-folder file is deleted with its def
 
 test('write: a traversal that bypassed validation is still skipped', () => {
     const { root } = makeWorkspace();
-    const res = writeCustomFiles(root, 'proj', 'DEV', [file({ Directory: '../..', FileName: 'pwn.txt' })], []);
+    const res = writeCustomFiles(root, 'proj', 'DEV', [file({ Directory: '../..', FileName: 'pwn.txt' })], [], noVars);
     assert.deepEqual(res.written, []);
     assert.equal(fs.existsSync(path.join(root, 'pwn.txt')), false);
 });
@@ -198,7 +225,7 @@ test('write: a symlinked sub-folder pointing outside the workspace is skipped', 
     const { root, ws } = makeWorkspace();
     const outside = makeTempDir();
     fs.symlinkSync(outside, path.join(ws, 'scripts'));
-    const res = writeCustomFiles(root, 'proj', 'DEV', [file()], []);
+    const res = writeCustomFiles(root, 'proj', 'DEV', [file()], [], noVars);
     assert.deepEqual(res.written, []);
     assert.equal(fs.readdirSync(outside).length, 0);
 });
@@ -206,12 +233,12 @@ test('write: a symlinked sub-folder pointing outside the workspace is skipped', 
 test('remove: deletes the copy and prunes now-empty directories, keeps non-empty ones', () => {
     const { root, ws } = makeWorkspace();
     const f = file({ Directory: 'a/b' });
-    writeCustomFiles(root, 'proj', 'DEV', [f], []);
+    writeCustomFiles(root, 'proj', 'DEV', [f], [], noVars);
     assert.equal(removeCustomFileCopy(root, 'proj', 'DEV', f), true);
     assert.equal(fs.existsSync(path.join(ws, 'a')), false);
     assert.equal(fs.existsSync(ws), true);
 
-    writeCustomFiles(root, 'proj', 'DEV', [f], []);
+    writeCustomFiles(root, 'proj', 'DEV', [f], [], noVars);
     fs.writeFileSync(path.join(ws, 'a', 'keep.txt'), 'x');
     removeCustomFileCopy(root, 'proj', 'DEV', f);
     assert.equal(fs.existsSync(path.join(ws, 'a', 'keep.txt')), true);
@@ -252,4 +279,63 @@ test('render: AGENTS.md lists flagged custom files, escaped, before the directiv
 test('render: no section when nothing is listed', () => {
     assert.doesNotMatch(renderWorkspaceAgents(ctx([])), /Custom Files/);
     assert.doesNotMatch(renderWorkspaceAgents(ctx(undefined)), /Custom Files/);
+});
+
+// ---------------------------------------------------------------------------
+// Rendering in the write path
+// ---------------------------------------------------------------------------
+
+const known = (name: string): string | undefined => (name === 'WORKSPACE.ID' ? 'DEV' : undefined);
+
+test('write renders variables per workspace; stored content is untouched', () => {
+    const root = makeTempDir();
+    fs.mkdirSync(path.join(root, 'proj', 'DEV'), { recursive: true });
+    const f: CustomFile = { ...file(), Directory: '', FileName: 'id.txt', Content: 'ws={showvar: $WORKSPACE.ID}\n' };
+    const res = writeCustomFiles(root, 'proj', 'DEV', [f], [], known);
+    assert.deepEqual(res.failed, []);
+    assert.equal(fs.readFileSync(path.join(root, 'proj', 'DEV', 'id.txt'), 'utf8'), 'ws=DEV\n');
+    assert.equal(f.Content, 'ws={showvar: $WORKSPACE.ID}\n');
+});
+
+test('write: a render failure skips the file, keeps the existing copy and reports line and variable', () => {
+    const root = makeTempDir();
+    fs.mkdirSync(path.join(root, 'proj', 'DEV'), { recursive: true });
+    const target = path.join(root, 'proj', 'DEV', 'id.txt');
+    fs.writeFileSync(target, 'old copy');
+    const f: CustomFile = { ...file(), Directory: '', FileName: 'id.txt', Content: 'a\n{showvar: $NOPE}\n' };
+    const res = writeCustomFiles(root, 'proj', 'DEV', [f], [], known);
+    assert.deepEqual(res.written, []);
+    assert.equal(res.failed.length, 1);
+    assert.equal(res.failed[0].path, 'id.txt');
+    assert.equal(res.failed[0].issues[0].line, 2);
+    assert.equal(res.failed[0].issues[0].variable, 'NOPE');
+    assert.equal(fs.readFileSync(target, 'utf8'), 'old copy');
+});
+
+test('write: output over the size limit fails', () => {
+    const root = makeTempDir();
+    fs.mkdirSync(path.join(root, 'proj', 'DEV'), { recursive: true });
+    const big = 'x'.repeat(200 * 1024);
+    const f: CustomFile = { ...file(), Directory: '', FileName: 'big.txt', Content: `{showvar: $WORKSPACE.ID}${big}` };
+    const lookup = (): string => 'y'.repeat(100 * 1024);
+    const res = writeCustomFiles(root, 'proj', 'DEV', [f], [], lookup);
+    assert.equal(res.failed[0]?.issues[0].kind, 'too-large');
+    assert.equal(fs.existsSync(path.join(root, 'proj', 'DEV', 'big.txt')), false);
+});
+
+test('write: line endings follow the setting and the executable bit follows the rendered content', () => {
+    const root = makeTempDir();
+    fs.mkdirSync(path.join(root, 'proj', 'DEV'), { recursive: true });
+    const crlf: CustomFile = { ...file(), Directory: '', FileName: 'a.txt', Content: 'a\nb\r\nc\n', LineEnding: 'crlf' };
+    const lf: CustomFile = { ...file(), Id: 'lf', Directory: '', FileName: 'b.txt', Content: 'a\r\nb\n', LineEnding: 'lf' };
+    const shebang: CustomFile = { ...file(), Id: 'sb', Directory: '', FileName: 'tool', Content: '{showvar: $WORKSPACE.ID}\necho\n' };
+    const lookup = (name: string): string | undefined => (name === 'WORKSPACE.ID' ? '#!/bin/sh' : undefined);
+    writeCustomFiles(root, 'proj', 'DEV', [crlf, lf, shebang], [], lookup);
+    const read = (n: string): string => fs.readFileSync(path.join(root, 'proj', 'DEV', n), 'utf8');
+    assert.equal(read('a.txt'), 'a\r\nb\r\nc\r\n');
+    assert.equal(read('b.txt'), 'a\nb\n');
+    if (process.platform !== 'win32') {
+        assert.equal(fs.statSync(path.join(root, 'proj', 'DEV', 'tool')).mode & 0o777, 0o755);
+        assert.equal(fs.statSync(path.join(root, 'proj', 'DEV', 'a.txt')).mode & 0o777, 0o644);
+    }
 });

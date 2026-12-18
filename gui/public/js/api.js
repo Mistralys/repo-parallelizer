@@ -70,6 +70,8 @@ async function request(method, url, body) {
             (json && json.error) ? json.error : response.statusText;
         const err = new Error(message);
         err.status = response.status;
+        if (json && typeof json.code === 'string') err.code = json.code;
+        if (json && Array.isArray(json.issues)) err.issues = json.issues;
         throw err;
     }
 
@@ -687,6 +689,16 @@ const projects = {
         },
 
         /**
+         * Render unsaved content for one workspace of the project; writes nothing.
+         * @param {string} projectId
+         * @param {{ workspaceId: string, fileName: string, content: string, directory?: string, lineEnding?: 'lf'|'crlf' }} data
+         * @returns {Promise<{ ok: true, content: string, executable: boolean, lineEnding: ('lf'|'crlf'|null) } | { ok: false, issues: Object[] }>}
+         */
+        previewCustomFile(projectId, data) {
+            return request('POST', `/api/projects/${encodeURIComponent(projectId)}/custom-files/preview`, data);
+        },
+
+        /**
          * Copy a template into this project as an independent custom file.
          * @param {string} projectId
          * @param {{ templateStoreId: string, templateId: string, directory?: string, fileName?: string, acknowledgeRisk?: boolean }} data
@@ -1065,6 +1077,17 @@ const workspaces = {
         },
 
         /**
+         * Render unsaved content for this workspace; writes nothing.
+         * @param {string} projectId
+         * @param {string} wid
+         * @param {{ fileName: string, content: string, directory?: string, lineEnding?: 'lf'|'crlf' }} data
+         * @returns {Promise<{ ok: true, content: string, executable: boolean, lineEnding: ('lf'|'crlf'|null) } | { ok: false, issues: Object[] }>}
+         */
+        previewWorkspaceCustomFile(projectId, wid, data) {
+            return request('POST', `${workspaceCustomFilesUrl(projectId, wid)}/preview`, data);
+        },
+
+        /**
          * Copy a template into this workspace as an independent custom file.
          * @param {string} projectId
          * @param {string} wid
@@ -1440,6 +1463,22 @@ const config = {
  */
 
 /**
+ * Variable help endpoints.
+ *
+ * @namespace api.variables
+ */
+const variables = {
+    /**
+     * List the built-in variables and variable commands (for the editor's help).
+     * Variable names come without the `$`.
+     * @returns {Promise<{ variables: Array<{ name: string, description: string, safety: string }>, commands: Array<{ name: string, usage: string }> }>}
+     */
+    builtins() {
+        return request('GET', '/api/variables/builtins');
+    },
+};
+
+/**
  * Notes endpoints.
  *
  * @namespace api.notes
@@ -1731,6 +1770,7 @@ const stores = {
  *   config:       typeof config,
  *   errorLog:     typeof errorLog,
  *   notes:        typeof notes,
+ *   variables:    typeof variables,
  *   version:      { get: () => Promise<{ appVersion: string, guiVersion: string }> },
  * }}
  */
@@ -1739,6 +1779,7 @@ export const api = {
     projects,
     stores,
     templates,
+    variables,
     workspaces,
     branches,
     status,

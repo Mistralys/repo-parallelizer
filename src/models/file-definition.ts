@@ -139,3 +139,38 @@ export function applyLineEndingPolicy(fileName: string, content: string): string
     }
     return content;
 }
+
+/** Explicit per-file line-ending setting. Absent means "use the default policy". */
+export type LineEndingSetting = 'lf' | 'crlf';
+
+/** The valid {@link LineEndingSetting} values. */
+export const LINE_ENDING_SETTINGS: readonly LineEndingSetting[] = ['lf', 'crlf'];
+
+/** Type guard for {@link LineEndingSetting}. */
+export function isLineEndingSetting(value: unknown): value is LineEndingSetting {
+    return value === 'lf' || value === 'crlf';
+}
+
+/**
+ * The line ending a file gets by default from its name: Windows scripts
+ * (`.bat`, `.cmd`, `.ps1`) use CRLF, everything else LF.
+ */
+export function defaultLineEndingFor(fileName: string): LineEndingSetting {
+    const lower = fileName.toLowerCase();
+    return lower.endsWith('.bat') || lower.endsWith('.cmd') || lower.endsWith('.ps1') ? 'crlf' : 'lf';
+}
+
+/**
+ * Applies a per-file line-ending setting: `lf` and `crlf` normalise every
+ * line ending (including mixed ones); `undefined` delegates to
+ * {@link applyLineEndingPolicy}.
+ */
+export function applyLineEnding(
+    content: string,
+    setting: LineEndingSetting | undefined,
+    fileName: string,
+): string {
+    if (setting === 'crlf') return content.replace(/\r\n|\r|\n/g, '\r\n');
+    if (setting === 'lf') return content.replace(/\r\n|\r/g, '\n');
+    return applyLineEndingPolicy(fileName, content);
+}

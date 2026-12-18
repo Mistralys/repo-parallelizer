@@ -18,6 +18,9 @@ export interface ErrorLogContext {
 
     /** ID of the repository this entry is associated with, if any. */
     RepositoryId?: string;
+
+    /** Workspace-relative path of the file this entry is associated with, if any. */
+    Path?: string;
 }
 
 /**

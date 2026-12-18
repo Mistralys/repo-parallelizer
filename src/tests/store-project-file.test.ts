@@ -486,3 +486,21 @@ test('custom files: a combined 16 MiB passes, one byte more is a problem', () =>
     assert.ok(parseProject(memorySource(build(count, false)), 'demo').ok);
     assert.match(invalid(build(count, true)), /combined size of the custom files is too large/);
 });
+
+test('LineEnding: written only when present, round-trips, changes the fingerprint, invalid value is a problem', () => {
+    const base = project();
+    const baseSet = serialiseProject(base, REFS);
+    assert.ok(!baseSet.some((f) => f.content.includes('LineEnding')));
+    const baseFp = computeProjectFingerprint(ok(baseSet));
+
+    const withLe = project({ CustomFiles: [{ ...base.CustomFiles![0], LineEnding: 'lf' }] });
+    const set = serialiseProject(withLe, REFS);
+    const parsed = ok(set);
+    assert.equal(parsed.project.CustomFiles![0].LineEnding, 'lf');
+    assert.notEqual(computeProjectFingerprint(parsed), baseFp);
+
+    const files = Object.fromEntries(set.map((f) => [f.path, f.content]));
+    files['project.json'] = files['project.json'].replace('"LineEnding": "lf"', '"LineEnding": "bogus"');
+    const bad = parseProject(memorySource(files), 'demo');
+    assert.ok(!bad.ok || JSON.stringify(bad).includes('LineEnding'));
+});

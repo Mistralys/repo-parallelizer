@@ -31,6 +31,7 @@ import { registerConfigRoutes } from './routes/config.js';
 import { registerErrorLogRoutes } from './routes/error-log.js';
 import { registerNotesRoutes } from './routes/notes.js';
 import { registerVersionRoute } from './routes/version.js';
+import { registerVariableRoutes } from './routes/variables.js';
 import { registerStoreRoutes } from './routes/stores.js';
 import { registerTemplateRoutes } from './routes/templates.js';
 import { migrateWorkspaceFiles } from '../orchestration/vscode-workspace.js';
@@ -231,7 +232,7 @@ export function startServer(config: ServerConfig): Promise<void> {
     registerRepositoryRoutes(router, repoManager, config.appConfig, workspaceArtifactsOrchestrator, repositoryOrchestrator, remoteRepointOrchestrator, credentialSwitchOrchestrator, errorLogManager);
     registerRepositoryInfoSyncRoutes(router, repoManager, repositoryInfoSyncOrchestrator, workspaceArtifactsOrchestrator, errorLogManager);
     registerRepositoryFileRoutes(router, repoManager, repositoryFileManager, repositoryInfoSyncOrchestrator, workspaceArtifactsOrchestrator, errorLogManager);
-    registerProjectRoutes(router, projectManager, workspaceArtifactsOrchestrator, repositoryOrchestrator, errorLogManager, storeOrchestrator, templateManager);
+    registerProjectRoutes(router, projectManager, workspaceArtifactsOrchestrator, repositoryOrchestrator, errorLogManager, storeOrchestrator, templateManager, config.appConfig);
     registerWorkspaceRoutes(router, workspaceManager, workspaceOrchestrator, config.appConfig, projectManager, errorLogManager, workspaceArtifactsOrchestrator, undefined, undefined, templateManager);
     registerBranchRoutes(router, branchOrchestrator, workspaceManager);
     registerStatusRoutes(router, pollingManager, projectManager, workspaceManager, config.appConfig);
@@ -241,6 +242,7 @@ export function startServer(config: ServerConfig): Promise<void> {
     registerErrorLogRoutes(router, errorLogManager);
     registerNotesRoutes(router, projectManager, workspaceManager);
     registerVersionRoute(router);
+    registerVariableRoutes(router);
 
     // ------------------------------------------------------------------
     // Create HTTP server with the static-first request pipeline

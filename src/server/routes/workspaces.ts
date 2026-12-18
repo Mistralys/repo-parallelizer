@@ -9,12 +9,13 @@ import type { ProjectManager } from '../../models/project/project.manager.js';
 import type { AppConfig } from '../../config/config.types.js';
 import type { ErrorLogManager } from '../../error-log/error-log.manager.js';
 import type { WorkspaceInfo } from '../../models/workspace/workspace.types.js';
-import { errorStatus, sendJson, sendError, readStringField, readObjectBody } from '../requestUtils.js';
+import { errorStatus, sendJson, sendError, sendErrorFrom, readStringField, readObjectBody } from '../requestUtils.js';
 import { getWorkspaceFilePath } from '../../orchestration/vscode-workspace.js';
 import { checkWorkspaceHealth } from '../../orchestration/workspace-health.js';
 import type { TemplateManager } from '../../models/template/template.manager.js';
-import { readCustomFileBody, readCustomFileFromTemplateBody, readCustomFileTransferBody } from '../custom-file-body.js';
-import { copyTemplateIntoOwner } from '../template-copy.js';
+import { previewCustomFile } from '../custom-file-preview.js';
+import { readCustomFilePreviewBody, readCustomFileBody, readCustomFileFromTemplateBody, readCustomFileTransferBody } from '../custom-file-body.js';
+import { copyTemplateIntoOwner } from '../../orchestration/template-use.js';
 import { launchApplication, launchTerminal } from '../app-launcher.js';
 
 // ---------------------------------------------------------------------------
@@ -271,6 +272,25 @@ export function registerWorkspaceRoutes(
         }
     });
 
+    // POST /api/projects/:id/workspaces/:wid/custom-files/preview
+    //   Body `{ fileName, content, directory?, lineEnding? }`. Renders unsaved
+    //   content for this workspace; writes nothing. Registered before the
+    //   `:fileId` routes.
+    router.post('/api/projects/:id/workspaces/:wid/custom-files/preview', async (
+        req: IncomingMessage,
+        res: ServerResponse,
+        params: Record<string, string>,
+    ): Promise<void> => {
+        const projectId = params['id'];
+        const workspaceId = params['wid'];
+        if (resolveWorkspace(res, projectId, workspaceId) === undefined) return;
+
+        const body = await readCustomFilePreviewBody(req, res);
+        if (body === undefined) return;
+
+        sendJson(res, 200, previewCustomFile(body, appConfig.projectsFolder, projectId, workspaceId));
+    });
+
     router.post('/api/projects/:id/workspaces/:wid/custom-files', async (
         req: IncomingMessage,
         res: ServerResponse,
@@ -286,7 +306,7 @@ export function registerWorkspaceRoutes(
             regenerateBestEffort('add-workspace-custom-file', projectId, workspaceId);
             sendJson(res, 201, created);
         } catch (err) {
-            sendError(res, errorStatus(err, 400), err instanceof Error ? err.message : 'Could not add custom file.');
+            sendErrorFrom(res, err, 400, 'Could not add custom file.');
         }
     });
 
@@ -313,7 +333,7 @@ export function registerWorkspaceRoutes(
                 regenerateBestEffort('add-workspace-custom-file-from-template', projectId, workspaceId);
                 sendJson(res, 201, { ...created, notices });
             } catch (err) {
-                sendError(res, errorStatus(err, 400), err instanceof Error ? err.message : 'Could not copy the template.');
+                sendErrorFrom(res, err, 400, 'Could not copy the template.');
             }
         });
     }
@@ -343,7 +363,7 @@ export function registerWorkspaceRoutes(
             regenerateBestEffort('update-workspace-custom-file', projectId, workspaceId);
             sendJson(res, 200, updated);
         } catch (err) {
-            sendError(res, errorStatus(err, 400), err instanceof Error ? err.message : 'Could not update custom file.');
+            sendErrorFrom(res, err, 400, 'Could not update custom file.');
         }
     });
 
@@ -366,7 +386,7 @@ export function registerWorkspaceRoutes(
             res.writeHead(204, {});
             res.end('');
         } catch (err) {
-            sendError(res, errorStatus(err, 404), err instanceof Error ? err.message : 'Custom file not found.');
+            sendErrorFrom(res, err, 404, 'Custom file not found.');
         }
     });
 
@@ -401,7 +421,7 @@ export function registerWorkspaceRoutes(
             if (body.targetId !== workspaceId) regenerateBestEffort('transfer-workspace-custom-file', projectId, workspaceId);
             sendJson(res, 201, created);
         } catch (err) {
-            sendError(res, errorStatus(err, 400), err instanceof Error ? err.message : 'Could not transfer custom file.');
+            sendErrorFrom(res, err, 400, 'Could not transfer custom file.');
         }
     });
 

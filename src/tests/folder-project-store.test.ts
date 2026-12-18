@@ -386,3 +386,12 @@ test('write: workspace custom files live under workspace-files/{WS}/{id}/ and or
     store.write(sampleProject('alpha'));
     assert.deepEqual(tree(projectDir(root, 'alpha')), ['project.json']);
 });
+
+test('read: stored content containing a bad variable command still loads (validation is save-time only)', () => {
+    const { store } = makeFixture();
+    const bad = '{showvar: $CUSTOM_X} {showvar: $NOPE} {showvar';
+    store.write(sampleProject('alpha', { CustomFiles: [customFile('cf1', 'a.txt', bad)] }));
+    const read = store.read('alpha');
+    assert.equal(read?.CustomFiles?.[0].Content, bad);
+    assert.deepEqual(store.list().problems, []);
+});

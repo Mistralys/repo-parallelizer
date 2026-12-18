@@ -11,6 +11,7 @@
 
 import {
     isExecutableFile,
+    type LineEndingSetting,
     validateCustomFileInput,
     type CustomFileInput,
 } from '../project/custom-file.js';
@@ -32,6 +33,8 @@ export interface FileTemplate {
     Content: string;
     /** Whether a copy is listed in the generated workspace `AGENTS.md` by default. */
     ListInAgents: boolean;
+    /** Optional line-ending setting; absent means the default policy. */
+    LineEnding?: LineEndingSetting;
     /** ISO 8601 timestamp of the last change. */
     DateModified: string;
 }

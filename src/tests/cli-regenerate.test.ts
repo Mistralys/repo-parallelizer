@@ -42,7 +42,7 @@ function snapshotDir(dir: string): string {
 }
 
 /** Two projects (each gets a default STABLE workspace; DEV is added); `failOn` makes the real regeneration throw for "project/ws". */
-function makeHarness(failOn: string[] = [], storeResult?: StoreRegenerateResult): Harness {
+function makeHarness(failOn: string[] = [], storeResult?: StoreRegenerateResult, renderFailOn: string[] = []): Harness {
     const base = makeTempDir();
     const config = makeTestConfig(base);
     initializeStorage(config);
@@ -67,7 +67,11 @@ function makeHarness(failOn: string[] = [], storeResult?: StoreRegenerateResult)
             regenerateWorkspace: (p, w) => {
                 calls.push(`${p}/${w}`);
                 if (failOn.includes(`${p}/${w}`)) throw new Error('boom');
-                real.regenerateWorkspace(p, w);
+                const result = real.regenerateWorkspace(p, w);
+                if (renderFailOn.includes(`${p}/${w}`)) {
+                    result.customFiles.failed.push({ path: 'notes/a.md', issues: [{ kind: 'syntax', message: 'bad command' }] });
+                }
+                return result;
             },
         },
         storeRegenerator: {
@@ -155,7 +159,7 @@ test('project and workspace regeneration never call the store regenerator', asyn
 
 test('--store regenerates through the store regenerator only and prints one line per workspace', async () => {
     const h = makeHarness([], {
-        projects: [{ projectId: 'team-proj', refreshed: ['DEV', 'STABLE'], failed: [] }],
+        projects: [{ projectId: 'team-proj', refreshed: ['DEV', 'STABLE'], failed: [], renderFailures: [] }],
     });
     assert.strictEqual(await h.run('--store', 'team'), EXIT_OK);
     assert.deepStrictEqual(h.storeCalls, ['team']);
@@ -170,8 +174,8 @@ test('--store: an empty store reports nothing to regenerate; failures exit 2; an
 
     const failing = makeHarness([], {
         projects: [
-            { projectId: 'a', refreshed: ['DEV'], failed: [{ workspaceId: 'STABLE', error: 'boom' }] },
-            { projectId: 'b', refreshed: [], failed: [{ workspaceId: '*', error: 'unreadable' }] },
+            { projectId: 'a', refreshed: ['DEV'], failed: [{ workspaceId: 'STABLE', error: 'boom' }], renderFailures: [] },
+            { projectId: 'b', refreshed: [], failed: [{ workspaceId: '*', error: 'unreadable' }], renderFailures: [] },
         ],
     });
     assert.strictEqual(await failing.run('--store', 'team'), EXIT_SYNC_FAILED);
@@ -195,7 +199,7 @@ test('--store combined with a project ID or --workspace exits 1 without regenera
 test('--store prints project/workspace IDs and error messages containing ESC escaped', async () => {
     const h = makeHarness([], {
         projects: [
-            { projectId: 'p\u001b[2J', refreshed: ['D\u009bEV'], failed: [{ workspaceId: 'S\u001bT', error: 'bo\u001b[31mom' }] },
+            { projectId: 'p\u001b[2J', refreshed: ['D\u009bEV'], failed: [{ workspaceId: 'S\u001bT', error: 'bo\u001b[31mom' }], renderFailures: [] },
         ],
     });
     assert.strictEqual(await h.run('--store', 'team'), EXIT_SYNC_FAILED);
@@ -211,4 +215,31 @@ test('an error message containing ESC is printed escaped on stderr', async () =>
     assert.strictEqual(await h.run('no\u001b[31m-such-project'), EXIT_ERROR);
     assert.ok(!h.stderr().includes('\u001b'));
     assert.match(h.stderr(), /\\x1b/);
+});
+
+test('render failures are printed after the workspace line and exit 2 in project and workspace mode', async () => {
+    const h = makeHarness([], undefined, ['alpha/DEV']);
+    assert.strictEqual(await h.run(), EXIT_SYNC_FAILED);
+    const lines = h.stdout().trim().split('\n');
+    const i = lines.indexOf('alpha/DEV: ok');
+    assert.strictEqual(lines[i + 1], 'alpha/DEV: render failed: notes/a.md: bad command');
+
+    const w = makeHarness([], undefined, ['alpha/DEV']);
+    assert.strictEqual(await w.run('alpha', '--workspace', 'DEV'), EXIT_SYNC_FAILED);
+    assert.deepStrictEqual(w.stdout().trim().split('\n'), ['alpha/DEV: ok', 'alpha/DEV: render failed: notes/a.md: bad command']);
+});
+
+test('--store prints render failures after the workspace line and exits 2', async () => {
+    const h = makeHarness([], {
+        projects: [{
+            projectId: 'p', refreshed: ['DEV', 'STABLE'], failed: [],
+            renderFailures: [{ workspaceId: 'DEV', path: 'x.md', message: 'oops' }],
+        }],
+    });
+    assert.strictEqual(await h.run('--store', 'team'), EXIT_SYNC_FAILED);
+    assert.deepStrictEqual(h.stdout().trim().split('\n'), ['p/DEV: ok', 'p/DEV: render failed: x.md: oops', 'p/STABLE: ok']);
+});
+
+test('REGENERATE_HELP names render failures in its exit-code line', () => {
+    assert.match(REGENERATE_HELP, /Exit codes:[^\n]*render/);
 });

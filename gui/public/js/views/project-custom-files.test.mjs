@@ -32,7 +32,7 @@ globalThis.fetch = async () => ({
 
 const { api } = await import('../api.js');
 const {
-    normaliseCustomFile, formatCustomFilePath, isExecutableHint, buildCustomFilesSection,
+    normaliseCustomFile, formatCustomFilePath, isExecutableHint, buildCustomFilesSection, projectScope,
 } = await import('./project-custom-files.js');
 
 const calls = [];
@@ -113,7 +113,7 @@ test('add form: switch defaults to off, create sends the camelCase payload, then
     await tick();
     assert.deepEqual(calls[0], {
         op: 'create', pid: 'proj-a',
-        data: { label: 'Start', directory: 'scripts', fileName: 'start.sh', description: '', content: 'echo hi', listInAgents: true },
+        data: { label: 'Start', directory: 'scripts', fileName: 'start.sh', description: '', content: 'echo hi', listInAgents: true, lineEnding: 'lf' },
     });
     assert.equal(calls[1].op, 'refresh');
     s.remove();
@@ -282,4 +282,89 @@ test('row menu "Save as template" saves into the chosen store with the project a
     assert.deepEqual(saved, [{ storeId: 'team', data: { projectId: 'proj-a', fileId: 'f1' } }]);
     assert.match(document.getElementById('toast-container').textContent, /Template "Runner tpl" saved to Team\./);
     assert.equal(document.querySelector('.modal-overlay'), null);
+});
+
+test('projectScope: templateContextLabel uses the project name, falling back to the ID', () => {
+    assert.equal(projectScope('proj-a', { projectName: '<b>Demo</b>' }).templateContextLabel, 'Project "<b>Demo</b>"');
+    assert.equal(projectScope('proj-a').templateContextLabel, 'Project "proj-a"');
+    assert.equal(projectScope('proj-a', { projectName: '' }).templateContextLabel, 'Project "proj-a"');
+    assert.deepEqual(projectScope('proj-a', { workspaces: [{ id: 'w' }] }).workspaces, [{ id: 'w' }]);
+    assert.deepEqual(projectScope('proj-a').workspaces, []);
+});
+
+test('New from template: the dialog shows the project name passed through projectScope', async () => {
+    document.body.replaceChildren();
+    const tpl = { Id: 't1', StoreId: 'default', StoreName: 'Default', Label: 'Notes', Directory: 'docs', FileName: 'notes.md' };
+    api.templates.list = async () => ({ templates: [tpl], unavailableStores: [] });
+    api.templates.get = async () => ({ ...tpl, Content: 'hello' });
+    api.templates.resolve = async () => ({ directory: 'docs', fileName: 'notes.md', notices: { executable: false, autoExecuting: false, crossStore: false }, riskAcknowledgementRequired: false });
+    const section = buildCustomFilesSection('proj-a', [], async () => {}, projectScope('proj-a', { projectName: 'Demo Project' }));
+    document.body.appendChild(section);
+    [...section.querySelectorAll('button')].find((b) => b.textContent === 'New from template').click();
+    await tick(); await tick();
+    const overlay = document.body.querySelector('.modal-overlay');
+    assert.match(overlay.textContent, /Project "Demo Project"/);
+    overlay.querySelector('.modal-actions .btn-secondary').click();
+    await tick();
+});
+
+test('row menu "Save as template": a store-list failure shows an error toast and opens no dialog', async () => {
+    document.body.querySelectorAll('.project-custom-files-section, .modal-overlay').forEach((e) => e.remove());
+    if (!document.getElementById('toast-container')) {
+        const c = document.createElement('div');
+        c.id = 'toast-container';
+        document.body.appendChild(c);
+    }
+    api.stores.list = async () => { throw new Error('Stores exploded.'); };
+    const section = mount([{ Id: 'f1', Directory: 'bin', FileName: 'run.sh', Label: 'Runner', Content: 'x' }]);
+    [...section.querySelectorAll('.row-actions-panel button')].find((b) => b.textContent === 'Save as template').click();
+    await tick(); await tick();
+    assert.match(document.getElementById('toast-container').textContent, /Stores exploded\./);
+    assert.equal(document.querySelector('.modal-overlay'), null);
+});
+
+test('row menu "Save as template": read-only stores are not offered', async () => {
+    document.body.querySelectorAll('.project-custom-files-section, .modal-overlay').forEach((e) => e.remove());
+    api.stores.list = async () => [
+        { storeId: 'default', name: 'Default', status: 'ready', writable: true },
+        { storeId: 'ro', name: 'Read only', status: 'ready', writable: false },
+    ];
+    const section = mount([{ Id: 'f1', Directory: 'bin', FileName: 'run.sh', Label: 'Runner', Content: 'x' }]);
+    [...section.querySelectorAll('.row-actions-panel button')].find((b) => b.textContent === 'Save as template').click();
+    await tick();
+    const sel = document.querySelector('.modal select[name="store"]');
+    assert.deepEqual([...sel.options].map((o) => o.textContent), ['Default (this machine)']);
+    document.querySelector('.modal-actions .btn-secondary').click();
+    await tick();
+});
+
+test('projectScope: previews through the project endpoint and lists workspace IDs', async () => {
+    const seen = [];
+    api.projects.customFiles.previewCustomFile = async (pid, data) => { seen.push({ pid, data }); return { ok: true }; };
+    const given = projectScope('proj-a', { workspaces: [{ id: 'DEV' }, { id: 'STABLE' }] });
+    assert.deepEqual(await given.loadPreviewWorkspaces(), ['DEV', 'STABLE']);
+    await given.previewContent({ workspaceId: 'DEV', fileName: 'a', content: '' });
+    assert.deepEqual(seen, [{ pid: 'proj-a', data: { workspaceId: 'DEV', fileName: 'a', content: '' } }]);
+    // Without a list the workspaces are fetched on demand.
+    api.workspaces.list = async () => [{ Id: 'QA' }];
+    assert.deepEqual(await projectScope('proj-a').loadPreviewWorkspaces(), ['QA']);
+});
+
+test('project editor: Preview for workspace defaults to STABLE and sends workspaceId', async () => {
+    document.body.replaceChildren();
+    const seen = [];
+    api.projects.customFiles.previewCustomFile = async (pid, data) => {
+        seen.push(data);
+        return { ok: true, content: 'out', executable: false, lineEnding: 'lf' };
+    };
+    const section = buildCustomFilesSection('proj-a', [], async () => {}, projectScope('proj-a', { workspaces: [{ id: 'DEV' }, { id: 'STABLE' }] }));
+    document.body.appendChild(section);
+    [...section.querySelectorAll('button')].find((b) => b.textContent.includes('Add Custom File')).click();
+    await tick();
+    const form = section.querySelector('form');
+    assert.equal(form.querySelector('select[name="previewWorkspace"]').value, 'STABLE');
+    [...form.querySelectorAll('button')].find((b) => b.textContent === 'Preview').click();
+    await tick();
+    assert.equal(seen[0].workspaceId, 'STABLE');
+    assert.equal(form.querySelector('.custom-file-preview-region pre').textContent, 'out');
 });

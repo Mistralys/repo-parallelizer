@@ -97,3 +97,18 @@ test('malformed entries are excluded with a problem; a corrupt file yields one p
     fs.writeFileSync(file, JSON.stringify({ SchemaVersion: 99, Templates: [] }));
     assert.equal(store.listTemplates().problems.length, 1);
 });
+
+test('LineEnding is persisted only when present and an invalid stored value is reported', () => {
+    const { store, file } = setup();
+    store.writeTemplate(tpl());
+    assert.ok(!fs.readFileSync(file, 'utf8').includes('LineEnding'));
+    store.writeTemplate(tpl({ LineEnding: 'crlf' }));
+    assert.equal(store.readTemplate('tpl-1')?.LineEnding, 'crlf');
+
+    const doc = JSON.parse(fs.readFileSync(file, 'utf8'));
+    doc.Templates[0].LineEnding = 'bogus';
+    fs.writeFileSync(file, JSON.stringify(doc));
+    const listed = store.listTemplates();
+    assert.equal(listed.templates.length, 0);
+    assert.equal(listed.problems.length, 1);
+});

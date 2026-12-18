@@ -58,6 +58,8 @@ export function buildWorkspaceCustomFilesSection(projectId, wid) {
         transfer: (fileId, t) => api.workspaces.customFiles.transfer(projectId, wid, fileId, {
             mode: t.mode, targetWorkspaceId: t.targetId, directory: t.directory, fileName: t.fileName,
         }),
+        previewContent: (payload) => api.workspaces.customFiles.previewWorkspaceCustomFile(projectId, wid, payload),
+        previewWorkspaceId: wid,
         templateContextLabel: `Workspace "${wid}"`,
         loadTemplates: () => api.templates.list(),
         // The resolve route is project-scoped; it only previews the final path and risk notices.

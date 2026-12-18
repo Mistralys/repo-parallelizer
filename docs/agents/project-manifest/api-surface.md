@@ -27,6 +27,74 @@ class StoreReadOnlyError extends ConflictError {}     // write to a non-writable
 class StoreConflictError extends ConflictError {}     // duplicate project ID across stores, alias collision
 ```
 
+Coded errors (`src/errors.ts`) carry a stable, machine-readable string `code` so clients never match on message text (the codes are strings, unrelated to numeric error-code bases):
+
+```typescript
+class CodedError extends Error {
+    readonly code: string
+    constructor(code: string, message: string)
+}
+class VariableIssueError extends CodedError {                 // code 'variable-usage'
+    readonly issues: VariableIssue[]
+    constructor(message: string, issues: VariableIssue[])
+}
+class RiskAcknowledgementRequiredError extends CodedError {   // code 'risk-acknowledgement-required'
+    constructor(message: string)
+}
+```
+
+`VariableIssue` (`src/models/variables/variable-issue.ts`, types only; `errors.ts` uses `import type`):
+
+```typescript
+interface VariableIssue {
+    kind: 'syntax' | 'undefined-variable' | 'too-large'
+    message: string
+    line?: number       // 1-based, in the stored content
+    column?: number     // 1-based
+    variable?: string   // the variable concerned (undefined-variable)
+}
+```
+
+### Variable Engine (`src/models/variables/`)
+
+Pure and I/O-free. Imports only from `src/models/variables/`, `src/models/file-definition.ts` (the 256 KB limit) and `VariableIssueError` from `src/errors.ts`. Applied to custom files at write time by `renderCustomFileForWorkspace()` inside `writeCustomFiles()` (see `custom-files.ts` below).
+
+```typescript
+// variable-names.ts
+const CUSTOM_VARIABLE_PREFIX = 'CUSTOM_'
+function isValidVariableName(name: string): boolean   // uppercase dot-separated segments of A-Z, 0-9, _; each starts with a letter
+function isCustomVariableName(name: string): boolean  // starts with CUSTOM_
+
+// variable-commands.ts
+type VariableLookup = (name: string) => string | undefined           // name without '$'
+type VariableCommandArg = { kind: 'variable'; name: string } | { kind: 'quoted'; value: string }
+interface VariableCommandSpec { name; checkArgs(args); variables(args): string[]; render(args, lookup) }
+const VARIABLE_COMMANDS: ReadonlyMap<string, VariableCommandSpec>    // the only list of "known commands"; currently 'showvar' (exactly one variable, no quoted parameters)
+
+// variable-syntax.ts
+type ContentSegment = { kind: 'literal'; text } | { kind: 'command'; name; args; offset; line; column } | { kind: 'issue'; message; offset; line; column }
+function parseVariableContent(content: string): ParsedContent        // { segments: ContentSegment[] }
+function containsCommandBoundary(content: string): boolean           // true when any known "{name:" occurs
+
+// variable-renderer.ts
+type VariableRenderResult = { ok: true; content: string } | { ok: false; issues: VariableIssue[] }
+function renderVariableContent(content: string, lookup: VariableLookup): VariableRenderResult
+
+// variable-usage.ts
+function validateVariableUsage(content: string, isKnown: (name: string) => boolean): VariableIssue[]
+function assertVariableUsage(content: string, isKnown: (name: string) => boolean): void   // throws VariableIssueError
+
+// builtin-variables.ts
+type BuiltinVariableSafety = 'identifier' | 'path'                   // no free-text class exists
+interface BuiltinVariableContext { projectsFolder: string; projectId: string; workspaceId: string }
+interface BuiltinVariable { name; description; safety: BuiltinVariableSafety; resolve(ctx: BuiltinVariableContext): string }   // name without '$'
+const BUILTIN_VARIABLES: readonly BuiltinVariable[]                  // self-describing registry, stable order: WORKSPACE.ID, WORKSPACE.PATH, PROJECT.ID, PROJECT.PATH, PROJECTS_FOLDER
+function isBuiltinVariableName(name: string): boolean                // name without '$'
+function builtinLookup(ctx: BuiltinVariableContext): VariableLookup  // undefined for any other name (Map-backed, so 'toString'/'__proto__' never resolve)
+```
+
+`renderVariableContent` returns the input string unchanged when `containsCommandBoundary()` is false, collects all issues (syntax, `undefined-variable`, and `too-large` when the output exceeds `FILE_DEFINITION_MAX_CONTENT_BYTES`). `assertVariableUsage` names each offending variable and its line; a `CUSTOM_` name adds the note "user-defined variables are not available yet". Escape and parsing rules: `constraints.md` "Variable Syntax".
+
 ---
 
 ## Configuration (`src/config/`)
@@ -603,16 +671,24 @@ interface CustomFile {
     Description: string;
     Content: string;       // UTF-8 text, max 256 KB
     ListInAgents: boolean; // default false — lists the file in the workspace AGENTS.md
+    LineEnding?: 'lf' | 'crlf'; // optional; absent = default policy (applyLineEndingPolicy); persisted only when present
     DateModified: string;
 }
 type CustomFileInput = Omit<CustomFile, 'Id' | 'DateModified'>;
 
-validateCustomFileInput(input: CustomFileInput, others: readonly CustomFile[]): CustomFileInput  // throws Error with a user-presentable message
+validateCustomFileInput(input: CustomFileInput, others: readonly CustomFile[]): CustomFileInput  // throws Error with a user-presentable message; calls validateFileLocation()
+validateFileLocation(fileName: string, directory: string): { fileName: string; directory: string }  // trimmed/normalised file name + directory; throws Error on separators, '..', absolute/drive-letter paths, reserved names. No label, reserved-root-name or collision checks
 normaliseDirectory(raw: string): string          // re-exported from file-definition.ts
 customFileRelativePath(file: Pick<CustomFile, 'Directory' | 'FileName'>): string
 isExecutableFile(fileName: string, content: string): boolean   // re-exported from file-definition.ts; .sh/.bash/.zsh/.ksh/.command or '#!' shebang
 applyLineEndingPolicy(fileName: string, content: string): string // re-exported from file-definition.ts; .bat/.cmd → CRLF; executable shell files → LF; others as typed
 const RESERVED_ROOT_FILE_NAMES: readonly string[]               // README.md, AGENTS.md, CLAUDE.md
+// file-definition.ts also exports the per-file line-ending setting (not yet used by the writer, which still calls applyLineEndingPolicy):
+type LineEndingSetting = 'lf' | 'crlf'
+const LINE_ENDING_SETTINGS: readonly LineEndingSetting[]
+isLineEndingSetting(value: unknown): value is LineEndingSetting
+defaultLineEndingFor(fileName: string): LineEndingSetting        // .bat/.cmd/.ps1 → 'crlf', else 'lf' (case-insensitive)
+applyLineEnding(content: string, setting: LineEndingSetting | undefined, fileName: string): string  // 'lf'/'crlf' normalise every ending (incl. mixed, lone CR); undefined → applyLineEndingPolicy
 
 // src/models/file-definition.ts — scope-neutral file-definition rules shared by every file-storing
 // feature (today: project custom files; Milestone 2 adds repository-level custom files on top of
@@ -772,7 +848,7 @@ validateRepositoryRole(raw: string): string  // '' when empty after trim (= clea
 #### File template model (`file-template.ts`)
 
 ```typescript
-interface FileTemplate { Id: string /* UUID */; Directory: string; FileName: string; Label: string; Description: string; Content: string; ListInAgents: boolean; DateModified: string }  // same field set as CustomFile
+interface FileTemplate { Id: string /* UUID */; Directory: string; FileName: string; Label: string; Description: string; Content: string; ListInAgents: boolean; LineEnding?: 'lf' | 'crlf'; DateModified: string }  // same field set as CustomFile
 type FileTemplateInput = CustomFileInput
 interface TemplateRef { storeId: string; templateId: string }
 interface TemplateFileClassification { executable: boolean; autoExecuting: boolean }
@@ -802,7 +878,7 @@ assertTemplateUsable(request: { templateStoreId; targetStoreId; mode: TemplateUs
 Stateless; built from the `StoreRegistry` (`createCoreServices().templateManager`, and in `startServer`). Templates live in the store chosen at creation and never move (D2): there is no move method.
 
 ```typescript
-type TemplateManagerRegistry = Pick<StoreRegistry, 'listStores' | 'getBackend'>
+type TemplateManagerRegistry = Pick<StoreRegistry, 'listStores' | 'getBackend' | 'runOwnWrite'>   // test fakes must supply runOwnWrite; create/update/remove/createFromCustomFile write through it
 interface TemplateListEntry extends FileTemplate { StoreId: string; StoreName: string; Executable: boolean; AutoExecuting: boolean }  // flags classify the default path
 interface UnavailableTemplateStore { storeId: string; storeName: string; status: string }
 interface TemplateListResult { templates: TemplateListEntry[]; unavailableStores: UnavailableTemplateStore[] }
@@ -1490,6 +1566,22 @@ function planRepositoryResolution(references, localRepositories: ResolutionLocal
 >
 > **`planRepositoryResolution()` order of rules (one row per reference, input order):** (1) alias exists and its target is registered -> `aliased` (`urlDiffers` set when the target URL differs); a dangling alias falls through; (2) no URL -> `unresolvable` (`alias` only); (3) same ID locally: URL matches -> `match`, else `blocked-id-conflict` (suggests `create-as` a free `{id}-N` — N from 2 to 1000, none suggested on exhaustion — and `alias` to a repository already holding the URL); (4) same URL under another ID -> `blocked-url-conflict` (suggests `alias` to it); (5) unsafe URL -> `unresolvable` (`alias` only), otherwise `create` (`create-as` or `alias`). URL comparison uses `remoteUrlsMatch()`, so SCP and https forms of one remote count as different (documented limit).
 
+### Store Format Helpers (`store-format-helpers.ts`) — pure (no fs)
+
+Parse helpers shared by `store-project-file.ts` and `store-template-file.ts` (neither keeps a local copy). Own-property reads go through `hasOwnKey()` from `src/utils/own-property.ts`.
+
+```ts
+type RawRecord = Record<string, unknown>;
+const MAX_COLLECTED_PROBLEMS = 50;                 // cap on problems one collector keeps
+isRecord(value): value is RawRecord                // plain JSON object (not null, not array)
+errorMessage(error: unknown): string               // Error.message, else String(error)
+class ProblemCollector { constructor(projectId); add(message, code = 'invalid-project'); problems; any }
+readStringWithProblems(raw, key, where, problems, { required, nonEmpty? }): string | undefined
+readStringOrError(raw, key, required): string | undefined | Error
+```
+
+> **Two string readers, distinct on purpose:** `readStringWithProblems()` (project format) records a problem on the collector and returns `undefined`; `readStringOrError()` (template format) returns an `Error` value (never thrown) for a required-but-missing or non-string field, and `undefined` for an absent optional one. `ProblemCollector` is project-specific (default code `invalid-project`, carries `projectId`).
+
 ### Store Project File (`store-project-file.ts`) — pure (no fs)
 
 The only module that knows the store project layout: `project.json` plus `custom-files/{id}/{FileName}` (raw content). Repository IDs are store-side IDs.
@@ -1716,6 +1808,7 @@ class StoreRegistry {
     aliasesOf(storeId: string): RepositoryAliasMap                   // empty for the default store; NotFoundError
     localStateOf(storeId: string): StoreLocalState                   // NotFoundError for unknown or default store
     fingerprintOf(storeId: string): string | undefined               // undefined for the default store or when unreadable
+    runOwnWrite<T>(storeId: string, action: () => T): T              // own-write protocol: fingerprintOf -> action -> refreshSnapshot({ fingerprintBefore }) for a folder store; just runs the action for the default store; NotFoundError for an unknown store. Returns the action's result. Not refreshed if the action throws
     refreshSnapshot(storeId: string, options?: RefreshSnapshotOptions): void   // StoreUnavailableError when unreadable; no-op for the default store
     acknowledge(storeId: string): void                               // records current content as reviewed; NotFoundError / StoreUnavailableError
 }
@@ -1822,7 +1915,7 @@ interface MaterializeResolution { storeRepositoryId: string; action: ResolutionA
 type MaterializeOutcome = 'unchanged' | 'created' | 'aliased' | 'created-as' | 'blocked'
 interface MaterializeRowResult { storeRepositoryId: string; status: ResolutionStatus; outcome: MaterializeOutcome; localId?: string; reason?: string }
 interface NotSetUpWorkspace { projectId: string; workspaceId: string; missingRepositoryIds: string[] }
-interface StoreRegenerateProjectResult { projectId: string; refreshed: string[]; failed: { workspaceId: string; error: string }[] }
+interface StoreRegenerateProjectResult { projectId: string; refreshed: string[]; failed: { workspaceId: string; error: string }[]; renderFailures: { workspaceId: string; path: string; message: string }[] }   // renderFailures always present; copied from each regenerateWorkspace result; the workspace still counts as refreshed and no error-log entry is added
 interface StoreRegenerateResult { projects: StoreRegenerateProjectResult[] }
 type ParseMaterializeResolutionsResult = { ok: true; resolutions: MaterializeResolution[] } | { ok: false; message: string }
 interface MaterializeApplyResult { storeId: string; rows: MaterializeRowResult[]; regenerate?: StoreRegenerateResult; regenerateError?: string; notSetUp: NotSetUpWorkspace[] }
@@ -1874,16 +1967,17 @@ function getOwn<T>(record: Record<string, T>, key: string): T | undefined   // u
 Stateless writer/remover for a project's custom files inside one workspace folder. Same guard chain as the index files (`path-guard.ts`), with the **workspace folder** as the containment root — consumed via the composite `guardedFileTarget()`/`pruneEmptyParents()` helpers (see `Path Guard`, above) rather than a private guard/prune implementation of its own.
 
 ```typescript
-interface CustomFilesResult { written: string[]; skipped: string[] }   // workspace-relative paths
+interface CustomFilesResult { written: string[]; skipped: string[]; failed: { path: string; issues: VariableIssue[] }[] }   // workspace-relative paths
 
-writeCustomFiles(projectsFolder: string, projectId: string, workspaceId: string, files: readonly CustomFile[], repositoryIds: readonly string[]): CustomFilesResult
+writeCustomFiles(projectsFolder: string, projectId: string, workspaceId: string, files: readonly CustomFile[], repositoryIds: readonly string[], lookup: VariableLookup): CustomFilesResult
 removeCustomFileCopy(projectsFolder: string, projectId: string, workspaceId: string, file: CustomFile, repositoryIds?: readonly string[]): boolean
 ```
 
 - **No-op when the workspace folder does not exist** (no `mkdir` of the root), like the index files.
 - **Overwrites unconditionally** — local edits to a copy are lost on the next sync; the project definition is the single source of truth.
 - Skips (never throws) targets that fail lexical containment, the realpath symlink-escape check (re-run after `mkdir -p` of the sub-folder), the directory-shape check, or that equal a reserved root index file. A target inside a repository folder is written when absent (and recorded in the workspace's `.paralizer-managed-files.json`, exported as `MANAGED_REPO_FILES_NAME`); a recorded file is overwritten like any copy, while an existing unrecorded file is left alone (not in `written`/`skipped`).
-- POSIX: `chmod 755` for executable files, `644` otherwise; skipped on win32.
+- **Rendering:** `lookup` is a required parameter so no caller can skip rendering (`builtinLookup(...)` built per workspace by `regenerateWorkspace()`). Each file goes through `renderCustomFileForWorkspace(file, lookup)` (`src/orchestration/custom-file-rendering.ts`, pure), returning `{ ok: true, content, executable } | { ok: false, issues }`; `content` has `applyLineEnding(rendered, file.LineEnding, file.FileName)` applied and `executable` comes from `isExecutableFile(file.FileName, rendered)`. A file that fails to render (syntax issue, undefined variable, output over 256 KB) is listed in `failed` with its issues, is not written, and any existing on-disk copy is left in place (never deleted). Repository-folder create-only rules are unchanged.
+- POSIX: `chmod 755` for executable files (decided from the rendered content), `644` otherwise; skipped on win32.
 - `removeCustomFileCopy()` deletes only a regular file/symlink at the guarded path, then prunes directories left empty (never the workspace root). Inside a repository folder (`repositoryIds`) it deletes only a regular file recorded as Paralizer-created, and pruning stops at the repository folder.
 
 ### Workspace Artifacts Orchestrator (`workspace-artifacts.ts`)
@@ -1903,8 +1997,8 @@ interface ProjectIndexRefreshResult {
 class WorkspaceArtifactsOrchestrator {
     constructor(config: AppConfig, projectManager: ProjectManager, repositoryManager: RepositoryManager, repositoryInfoSync?: RepositoryInfoSyncOrchestrator, errorLogManager?: ErrorLogManager, repositoryFileManager?: RepositoryFileManager)
 
-    regenerateWorkspace(projectId: string, workspaceId: string, overrides?: RegenerateWorkspaceOverrides): void
-    regenerateProject(projectId: string): void
+    regenerateWorkspace(projectId: string, workspaceId: string, overrides?: RegenerateWorkspaceOverrides): WorkspaceRegenerationResult   // { customFiles: failed { path, issues }[] }
+    regenerateProject(projectId: string): Record<string, WorkspaceRegenerationResult>   // keyed by workspace ID
     refreshProjectIndexes(projectId: string): ProjectIndexRefreshResult  // index-only, per-workspace isolated
     regenerateForRepository(repositoryId: string): void
     removeWorkspace(projectId: string, workspaceId: string): void
@@ -1912,6 +2006,8 @@ class WorkspaceArtifactsOrchestrator {
     removeWorkspaceCustomFileCopy(projectId: string, workspaceId: string, file: CustomFile): void  // same, for one workspace-level file in its own workspace only
 }
 ```
+
+> **Render failures:** `regenerateWorkspace()` returns the `failed` entries of `writeCustomFiles()` as `WorkspaceRegenerationResult.customFiles` and, when `errorLogManager` is present, logs each one (`Severity: 'error'`, `Source: 'custom-files'`, `Operation: 'render'`, `Context: { ProjectId, WorkspaceId, Path }` — `Path` is an optional `ErrorLogContext` field — message naming the file and variable). It does not throw, so index files and other custom files still sync; callers that ignore the result still compile. Repeated failures log duplicate entries (deferred).
 
 > **Custom files:** `regenerateWorkspace()` also calls `writeCustomFiles()` (see `custom-files.ts` below), so every existing trigger of the artefact set (project/workspace/repository edits, setup, regenerate) syncs custom files too, and `WorkspaceIndexContext.customFiles` carries the `ListInAgents` rows rendered into the `AGENTS.md` "Custom Files" table (README.md is unaffected; the section is omitted when no file is listed).
 
@@ -2065,7 +2161,7 @@ function getToolVersion(): string
 
 ## Custom Files CLI (`src/cli/custom-files.ts`)
 
-Non-interactive `paralizer custom-files <list|show|add|update|delete|copy|move|help>` command group. Dependency-injected for tests; mirrors the REST handlers (validate via `ProjectManager`, purge previous copies on move/rename/delete, then `regenerateProject()`).
+Non-interactive `paralizer custom-files <list|show|add|update|delete|copy|move|preview|help>` command group. Dependency-injected for tests; mirrors the REST handlers (validate via `ProjectManager`, purge previous copies on move/rename/delete, then `regenerateProject()`).
 
 ```typescript
 const EXIT_OK = 0; const EXIT_ERROR = 1; const EXIT_SYNC_FAILED = 2;   // 2 = saved, workspace sync failed
@@ -2074,6 +2170,7 @@ interface CustomFilesCliDeps {
     artifacts: Pick<WorkspaceArtifactsOrchestrator, 'regenerateProject' | 'removeCustomFileCopies' | 'regenerateWorkspace' | 'removeWorkspaceCustomFileCopy'>;
     readStdin: () => Promise<string>; out: (text: string) => void; err: (text: string) => void;   // raw writers: runCustomFilesCommand wraps them once with terminalSafeWriters()
     stdoutIsTerminal: boolean;   // required; default factory sets process.stdout.isTTY === true; only false makes `show` content byte-exact
+    projectsFolder: string;      // absolute projects folder from config; `preview` uses it to build the built-in variable lookup ($WORKSPACE.PATH etc.)
 }
 const CUSTOM_FILES_HELP: string                                            // shown by `paralizer help` / `custom-files help`
 runCustomFilesCommand(args: string[], deps: CustomFilesCliDeps): Promise<number>   // args after "custom-files"; returns exit code, never throws for user errors
@@ -2085,6 +2182,9 @@ createDefaultCustomFilesDeps(): CustomFilesCliDeps                          // l
 - `<file>` references resolve by exact ID, then workspace-relative path (case-insensitive, `\` accepted), then unique ID prefix (>= 4 chars).
 - `copy`/`move <project-id> <file> --to <target> [--workspace <ID>] [--directory <dir>] [--file-name <name>]` call `ProjectManager.transferCustomFile` and then sync like the REST transfer routes. Without `--workspace` the owners are projects (`--to` = project ID); with it they are workspaces of `<project-id>` (`--to` = workspace ID). `--workspace` is also accepted by `list`/`show` so agents can discover workspace-level files. Levels are never mixed.
 - Content sources for `add`/`update`: `--content-file <path>` (`-` = stdin), `--stdin`, `--content <text>` (mutually exclusive). `update` changes only the given fields.
+- `--line-ending <lf|crlf>` on `add`/`update` (validated by `readLineEnding()`); `list`/`show` (and `--json`) print `LineEnding`.
+- `preview <project-id> <file> [--workspace <ID>] [--for <WS>]` renders through `renderCustomFileForWorkspace()` (the write-path renderer) and prints via `writeContent`; `--for` defaults to `STABLE`, mutually exclusive with `--workspace`; issues go to stderr (line and column) with exit 1; nothing is written. The REST preview should share the lookup-building logic rather than duplicate it.
+- `handleTransfer` syncs through `syncOwner`; workspace-scoped mutations report "The workspace is in sync."
 - `paralizer help` (`src/index.ts`) prints the general usage plus `CUSTOM_FILES_HELP`; it needs no `config.json`. Workspace `AGENTS.md` files point agents at this command instead of duplicating the docs.
 
 ## Directives CLI (`src/cli/directives.ts`)
@@ -2159,6 +2259,9 @@ function readContentSource(values: Record<string, unknown>, readStdin: () => Pro
 function readFlagPair(values: Record<string, unknown>, name: string): boolean | undefined   // resolves a --name/--no-name pair; undefined when neither given (update keeps the existing value)
 function resolveFileReference<T>(files: readonly T[], ref: string, options: { relativePath?: (file: T) => string; noun: string; listHint: string }): T   // exact ID -> case-insensitive relative path (only when relativePath is given) -> unique ID prefix (>= 4 chars), in that order
 function readStdin(): Promise<string>
+function readLineEnding(values: { 'line-ending'?: string }): LineEndingSetting | undefined   // validates --line-ending (lf|crlf); throws UsageError otherwise; undefined when not given
+function formatVariableIssues(issues: readonly VariableIssue[]): string[]   // one printable line per issue, with line and column when known
+function printCommandError(err: unknown, write: (text: string) => void): void   // `Error: <message>`, followed by each issue of a VariableIssueError
 ```
 
 > **Extraction boundary:** dispatch (the subcommand `switch`), help text, the post-mutation sync hook (`regenerateProject()` vs. `regenerateForRepository()`), and success/error wording stay in `custom-files.ts`/`repo-files.ts` respectively — only parsing, content-source resolution, flag-pair resolution, and reference resolution moved here. `custom-files.ts`'s behaviour (output, exit codes, `CustomFilesCliDeps`) is byte-identical before and after this extraction.
@@ -2233,14 +2336,30 @@ createStoreServices(): StoreServices   // createCoreServices() plus both store o
 >
 > **Shared wiring:** `createDefaultStorageDeps()` and `createDefaultRegenerateDeps()` both use `createStoreServices()`; `createDefaultCustomFilesDeps()`, `createDefaultDirectivesDeps()`, `createDefaultRepoFilesDeps()` and `createDefaultRepoRolesDeps()` take their collaborators from `createCoreServices()` (same return shapes, no store orchestrators built). Store registrations from every CLI group are therefore read from and written to `getConfigPath()` (honours `PARALIZER_CONFIG_PATH`).
 
+## Template Use Core (`src/orchestration/template-use.ts`)
+
+The single from-template core shared by both from-template REST routes and `paralizer templates use` (moved from the deleted `src/server/template-copy.ts`).
+
+```ts
+interface TemplateUseRequest { templateStoreId: string; templateId: string; overrides: { directory?: string; fileName?: string }; acknowledgeRisk: boolean }
+interface TemplateCopyNotices { executable: boolean; autoExecuting: boolean; crossStore: boolean }
+interface TemplateCopyResult { created: CustomFile; notices: TemplateCopyNotices }
+copyTemplateIntoOwner(templateManager: Pick<TemplateManager,'resolveForUse'>, projectManager: Pick<ProjectManager,'getStoreIdOf'|'listWorkspaceCustomFiles'|'createCustomFileFromTemplate'>, owner: CustomFileOwner, request: TemplateUseRequest): TemplateCopyResult
+class RiskAcknowledgementRequiredError extends CodedError   // code 'risk-acknowledgement-required' (src/errors.ts)
+```
+- Order: store ID of the owner, unknown-workspace pre-check (before the template is read), one `resolveForUse()`, risk gate, then `createCustomFileFromTemplate()` from that resolved value. Artefact regeneration stays the caller's job.
+- The gate throws `RiskAcknowledgementRequiredError` when the resolution requires acknowledgement and `acknowledgeRisk` is false; the CLI maps it to its `--yes` hint.
+- `readCustomFileBody()` accepts an optional `lineEnding` (`'lf' | 'crlf'`, otherwise 400) and is shared with the template body readers. `readCustomFilePreviewBody(req, res, requireWorkspaceId = false)` returns `CustomFilePreviewBody { workspaceId?, directory, fileName, content, lineEnding? }` or sends a 400 and returns `undefined`; it uses `validateFileContent` (256 KB, no NUL) and `validateFileLocation`, with no label or description. The preview routes import it.
+- `readCustomFileFromTemplateBody()` (`src/server/custom-file-body.ts`) now returns a `TemplateUseRequest` (`acknowledgeRisk` defaults to `false`; only a literal `true` acknowledges); the former `CustomFileFromTemplateBody` type is removed. Orchestration never imports from `src/server/`.
+
 ## Templates CLI (`src/cli/templates.ts`)
 
-`paralizer templates <list|show|add|update|delete|save|use>`; see the CLI/REST parity entry for `templates` in `constraints.md`.
+`paralizer templates <list|show|add|update|delete|save|use>`; `add`/`update` accept `--line-ending <lf|crlf>` and `list`/`show` print `LineEnding`; `use --workspace` reports "The workspace is in sync."; see the CLI/REST parity entry for `templates` in `constraints.md`.
 
 ```ts
 interface TemplatesCliDeps {
     templateManager: Pick<TemplateManager, 'list' | 'listInStore' | 'get' | 'create' | 'update' | 'remove' | 'createFromCustomFile' | 'resolveForUse'>;
-    projectManager: Pick<ProjectManager, 'getStoreIdOf' | 'listCustomFiles' | 'listWorkspaceCustomFiles' | 'createCustomFileFromTemplate'>;
+    projectManager: Pick<ProjectManager, 'getStoreIdOf' | 'listCustomFiles' | 'listWorkspaceCustomFiles' | 'createCustomFileFromTemplate'>;   // `use` passes these to copyTemplateIntoOwner()
     artifacts: Pick<WorkspaceArtifactsOrchestrator, 'regenerateProject' | 'regenerateWorkspace'>;
     readStdin: () => Promise<string>; out: (text: string) => void; err: (text: string) => void;   // raw writers, wrapped once with terminalSafeWriters()
     stdoutIsTerminal: boolean;
@@ -2252,7 +2371,7 @@ createDefaultTemplatesDeps(): TemplatesCliDeps                                  
 
 ## Regenerate CLI (`src/cli/regenerate.ts`)
 
-Non-interactive `paralizer regenerate [<project-id>] [--workspace <ID>] | --store <store-id>` command. Re-renders the generated workspace artefacts for every workspace, one project's workspaces, or a single workspace, without writing any stored project data — so existing workspaces pick up new generated text after an upgrade. Dependency-injected for tests, like the custom-files CLI.
+Non-interactive `paralizer regenerate [<project-id>] [--workspace <ID>] | --store <store-id>` command. Re-renders the generated workspace artefacts for every workspace, one project's workspaces, or a single workspace, without writing any stored project data — so existing workspaces pick up new generated text after an upgrade. Custom-file render failures (variable commands that cannot be rendered) are printed as `<project>/<workspace>: render failed: <path>: <message>` after the workspace line in project, workspace and `--store` modes, and make the command exit `EXIT_SYNC_FAILED` (2); `REGENERATE_HELP` names them in its exit-code line. The message text comes from the shared `renderFailureMessage()` (`src/orchestration/custom-files.ts`). Dependency-injected for tests, like the custom-files CLI.
 
 ```typescript
 interface RegenerateCliDeps {
@@ -2534,6 +2653,7 @@ function checkLocalRequest(req: IncomingMessage, port: number): RequestRejection
 function parseJsonBody(req: IncomingMessage): Promise<unknown>
 function sendJson(res: ServerResponse, status: number, data: unknown): void
 function sendError(res: ServerResponse, status: number, message: string): void
+function sendErrorFrom(res: ServerResponse, err: unknown, fallback: number, defaultMessage: string): void   // { error, code?, issues? }; status from errorStatus(err, fallback); code for any CodedError, issues for VariableIssueError; error is err.message (defaultMessage for a non-Error)
 function extractParams(pattern: string, url: string): Record<string, string> | null
 function isPlainObject(value: unknown): value is Record<string, unknown>
 function errorStatus(err: unknown, fallback: number): number   // NotFoundError -> 404, any ConflictError -> 409, else fallback
@@ -2570,7 +2690,18 @@ function registerProjectRoutes(
     repositoryOrchestrator: RepositoryOrchestrator,  // consulted by DELETE /:id/repositories/:repoId (removeRepositoryFromProject()), which also deletes clone folders from every workspace and emits the unlink-repository audit entry
     errorLogManager: ErrorLogManager,
     storeOrchestrator: StoreOrchestrator,  // PUT /:id/store calls moveProject() (writes the move-project audit entry)
+    appConfig?: AppConfig,  // optional — supplies projectsFolder for built-in variables; POST /:id/custom-files/preview is registered only when passed
 ): void
+
+// variables.ts
+function registerVariableRoutes(router: Router): void  // GET /api/variables/builtins -> { variables: [{ name, description, safety }], commands: [{ name, usage }] }
+
+// server/custom-file-preview.ts
+function previewCustomFile(body: CustomFilePreviewBody, projectsFolder: string, projectId: string, workspaceId: string): CustomFilePreviewResponse
+// builds a synthetic CustomFile (LineEnding only when the body sets it) and calls only renderCustomFileForWorkspace(file, builtinLookup(...));
+// -> { ok: true, content, executable, lineEnding: 'lf'|'crlf'|null } | { ok: false, issues: VariableIssue[] }; shared by both preview routes
+
+// server/custom-file-body.ts: readCustomFilePreviewBody(req, res, requireWorkspaceId = false): Promise<CustomFilePreviewBody | undefined>
 
 // workspaces.ts
 function registerWorkspaceRoutes(

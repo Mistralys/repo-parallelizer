@@ -2,11 +2,17 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { Router } from '../../router.js';
 import { registerProjectRoutes } from '../../routes/projects.js';
-import { NotFoundError } from '../../../errors.js';
+import { NotFoundError, VariableIssueError } from '../../../errors.js';
 import type { ProjectData, ProjectIndexEntry } from '../../../models/project/project.types.js';
 import { mockRequest, mockResponse, type MockResponse } from '../helpers/mock-http.js';
 import { makeMockErrorLogManager } from '../helpers/mock-error-log-manager.js';
+import { STORED_FILE, makeMockCustomFileOwner, makeStoredCustomFile, makeStubTemplateManager } from '../helpers/mock-custom-file-owner.js';
 import { StoreUnavailableError, StoreReadOnlyError, StoreConflictError } from '../../../errors.js';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { writeCustomFiles } from '../../../orchestration/custom-files.js';
+import { builtinLookup } from '../../../models/variables/builtin-variables.js';
 import { StoreOrchestrator } from '../../../orchestration/store-orchestrator.js';
 
 // ---------------------------------------------------------------------------
@@ -249,7 +255,7 @@ class MockProjectManager {
     }
 }
 
-function buildSut(): {
+function buildSut(templateManager?: unknown, appConfig?: unknown): {
     router: Router;
     pm: MockProjectManager;
     artifacts: MockWorkspaceArtifacts;
@@ -270,7 +276,7 @@ function buildSut(): {
         errorLogManager: errorLog,
         locations: {} as never,
     });
-    registerProjectRoutes(router, pm as never, artifacts as never, repositoryOrchestrator as never, errorLog, storeOrchestrator);
+    registerProjectRoutes(router, pm as never, artifacts as never, repositoryOrchestrator as never, errorLog, storeOrchestrator, templateManager as never, appConfig as never);
     return { router, pm, artifacts, errorLog, repositoryOrchestrator };
 }
 
@@ -1151,30 +1157,15 @@ test('PUT /api/projects/:id and custom-file reads: Store*Error -> 409', async ()
 // POST /api/projects/:id/custom-files/:fileId/transfer
 // ---------------------------------------------------------------------------
 
-const TRANSFER_FILE = {
-    Id: 'f1', Directory: '', FileName: 'a.txt', Label: 'A', Description: '', Content: 'x',
-    ListInAgents: false, DateModified: '2026-01-01T00:00:00.000Z',
-};
+const TRANSFER_FILE = STORED_FILE;
 
-type TransferCall = { source: unknown; fileId: string; target: unknown; mode: string; overrides: unknown };
-
-/** Sut whose manager fakes `transferCustomFile` with the real method's observable error contract. */
-function buildTransferSut() {
-    const sut = buildSut();
+/** Sut whose manager fakes the owner-level methods with the real methods' observable error contract. */
+function buildTransferSut(templateManager?: unknown) {
+    const owner = makeMockCustomFileOwner({ projects: ['a', 'b'] });
+    const sut = buildSut(templateManager);
     sut.pm.seed([makeProject('a', 'A'), makeProject('b', 'B')]);
-    const transfers: TransferCall[] = [];
-    (sut.pm as unknown as Record<string, unknown>)['transferCustomFile'] = (
-        source: { projectId: string }, fileId: string, target: { projectId: string }, mode: string, overrides: { FileName?: string },
-    ) => {
-        transfers.push({ source, fileId, target, mode, overrides });
-        if (fileId !== 'f1') throw new NotFoundError(`Custom file "${fileId}" does not exist in the source.`);
-        if (target.projectId === 'ghost') throw new NotFoundError('Project "ghost" does not exist.');
-        if (mode === 'move' && target.projectId === source.projectId) throw new Error('Choose a different target to move the file to.');
-        if (overrides.FileName === 'bad/../name') throw new Error('Invalid file name.');
-        const created = { ...TRANSFER_FILE, Id: 'f2', FileName: overrides.FileName ?? TRANSFER_FILE.FileName };
-        return mode === 'move' ? { created, removed: TRANSFER_FILE } : { created };
-    };
-    return { ...sut, transfers };
+    Object.assign(sut.pm, owner);
+    return { ...sut, transfers: owner.transfers, owner };
 }
 
 async function sendTransfer(router: Router, url: string, body?: unknown): Promise<MockResponse> {
@@ -1238,4 +1229,189 @@ test('POST custom-files/:fileId/transfer: a sync failure is tolerated and logged
     const res = await sendTransfer(router, '/api/projects/a/custom-files/f1/transfer', { mode: 'move', targetProjectId: 'b' });
     assert.strictEqual(res.statusCode, 201);
     assert.ok(errorLog.appendedEntries.some((e) => e.Severity === 'warning'));
+});
+
+// ---------------------------------------------------------------------------
+// Custom files: lineEnding and coded errors
+// ---------------------------------------------------------------------------
+
+test('POST/PUT custom-files: lineEnding is passed to the manager and the stored value is returned', async () => {
+    const { router, pm } = buildSut();
+    pm.seed([makeProject('a', 'A')]);
+    const seen: unknown[] = [];
+    Object.assign(pm, {
+        addCustomFile: (_id: string, input: { LineEnding?: string }) => {
+            seen.push(input);
+            return makeStoredCustomFile('f9', { LineEnding: input.LineEnding });
+        },
+        updateCustomFile: (_id: string, _fid: string, input: { LineEnding?: string }) => {
+            seen.push(input);
+            const file = makeStoredCustomFile('f9', { LineEnding: input.LineEnding });
+            return { previous: file, updated: file };
+        },
+    });
+    const body = { fileName: 'run.bat', label: 'Run', content: 'x', lineEnding: 'crlf' };
+    const added = await sendTransfer(router, '/api/projects/a/custom-files', body);
+    assert.strictEqual(added.statusCode, 201);
+    assert.strictEqual(JSON.parse(added.body).LineEnding, 'crlf');
+    const put = mockResponse();
+    router.handle(mockRequest('PUT', '/api/projects/a/custom-files/f9', body), put.res);
+    await flushAsync();
+    assert.strictEqual(put.statusCode, 200);
+    assert.strictEqual(JSON.parse(put.body).LineEnding, 'crlf');
+    assert.deepEqual(seen.map((i) => (i as { LineEnding?: string }).LineEnding), ['crlf', 'crlf']);
+
+    // Absent stays absent; an invalid value never reaches the manager.
+    seen.length = 0;
+    assert.strictEqual((await sendTransfer(router, '/api/projects/a/custom-files', { ...body, lineEnding: undefined })).statusCode, 201);
+    assert.ok(!('LineEnding' in (seen[0] as object)));
+    assert.strictEqual((await sendTransfer(router, '/api/projects/a/custom-files', { ...body, lineEnding: 'cr' })).statusCode, 400);
+    assert.strictEqual((await sendTransfer(router, '/api/projects/a/custom-files', { ...body, lineEnding: 5 })).statusCode, 400);
+    assert.strictEqual(seen.length, 1);
+});
+
+test('POST custom-files: a variable-usage failure answers 400 with code and issues', async () => {
+    const { router, pm } = buildSut();
+    pm.seed([makeProject('a', 'A')]);
+    const issues = [{ message: 'Unknown variable.' }];
+    Object.assign(pm, { addCustomFile: () => { throw new VariableIssueError('Bad variables.', issues as never); } });
+    const res = await sendTransfer(router, '/api/projects/a/custom-files', { fileName: 'a.md', label: 'A', content: '{showvar: $X}' });
+    assert.strictEqual(res.statusCode, 400);
+    const json = JSON.parse(res.body);
+    assert.strictEqual(json.code, 'variable-usage');
+    assert.deepEqual(json.issues, issues);
+});
+
+// ---------------------------------------------------------------------------
+// POST /api/projects/:id/custom-files/from-template
+// ---------------------------------------------------------------------------
+
+const FROM_TEMPLATE = { templateStoreId: 'default', templateId: 't1' };
+
+test('POST custom-files/from-template: 201 with the copy and notices, project regenerated', async () => {
+    const tm = makeStubTemplateManager({ fileName: 'copy.txt', crossStore: true });
+    const { router, artifacts, owner } = buildTransferSut(tm);
+    const res = await sendTransfer(router, '/api/projects/a/custom-files/from-template', FROM_TEMPLATE);
+    assert.strictEqual(res.statusCode, 201);
+    const json = JSON.parse(res.body);
+    assert.strictEqual(json.FileName, 'copy.txt');
+    assert.deepEqual(json.notices, { executable: false, autoExecuting: false, crossStore: true });
+    assert.deepEqual(owner.created[0].owner, { kind: 'project', projectId: 'a' });
+    assert.deepEqual(artifacts.calls, [{ method: 'regenerateProject', args: ['a'] }]);
+});
+
+test('POST custom-files/from-template: an unavailable template store answers 409', async () => {
+    const tm = makeStubTemplateManager({ throws: new StoreUnavailableError('Store "team" is not available.') });
+    const { router, artifacts } = buildTransferSut(tm);
+    const res = await sendTransfer(router, '/api/projects/a/custom-files/from-template', FROM_TEMPLATE);
+    assert.strictEqual(res.statusCode, 409);
+    assert.match(JSON.parse(res.body).error, /not available/);
+    assert.deepEqual(artifacts.calls, []);
+});
+
+test('POST custom-files/from-template: the risk gate answers 400 with its code, acknowledgement lifts it', async () => {
+    const tm = makeStubTemplateManager({ executable: true, riskAcknowledgementRequired: true });
+    const { router, owner } = buildTransferSut(tm);
+    const url = '/api/projects/a/custom-files/from-template';
+    const refused = await sendTransfer(router, url, FROM_TEMPLATE);
+    assert.strictEqual(refused.statusCode, 400);
+    assert.strictEqual(JSON.parse(refused.body).code, 'risk-acknowledgement-required');
+    assert.deepEqual(owner.created, []);
+    assert.strictEqual((await sendTransfer(router, url, { ...FROM_TEMPLATE, acknowledgeRisk: true })).statusCode, 201);
+});
+
+test('POST custom-files/from-template: an auto-executing template is gated on the final path', async () => {
+    const tm = makeStubTemplateManager({ autoExecuting: true, riskAcknowledgementRequired: true, directory: '.vscode', fileName: 'tasks.json' });
+    const { router, owner } = buildTransferSut(tm);
+    const url = '/api/projects/a/custom-files/from-template';
+    const refused = await sendTransfer(router, url, { ...FROM_TEMPLATE, directory: '.vscode', fileName: 'tasks.json' });
+    assert.strictEqual(refused.statusCode, 400);
+    assert.strictEqual(JSON.parse(refused.body).code, 'risk-acknowledgement-required');
+    assert.deepEqual(tm.calls[0].slice(2), [{ directory: '.vscode', fileName: 'tasks.json' }], 'the gate sees the final path overrides');
+    assert.deepEqual(owner.created, []);
+    const ok = await sendTransfer(router, url, { ...FROM_TEMPLATE, acknowledgeRisk: true, directory: '.vscode', fileName: 'tasks.json' });
+    assert.strictEqual(ok.statusCode, 201);
+    assert.strictEqual(JSON.parse(ok.body).notices.autoExecuting, true);
+});
+
+test('POST custom-files/from-template: 404 for an unknown project, 400 for a collision', async () => {
+    const tm = makeStubTemplateManager({ fileName: 'clash' });
+    const { router } = buildTransferSut(tm);
+    assert.strictEqual((await sendTransfer(router, '/api/projects/nope/custom-files/from-template', FROM_TEMPLATE)).statusCode, 404);
+    assert.strictEqual((await sendTransfer(router, '/api/projects/a/custom-files/from-template', FROM_TEMPLATE)).statusCode, 400);
+});
+
+// ---------------------------------------------------------------------------
+// POST /api/projects/:id/custom-files/preview
+// ---------------------------------------------------------------------------
+
+function buildPreviewSut() {
+    const projectsFolder = fs.mkdtempSync(path.join(os.tmpdir(), 'paralizer-preview-'));
+    const sut = buildSut(undefined, { projectsFolder });
+    sut.pm.seed([makeProject('proj-a', 'Project A', [], ['STABLE'])]);
+    return { ...sut, projectsFolder };
+}
+
+async function sendPreview(router: Router, url: string, body?: unknown): Promise<MockResponse> {
+    const mock = mockResponse();
+    router.handle(mockRequest('POST', url, body), mock.res);
+    await flushAsync();
+    return mock;
+}
+
+test('project preview: renders unsaved content, answers lineEnding null for legacy and writes nothing', async () => {
+    const { router, projectsFolder } = buildPreviewSut();
+    const res = await sendPreview(router, '/api/projects/proj-a/custom-files/preview', {
+        workspaceId: 'STABLE', fileName: 'a.txt', content: 'id={showvar: $WORKSPACE.ID}\n',
+    });
+    assert.strictEqual(res.statusCode, 200);
+    const json = JSON.parse(res.body);
+    assert.strictEqual(json.ok, true);
+    assert.strictEqual(json.content, 'id=STABLE\n');
+    assert.strictEqual(json.lineEnding, null);
+    assert.deepEqual(fs.readdirSync(projectsFolder), []);
+});
+
+test('project preview: a CRLF body renders CRLF exactly once and equals what writeCustomFiles writes', async () => {
+    const { router, projectsFolder } = buildPreviewSut();
+    const content = 'a={showvar: $PROJECT.ID}\nb\r\nc\n';
+    const res = await sendPreview(router, '/api/projects/proj-a/custom-files/preview', {
+        workspaceId: 'STABLE', fileName: 'a.txt', content, lineEnding: 'crlf',
+    });
+    const json = JSON.parse(res.body);
+    assert.strictEqual(json.lineEnding, 'crlf');
+    assert.strictEqual(json.content, 'a=proj-a\r\nb\r\nc\r\n');
+
+    const wsFolder = path.join(projectsFolder, 'proj-a', 'STABLE');
+    fs.mkdirSync(wsFolder, { recursive: true });
+    writeCustomFiles(projectsFolder, 'proj-a', 'STABLE', [{
+        Id: 'x', Directory: '', FileName: 'a.txt', Label: 'a', Description: '', Content: content,
+        ListInAgents: false, LineEnding: 'crlf', DateModified: '',
+    }], [], builtinLookup({ projectsFolder, projectId: 'proj-a', workspaceId: 'STABLE' }));
+    assert.strictEqual(fs.readFileSync(path.join(wsFolder, 'a.txt'), 'utf8'), json.content);
+});
+
+test('project preview: render problems answer ok false with issues; unknown project or workspace answer 404', async () => {
+    const { router } = buildPreviewSut();
+    const bad = await sendPreview(router, '/api/projects/proj-a/custom-files/preview', {
+        workspaceId: 'STABLE', fileName: 'a.txt', content: '{showvar: $NOPE}',
+    });
+    assert.strictEqual(bad.statusCode, 200);
+    const json = JSON.parse(bad.body);
+    assert.strictEqual(json.ok, false);
+    assert.ok(json.issues.length > 0);
+
+    const body = { workspaceId: 'STABLE', fileName: 'a.txt', content: 'x' };
+    assert.strictEqual((await sendPreview(router, '/api/projects/ghost/custom-files/preview', body)).statusCode, 404);
+    assert.strictEqual((await sendPreview(router, '/api/projects/proj-a/custom-files/preview', { ...body, workspaceId: 'GHOST' })).statusCode, 404);
+    assert.strictEqual((await sendPreview(router, '/api/projects/proj-a/custom-files/preview', { fileName: 'a', content: 'x' })).statusCode, 400);
+});
+
+test('project preview: the static route is not shadowed by the :fileId routes', async () => {
+    const { router } = buildPreviewSut();
+    const res = await sendPreview(router, '/api/projects/proj-a/custom-files/preview', {
+        workspaceId: 'STABLE', fileName: 'a.txt', content: 'plain',
+    });
+    assert.strictEqual(res.statusCode, 200);
+    assert.strictEqual(JSON.parse(res.body).content, 'plain');
 });

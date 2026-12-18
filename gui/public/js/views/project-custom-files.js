@@ -30,7 +30,7 @@ import { buildFileDefinitionTable, buildFileDefinitionEditor } from '../componen
 import { showCustomFileTransferDialog } from '../components/custom-file-transfer-dialog.js';
 import { showCustomFileFromTemplateDialog } from '../components/custom-file-from-template-dialog.js';
 import { showCustomFileSaveAsTemplateDialog } from '../components/custom-file-save-as-template-dialog.js';
-import { normaliseTemplate, storeLabel } from './templates.js';
+import { normaliseTemplate, storeLabel, selectableStores } from '../template-utils.js';
 import { DEFAULT_STORE_ID } from '../utils/constants.js';
 
 /** Extensions that the server marks executable (mirror of `isExecutableFile`). */
@@ -51,6 +51,7 @@ export function normaliseCustomFile(f) {
         description:  f.Description  ?? f.description  ?? '',
         content:      f.Content      ?? f.content      ?? '',
         listInAgents: (f.ListInAgents ?? f.listInAgents) === true,
+        ...(f.LineEnding ?? f.lineEnding ? { lineEnding: f.LineEnding ?? f.lineEnding } : {}),
     };
 }
 
@@ -97,6 +98,11 @@ export function isExecutableHint(fileName, content) {
  *   The owners a file can be copied/moved to (same hierarchy level; the file's own owner flagged `self`).
  * @property {function(string, { mode: string, targetId: string, directory: string, fileName: string }): Promise<Object>} transfer -
  *   Copies/moves a file (by ID) to the target, already bound to the source owner.
+ * @property {function(Object): Promise<Object>} [previewContent] - Renders unsaved content on the server
+ *   (payload from the editor, with `workspaceId` at project level). When absent, the editor has no **Preview**.
+ * @property {string} [previewWorkspaceId] - Fixed workspace the preview renders for (workspace scope).
+ * @property {function(): Promise<string[]>} [loadPreviewWorkspaces] - Workspace IDs for the **Preview for workspace** select (project scope).
+ * @property {Array<Object>} [workspaces] - The project's workspaces (project scope only; empty when not supplied).
  * @property {string} [templateContextLabel] - Context line of the from-template dialog (names the project or workspace).
  * @property {function(): Promise<{ templates: Object[], unavailableStores: Array<{ id: string, name: string }> }>} [loadTemplates] -
  *   Merged template list (raw API shape). When absent, the **New from template** button is not rendered.
@@ -113,9 +119,11 @@ export function isExecutableHint(fileName, content) {
  * Builds the project-level scope: files copied into every workspace.
  *
  * @param {string} projectId
+ * @param {{ projectName?: string, workspaces?: Array<Object> }} [context] - What the host view already loaded.
+ *   `projectName` labels the from-template dialog (falls back to the ID); `workspaces` is the project's workspace list.
  * @returns {CustomFilesScope}
  */
-function projectScope(projectId) {
+export function projectScope(projectId, { projectName, workspaces } = {}) {
     return {
         intro:
             'Files listed here are copied into every workspace of this project and kept in sync. ' +
@@ -135,7 +143,13 @@ function projectScope(projectId) {
         transfer: (fileId, t) => api.projects.customFiles.transfer(projectId, fileId, {
             mode: t.mode, targetProjectId: t.targetId, directory: t.directory, fileName: t.fileName,
         }),
-        templateContextLabel: `Project "${projectId}"`,
+        templateContextLabel: `Project "${projectName || projectId}"`,
+        workspaces: Array.isArray(workspaces) ? workspaces : [],
+        previewContent: (payload) => api.projects.customFiles.previewCustomFile(projectId, payload),
+        loadPreviewWorkspaces: async () => {
+            const list = Array.isArray(workspaces) ? workspaces : await api.workspaces.list(projectId);
+            return list.map((w) => w.id || w.Id).filter(Boolean);
+        },
         loadTemplates: () => api.templates.list(),
         resolveTemplate: (storeId, templateId, overrides) => api.templates.resolve(storeId, templateId, { projectId, ...overrides }),
         createFromTemplate: (payload) => api.projects.customFiles.fromTemplate(projectId, payload),
@@ -149,7 +163,7 @@ function projectScope(projectId) {
  * @param {string} projectId
  * @param {Array<Object>} rawFiles - `project.CustomFiles` from the API (may be undefined).
  * @param {function(): Promise<void>} onRefresh - Re-renders the host view (or this section).
- * @param {CustomFilesScope} [scope] - Defaults to the project scope; `workspace-custom-files.js` passes its own.
+ * @param {CustomFilesScope} [scope] - Defaults to the bare project scope (ID only); `workspace-custom-files.js` passes its own.
  * @returns {HTMLElement}
  */
 export function buildCustomFilesSection(projectId, rawFiles, onRefresh, scope = projectScope(projectId)) {
@@ -274,6 +288,9 @@ function buildEditorForm(scope, file, cb) {
         pathPrefixLabel: scope.pathPrefixLabel,
         computeExecutableHint: isExecutableHint,
         formatPathPreview: formatCustomFilePath,
+        previewContent: scope.previewContent,
+        previewWorkspaceId: scope.previewWorkspaceId,
+        loadPreviewWorkspaces: scope.loadPreviewWorkspaces,
         onSave: async (payload) => {
             if (isEdit) {
                 await scope.update(file.id, payload);
@@ -370,8 +387,7 @@ async function openSaveAsTemplateDialog(scope, file) {
         return;
     }
     // Only stores that are ready (and not read-only) can take a template.
-    const stores = (Array.isArray(all) ? all : [])
-        .filter((s) => s.status === 'ready' && s.writable !== false)
+    const stores = selectableStores(all)
         .map((s) => ({ value: s.storeId, label: storeLabel(s.storeId, s.name) }));
     const saved = await showCustomFileSaveAsTemplateDialog({
         file,

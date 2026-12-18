@@ -1,5 +1,5 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { ConflictError, NotFoundError } from '../errors.js';
+import { CodedError, ConflictError, NotFoundError, VariableIssueError } from '../errors.js';
 
 const BODY_LIMIT = 1 * 1024 * 1024; // 1 MB
 
@@ -72,6 +72,21 @@ export function sendJson(res: ServerResponse, status: number, data: unknown): vo
  */
 export function sendError(res: ServerResponse, status: number, message: string): void {
     sendJson(res, status, { error: message });
+}
+
+/**
+ * Sends a JSON error response with the shape `{ error, code?, issues? }` for a
+ * caught error. The status comes from `errorStatus(err, fallback)`; the message
+ * is the error's own message (or `defaultMessage` for a non-Error value);
+ * `code` is included for a `CodedError` and `issues` for a `VariableIssueError`.
+ */
+export function sendErrorFrom(res: ServerResponse, err: unknown, fallback: number, defaultMessage: string): void {
+    const body: { error: string; code?: string; issues?: VariableIssueError['issues'] } = {
+        error: err instanceof Error ? err.message : defaultMessage,
+    };
+    if (err instanceof CodedError) body.code = err.code;
+    if (err instanceof VariableIssueError) body.issues = err.issues;
+    sendJson(res, errorStatus(err, fallback), body);
 }
 
 /**

@@ -179,7 +179,7 @@ toast UI.
 {storageFolder}/
   ├── repositories.json              # { Repositories: [...], SchemaVersion: 1 }
   ├── projects-index.json            # { Projects: [{ Id, Name }], SchemaVersion: 1 }
-  ├── file-templates.json            # Created lazily on the first template write: { SchemaVersion: 1, Templates: [...] }, content inline; never created by a read
+  ├── file-templates.json            # Created lazily on the first template write: { SchemaVersion: 1, Templates: [...] }, content inline; never created by a read. A template or file carries `LineEnding` ('lf' | 'crlf') only when set (present-only, same in project.json files and template.json); an invalid value is reported as a problem, and absent fields leave existing fingerprints unchanged
   ├── error-log.json                 # { Entries: [...], SchemaVersion: 1 }
   ├── projects/
   │    └── {project-id}.json         # Full ProjectData (workspaces embedded)
@@ -236,7 +236,7 @@ A folder store (`FolderProjectStore`) lives at a registered root: `.workspace/st
 2. `assertTemplateUsable({ mode: 'copy' })` runs first; a rejection propagates unchanged.
 3. The template's store must be available (`StoreUnavailableError` otherwise); its backend is read exactly once.
 4. The final directory and file name (template defaults, replaced by overrides) are validated with the custom-file rules, then classified once (`classifyTemplateFile`).
-5. The returned `TemplateUseResolution` carries `crossStore`, `executable`, `autoExecuting` and `riskAcknowledgementRequired` (flagged template from a folder store, D3). The caller applies the gate against it and passes the same `template` and final path to `createCustomFileFromTemplate`, so the gate and the copy never see different content. The copy gets a fresh `Id` and holds no reference to the template.
+5. The returned `TemplateUseResolution` carries `crossStore`, `executable`, `autoExecuting` and `riskAcknowledgementRequired` (flagged template from a folder store, D3). The caller applies the gate against it and passes the same `template` and final path to `createCustomFileFromTemplate`, so the gate and the copy never see different content. The copy gets a fresh `Id` and holds no reference to the template. Content is validated with `assertVariableUsage` in `resolveForUse` and again in the add half; the copy takes the template's `LineEnding` unchanged (absent stays absent). The same carry-over applies to `transferCustomFile` and `createFromCustomFile`, while a plain create with `LineEnding` omitted takes `defaultLineEndingFor(FileName)` (see `constraints.md`).
 
 ### 11a-quater. Store Preview and Content Fingerprint with Templates
 
@@ -258,7 +258,7 @@ A folder store (`FolderProjectStore`) lives at a registered root: `.workspace/st
 
 **Reads never write.** `listAllProjects()`, `listStores()`, `locate()` and the other readers leave `stores-state/` byte-identical. The last-known project snapshot (the ID reservation source while a registered store is unavailable) is written only by `refreshSnapshot()`.
 
-**Own-write protocol (callers, e.g. the project manager rewiring):** `fp = registry.fingerprintOf(storeId)` before the write, perform the write, then `registry.refreshSnapshot(storeId, { fingerprintBefore: fp })`. The reviewed fingerprint advances to the new content only if it equalled `fp`, so a foreign change already pending review stays flagged (`contentChangedSinceReview`). Create and connect use `acknowledge()` instead.
+**Own-write protocol:** callers wrap a store write in `registry.runOwnWrite(storeId, action)`, which captures `fingerprintOf(storeId)`, runs the action, then calls `refreshSnapshot(storeId, { fingerprintBefore: fp })` (folder stores only; the default store just runs the action). `ProjectManager.withSnapshot()` and the template mutations (`create`, `update`, `remove`, `createFromCustomFile`) all go through it, so a user's own template edit does not set `contentChangedSinceReview`. If the action throws, the snapshot is not refreshed. The reviewed fingerprint advances to the new content only if it equalled `fp`, so a foreign change already pending review stays flagged (`contentChangedSinceReview`). Create and connect use `acknowledge()` instead.
 
 ### 11b-bis. Store Re-point Trust Flow (`editStore`)
 
@@ -382,8 +382,10 @@ Triggers: POST/PUT/DELETE /api/projects/:id/custom-files[/:fileId]
          └→ per workspace: guard chain → rm file → prune empty dirs up to the workspace root
   └→ workspaceArtifacts.regenerateProject(projectId)
        └→ per workspace: writeWorkspaceIndexFiles() (AGENTS.md "Custom Files" = ListInAgents rows)
-                         writeCustomFiles()            (mkdir -p, overwrite — in repo folders only files Paralizer created, chmod 755 for scripts)
+                         writeCustomFiles(…, builtinLookup)  (renders each file for this workspace, applies LineEnding, then mkdir -p, overwrite — in repo folders only files Paralizer created, chmod 755 for scripts)
 ```
+
+**Rendering (V9/V10):** rendering happens only here, per workspace, via `renderCustomFileForWorkspace()`; stored content is never rewritten, and files without a known command stay byte-identical. The executable bit derives from the rendered content. A file whose render fails (syntax issue, undefined variable, output over 256 KB) is skipped, its existing copy stays on disk (never deleted, so a working workspace is not broken), and it is reported in `failed`. `regenerateWorkspace()` returns these as `WorkspaceRegenerationResult.customFiles` and logs each to the error log; `regenerateProject()` returns one result per workspace.
 
 **Workspace-level files** (`POST/PUT/DELETE /api/projects/:id/workspaces/:wid/custom-files[/:fileId]`) follow the same chain scoped to one workspace: `projectManager.*WorkspaceCustomFile()` persists into `Workspaces[wid].CustomFiles`, a moved/renamed/deleted file's old copy is removed with `workspaceArtifacts.removeWorkspaceCustomFileCopy(projectId, wid, previous)`, then `regenerateWorkspace(projectId, wid)` writes the project files followed by the workspace's files (and lists `ListInAgents` rows of both in that workspace's `AGENTS.md`). In a folder store the content lives under `workspace-files/{WS}/{id}/{FileName}` next to `project.json`.
 

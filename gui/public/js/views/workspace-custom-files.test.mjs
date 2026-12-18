@@ -155,3 +155,24 @@ test('row menu "Save as template" sends project, workspace and file ids', async 
     assert.deepEqual(saved, [{ storeId: 'default', data: { projectId: 'proj-a', workspaceId: 'DEV', fileId: 'f9' } }]);
     assert.equal(document.querySelector('.modal-overlay'), null);
 });
+
+test('Preview renders for this workspace through the workspace preview endpoint', async () => {
+    stored = [];
+    api.workspaces.customFiles.previewWorkspaceCustomFile = async (pid, wid, data) => {
+        calls.push({ op: 'preview', pid, wid, data });
+        return { ok: true, content: 'rendered', executable: false, lineEnding: 'lf' };
+    };
+    const section = await mount();
+    [...section.querySelectorAll('button')].find((b) => b.textContent.includes('Add Custom File')).click();
+    const form = section.querySelector('form');
+    assert.equal(form.querySelector('select[name="previewWorkspace"]'), null, 'no workspace select at workspace level');
+    const fileName = form.querySelector('input[name="fileName"]');
+    fileName.value = 'a.txt'; fileName.dispatchEvent(new window.Event('input', { bubbles: true }));
+    [...form.querySelectorAll('button')].find((b) => b.textContent === 'Preview').click();
+    await tick();
+    const call = calls.find((c) => c.op === 'preview');
+    assert.equal(call.pid, 'proj-a');
+    assert.equal(call.wid, 'DEV');
+    assert.equal(call.data.fileName, 'a.txt');
+    assert.equal(form.querySelector('.custom-file-preview-region').getAttribute('aria-label'), 'Rendered preview for workspace DEV');
+});

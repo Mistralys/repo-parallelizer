@@ -46,6 +46,7 @@ import { isUnavailableStoreStatus } from '../models/store/store.types.js';
 import { isValidKebabCase } from '../utils/slug.js';
 import { STORE_AUDIT_SOURCE } from './store-orchestrator.js';
 import type { WorkspaceArtifactsOrchestrator } from './workspace-artifacts.js';
+import { renderFailureMessage } from './custom-files.js';
 
 /** `Source` of the warning entries written when a workspace regeneration fails. */
 export const STORE_REGENERATE_SOURCE = 'store-regenerate';
@@ -162,6 +163,12 @@ export interface StoreRegenerateProjectResult {
 
     /** Workspaces whose regeneration threw; `workspaceId` is `'*'` for a whole project. */
     failed: { workspaceId: string; error: string }[];
+
+    /**
+     * Custom files that could not be rendered, per workspace. Such a workspace
+     * still counts as refreshed. Always present; empty when nothing failed.
+     */
+    renderFailures: { workspaceId: string; path: string; message: string }[];
 }
 
 export interface StoreRegenerateResult {
@@ -599,7 +606,7 @@ export class StoreMaterializeOrchestrator {
 
         const projects: StoreRegenerateProjectResult[] = [];
         for (const entry of backend.list().entries) {
-            const result: StoreRegenerateProjectResult = { projectId: entry.Id, refreshed: [], failed: [] };
+            const result: StoreRegenerateProjectResult = { projectId: entry.Id, refreshed: [], failed: [], renderFailures: [] };
             projects.push(result);
 
             let workspaceIds: string[];
@@ -619,8 +626,15 @@ export class StoreMaterializeOrchestrator {
 
             for (const workspaceId of workspaceIds) {
                 try {
-                    this.workspaceArtifacts.regenerateWorkspace(entry.Id, workspaceId);
+                    const regenerated = this.workspaceArtifacts.regenerateWorkspace(entry.Id, workspaceId);
                     result.refreshed.push(workspaceId);
+                    for (const failure of regenerated.customFiles.failed) {
+                        result.renderFailures.push({
+                            workspaceId,
+                            path: failure.path,
+                            message: renderFailureMessage(failure),
+                        });
+                    }
                 } catch (error) {
                     result.failed.push({ workspaceId, error: errorMessage(error) });
                     this.logRegenerateFailure(storeId, entry.Id, workspaceId, error);

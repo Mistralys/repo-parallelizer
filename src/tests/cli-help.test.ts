@@ -55,6 +55,24 @@ test('`paralizer help` lists the templates command', () => {
     assert.match(result.stdout, /paralizer templates <subcommand>/);
 });
 
+test('`paralizer help` lists the variables command', () => {
+    const result = spawnSync(process.execPath, [ENTRY, 'help'], { encoding: 'utf8' });
+
+    assert.strictEqual(result.status, 0);
+    assert.match(result.stdout, /^\s+variables\s/m);
+    assert.match(result.stdout, /paralizer variables <subcommand>/);
+});
+
+test('variables builtins runs without a config file', () => {
+    const result = spawnSync(process.execPath, [ENTRY, 'variables', 'builtins'], {
+        encoding: 'utf8',
+        env: { ...process.env, PARALIZER_CONFIG_PATH: path.join(MISSING_CONFIG_DIR, 'missing', 'config.json') },
+    });
+
+    assert.strictEqual(result.status, 0);
+    assert.match(result.stdout, /\$WORKSPACE\.ID/);
+});
+
 test('`paralizer help` documents --workspace for custom-files add / update / delete', () => {
     const result = spawnSync(process.execPath, [ENTRY, 'help'], { encoding: 'utf8' });
 

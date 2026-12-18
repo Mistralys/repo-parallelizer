@@ -22,6 +22,11 @@ import {
     validateLabel,
     isExecutableFile,
     applyLineEndingPolicy,
+    applyLineEnding,
+    defaultLineEndingFor,
+    isLineEndingSetting,
+    LINE_ENDING_SETTINGS,
+    type LineEndingSetting,
     FILE_DEFINITION_MAX_CONTENT_BYTES,
     FILE_DEFINITION_MAX_LABEL_LENGTH,
     FILE_DEFINITION_MAX_DESCRIPTION_LENGTH,
@@ -31,7 +36,12 @@ export {
     normaliseDirectory,
     isExecutableFile,
     applyLineEndingPolicy,
+    applyLineEnding,
+    defaultLineEndingFor,
+    isLineEndingSetting,
+    LINE_ENDING_SETTINGS,
 };
+export type { LineEndingSetting };
 
 /** Maximum UTF-8 size of a custom file's content, in bytes. */
 export const CUSTOM_FILE_MAX_CONTENT_BYTES = FILE_DEFINITION_MAX_CONTENT_BYTES;
@@ -74,6 +84,9 @@ export interface CustomFile {
     /** Whether the file is listed in the generated workspace `AGENTS.md`. Default `false`. */
     ListInAgents: boolean;
 
+    /** Optional line-ending setting; absent means the default policy. */
+    LineEnding?: LineEndingSetting;
+
     /** ISO 8601 timestamp of the last change. */
     DateModified: string;
 }
@@ -86,11 +99,48 @@ export interface CustomFileInput {
     Description: string;
     Content: string;
     ListInAgents: boolean;
+    /** Optional line-ending setting; absent means the default policy. */
+    LineEnding?: LineEndingSetting;
 }
 
 /** Builds the workspace-relative path (`dir/name`) of a custom file. */
 export function customFileRelativePath(file: Pick<CustomFile, 'Directory' | 'FileName'>): string {
     return joinRelativePath(file.Directory, file.FileName);
+}
+
+/**
+ * Validates and normalises the location of a custom file: the file name
+ * (non-empty, no separators, a safe path segment) and the directory (relative,
+ * no drive letter, safe segments). Does not check reserved names or
+ * collisions, so a preview can reuse it.
+ *
+ * @throws {Error} With a user-presentable message on the first violation.
+ */
+export function validateFileLocation(
+    fileNameInput: string,
+    directoryInput: string,
+): { fileName: string; directory: string } {
+    const fileName = fileNameInput.trim();
+    const rawDirectory = directoryInput.trim().replace(/\\/g, '/');
+
+    if (fileName === '') throw new Error('File name is required.');
+    if (/[\\/]/.test(fileName)) {
+        throw new Error('File name must not contain path separators — use the directory field for the location.');
+    }
+    const nameProblem = checkPathSegment(fileName, 'File name');
+    if (nameProblem) throw new Error(nameProblem);
+
+    if (rawDirectory.startsWith('/') || /^[a-zA-Z]:/.test(rawDirectory)) {
+        throw new Error('Directory must be relative to the workspace root (no leading "/" or drive letter).');
+    }
+    const directory = normaliseDirectory(rawDirectory);
+    if (directory !== '') {
+        for (const segment of directory.split('/')) {
+            const problem = checkPathSegment(segment, 'Directory');
+            if (problem) throw new Error(problem);
+        }
+    }
+    return { fileName, directory };
 }
 
 /**
@@ -114,26 +164,7 @@ export function validateCustomFileInput(
 ): CustomFileInput {
     const label = validateLabel(input.Label, CUSTOM_FILE_MAX_LABEL_LENGTH);
     const description = validateDescription(input.Description, CUSTOM_FILE_MAX_DESCRIPTION_LENGTH);
-    const fileName = input.FileName.trim();
-    const rawDirectory = input.Directory.trim().replace(/\\/g, '/');
-
-    if (fileName === '') throw new Error('File name is required.');
-    if (/[\\/]/.test(fileName)) {
-        throw new Error('File name must not contain path separators — use the directory field for the location.');
-    }
-    const nameProblem = checkPathSegment(fileName, 'File name');
-    if (nameProblem) throw new Error(nameProblem);
-
-    if (rawDirectory.startsWith('/') || /^[a-zA-Z]:/.test(rawDirectory)) {
-        throw new Error('Directory must be relative to the workspace root (no leading "/" or drive letter).');
-    }
-    const directory = normaliseDirectory(rawDirectory);
-    if (directory !== '') {
-        for (const segment of directory.split('/')) {
-            const problem = checkPathSegment(segment, 'Directory');
-            if (problem) throw new Error(problem);
-        }
-    }
+    const { fileName, directory } = validateFileLocation(input.FileName, input.Directory);
 
     const relPath = customFileRelativePath({ Directory: directory, FileName: fileName });
     const lowerPath = relPath.toLowerCase();
@@ -148,6 +179,10 @@ export function validateCustomFileInput(
 
     validateFileContent(input.Content, CUSTOM_FILE_MAX_CONTENT_BYTES);
 
+    if (input.LineEnding !== undefined && !isLineEndingSetting(input.LineEnding)) {
+        throw new Error('Line ending must be "lf" or "crlf".');
+    }
+
     return {
         Directory: directory,
         FileName: fileName,
@@ -155,5 +190,6 @@ export function validateCustomFileInput(
         Description: description,
         Content: input.Content,
         ListInAgents: input.ListInAgents === true,
+        ...(input.LineEnding !== undefined ? { LineEnding: input.LineEnding } : {}),
     };
 }

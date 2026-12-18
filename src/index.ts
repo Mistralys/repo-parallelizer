@@ -16,6 +16,7 @@
  *   paralizer remotes <subcommand> → Inspect, re-point and switch repository remotes (non-interactive)
  *   paralizer storage <subcommand> → Manage project stores (non-interactive)
  *   paralizer templates <subcommand> → Manage and use file templates (non-interactive)
+ *   paralizer variables <subcommand> → Show the variables usable in custom file content (non-interactive)
  *   paralizer regenerate [<project-id>] → Re-render generated workspace files (non-interactive)
  *   paralizer help      → Print the full command documentation and exit with code 0
  *   paralizer <other>   → Print usage help and exit with code 1
@@ -64,6 +65,11 @@ import {
     createDefaultTemplatesDeps,
     runTemplatesCommand,
 } from './cli/templates.js';
+import {
+    VARIABLES_HELP,
+    createDefaultVariablesDeps,
+    runVariablesCommand,
+} from './cli/variables.js';
 import {
     REGENERATE_HELP,
     createDefaultRegenerateDeps,
@@ -150,6 +156,15 @@ const command = process.argv[2] ?? 'menu';
                 help: TEMPLATES_HELP,
                 createDeps: createDefaultTemplatesDeps,
                 run: runTemplatesCommand,
+                emptyArgsShowsHelp: true,
+            });
+            break;
+
+        case 'variables':
+            await runCommandGroup({
+                help: VARIABLES_HELP,
+                createDeps: createDefaultVariablesDeps,
+                run: runVariablesCommand,
                 emptyArgsShowsHelp: true,
             });
             break;
@@ -287,6 +302,7 @@ function printFullHelp(): void {
     console.log(`\n${REMOTES_HELP}`);
     console.log(`\n${STORAGE_HELP}`);
     console.log(`\n${TEMPLATES_HELP}`);
+    console.log(`\n${VARIABLES_HELP}`);
     console.log(`\n${REGENERATE_HELP}`);
 }
 
@@ -307,6 +323,7 @@ Commands:
   remotes       Inspect, re-point and switch repository remotes (list, repoint, test, switch-credential)
   storage       Manage project stores (list, show, create, connect, edit, disconnect, materialize, ...)
   templates     Manage and use file templates (list, show, add, update, delete, save, use)
+  variables     Show the variables and commands usable in custom file content (builtins)
   regenerate    Re-render the generated workspace files of all or one project/workspace
   help    Show this help including the full command documentation
 

@@ -425,3 +425,97 @@ test('from-template: error mapping and shape validation', async () => {
     assert.equal((await call(s, 'POST', W_URL('proj-a', 'NOPE'), ref)).status, 404);
     assert.equal(s.pm.listCustomFiles('proj-a').length, 0);
 });
+
+// ---------------------------------------------------------------------------
+// lineEnding, coded errors, 409s, auto-executing gate, malformed JSON
+// ---------------------------------------------------------------------------
+
+test('lineEnding round-trips through create, update and get; absent stays default; invalid is 400', async () => {
+    const s = setup();
+    const created = await call(s, 'POST', '/api/stores/default/templates', body({ fileName: 'run.bat', lineEnding: 'lf' }));
+    assert.equal(created.status, 201);
+    assert.equal(created.json.LineEnding, 'lf');
+    const id = created.json.Id as string;
+    assert.equal((await call(s, 'GET', `/api/stores/default/templates/${id}`)).json.LineEnding, 'lf');
+    const updated = await call(s, 'PUT', `/api/stores/default/templates/${id}`, body({ fileName: 'run.bat', lineEnding: 'crlf' }));
+    assert.equal(updated.json.LineEnding, 'crlf');
+    assert.equal((await call(s, 'GET', '/api/stores/default/templates')).json[0].LineEnding, 'crlf');
+
+    assert.equal((await call(s, 'POST', '/api/stores/default/templates', body({ lineEnding: 'cr' }))).status, 400);
+    assert.equal((await call(s, 'PUT', `/api/stores/default/templates/${id}`, body({ lineEnding: 5 }))).status, 400);
+});
+
+test('a variable-usage failure answers 400 with code and issues for create and update', async () => {
+    const s = setup();
+    const bad = body({ content: '{showvar: $NOPE.THING}' });
+    const res = await call(s, 'POST', '/api/stores/default/templates', bad);
+    assert.equal(res.status, 400);
+    assert.equal(res.json.code, 'variable-usage');
+    assert.ok(Array.isArray(res.json.issues) && res.json.issues.length > 0);
+
+    const ok = await call(s, 'POST', '/api/stores/default/templates', body());
+    const upd = await call(s, 'PUT', `/api/stores/default/templates/${ok.json.Id}`, bad);
+    assert.equal(upd.status, 400);
+    assert.equal(upd.json.code, 'variable-usage');
+});
+
+test('from-custom-file: malformed JSON answers 400 and a missing file 404', async () => {
+    const s = setup();
+    const mock = mockResponse();
+    s.router.handle(mockRequest('POST', '/api/stores/default/templates/from-custom-file'), mock.res);
+    await flushAsync();
+    await flushAsync();
+    assert.equal(mock.statusCode, 400);
+    assert.match(JSON.parse(mock.body).error, /Invalid JSON/);
+    assert.equal((await call(s, 'POST', '/api/stores/default/templates/from-custom-file', { projectId: 'proj-a', fileId: 'nope' })).status, 404);
+});
+
+test('an unavailable store answers 409 on PUT, from-custom-file and the from-template routes', async () => {
+    const s = setupFromTemplate();
+    const tpl = s.templates.create('team', { Directory: '', FileName: 'T.md', Label: 'T', Description: '', Content: 't', ListInAgents: false });
+    const file = s.pm.addCustomFile('proj-a', { Directory: '', FileName: 'P.md', Label: 'P', Description: '', Content: 'p', ListInAgents: false });
+    fs.rmSync(s.root, { recursive: true, force: true });
+
+    assert.equal((await call(s, 'PUT', `/api/stores/team/templates/${tpl.Id}`, body())).status, 409);
+    assert.equal((await call(s, 'POST', '/api/stores/team/templates/from-custom-file', { projectId: 'proj-a', fileId: file.Id })).status, 409);
+    const ref = { templateStoreId: 'team', templateId: tpl.Id };
+    assert.equal((await call(s, 'POST', P_URL(), ref)).status, 409);
+    assert.equal((await call(s, 'POST', W_URL(), ref)).status, 409);
+    assert.equal(s.pm.listCustomFiles('proj-a').length, 1, 'nothing was copied');
+});
+
+test('from-template: an auto-executing path is gated with the risk code on a folder store', async () => {
+    const s = setupFromTemplate();
+    const t = s.templates.create('team', { Directory: '', FileName: 'plain.md', Label: 'P', Description: '', Content: 'x', ListInAgents: false });
+    const ref = { templateStoreId: 'team', templateId: t.Id, directory: '.vscode', fileName: 'tasks.json' };
+
+    for (const url of [P_URL(), W_URL()]) {
+        const refused = await call(s, 'POST', url, ref);
+        assert.equal(refused.status, 400);
+        assert.equal(refused.json.code, 'risk-acknowledgement-required');
+    }
+    assert.equal(s.pm.listCustomFiles('proj-a').length, 0);
+    const ok = await call(s, 'POST', P_URL(), { ...ref, acknowledgeRisk: true });
+    assert.equal(ok.status, 201);
+    assert.equal(ok.json.notices.autoExecuting, true);
+});
+
+test('from-template: a variable-usage failure answers 400 with code and issues', async () => {
+    const bad = {
+        Id: 'fake', Directory: '', FileName: 'f.md', Label: 'F', Description: '', Content: '{showvar: $NOPE.THING}', ListInAgents: false, DateModified: 'now',
+    };
+    const s = setupFromTemplate({
+        templates: () => ({
+            resolveForUse: () => ({
+                template: bad, directory: '', fileName: 'f.md',
+                crossStore: false, executable: false, autoExecuting: false, riskAcknowledgementRequired: false,
+            }),
+        }) as never,
+    });
+    for (const url of [P_URL(), W_URL()]) {
+        const res = await call(s, 'POST', url, { templateStoreId: 'default', templateId: 'x' });
+        assert.equal(res.status, 400);
+        assert.equal(res.json.code, 'variable-usage');
+        assert.ok(res.json.issues.length > 0);
+    }
+});

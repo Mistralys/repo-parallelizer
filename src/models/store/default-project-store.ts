@@ -17,6 +17,7 @@ import { isValidKebabCase } from '../../utils/slug.js';
 import { hasOwnKey } from '../../utils/own-property.js';
 import { NotFoundError } from '../../errors.js';
 import type { ProjectData, ProjectIndex } from '../project/project.types.js';
+import type { LineEndingSetting } from '../project/custom-file.js';
 import { validateFileTemplateInput, type FileTemplate } from '../template/file-template.js';
 import type { ProjectStoreBackend, ProjectStoreListResult } from './project-store-backend.js';
 import type { TemplateStoreListResult } from './template-store-backend.js';
@@ -295,6 +296,7 @@ export class DefaultProjectStore implements ProjectStoreBackend {
                     Description: (rec.Description ?? '') as string,
                     Content: rec.Content as string,
                     ListInAgents: (rec.ListInAgents ?? false) as boolean,
+                    ...(rec.LineEnding !== undefined ? { LineEnding: rec.LineEnding as LineEndingSetting } : {}),
                 });
                 seen.add(rec.Id);
                 templates.push({ Id: rec.Id, ...valid, DateModified: rec.DateModified });
@@ -325,6 +327,7 @@ export class DefaultProjectStore implements ProjectStoreBackend {
             Description: template.Description,
             Content: template.Content,
             ListInAgents: template.ListInAgents,
+            ...(template.LineEnding !== undefined ? { LineEnding: template.LineEnding } : {}),
         });
         const record: FileTemplate = { Id: template.Id, ...valid, DateModified: template.DateModified };
         const templates = this.loadTemplates().templates;

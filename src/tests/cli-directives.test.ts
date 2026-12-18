@@ -51,7 +51,7 @@ function makeHarness(options: { stdin?: string; failedWorkspaces?: boolean } = {
             },
             regenerateWorkspace: (id, ws) => {
                 calls.regenerate.push(`${id}/${ws}`);
-                real.regenerateWorkspace(id, ws);
+                return real.regenerateWorkspace(id, ws);
             },
         },
         readStdin: async () => options.stdin ?? '',

@@ -2857,6 +2857,22 @@ input.notes-display-input {
     overflow-x: auto;
 }
 
+.scroll-region--bounded {
+    max-height: 320px;
+    overflow: auto;
+}
+
+.custom-file-preview-region pre {
+    margin: 0;
+    padding: 0.5rem;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+}
+
+.custom-file-preview-region.preview-stale {
+    opacity: 0.6;
+}
+
 .scroll-region:focus-visible {
     outline: 2px solid var(--color-primary);
     outline-offset: 2px;
@@ -2921,5 +2937,18 @@ input.notes-display-input {
 
     .nav-links {
         flex-wrap: wrap;
+    }
+}
+
+/* File-definition editor: let the action row and selects wrap on narrow screens
+   (additive; no existing rule above is changed). */
+@media (max-width: 768px) {
+    .custom-file-form .form-actions {
+        flex-wrap: wrap;
+    }
+
+    .custom-file-form .form-select {
+        max-width: 100%;
+        width: 100%;
     }
 }

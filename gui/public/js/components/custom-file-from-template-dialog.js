@@ -14,7 +14,11 @@
  * dialog asks the (advisory, read-only) resolve route what the copy would
  * be and shows the answer. It contains no path classifier. Responses that
  * arrive out of order are ignored. The submit route re-resolves and stays the
- * only gate; its rejection is shown inline.
+ * only gate; its rejection is shown inline. The dialog decides on the error's
+ * machine-readable `code` (`risk-acknowledgement-required`, `variable-usage`),
+ * never on message text. A `variable-usage` rejection (the template content
+ * uses variable commands incorrectly) lists every issue persistently, keeps
+ * Create disabled and is cleared when another template is chosen.
  *
  * @module custom-file-from-template-dialog
  */
@@ -51,7 +55,7 @@ export const RESOLVE_DEBOUNCE_MS = 300;
  * @property {function(TemplateChoice, { directory?: string, fileName?: string }): Promise<ResolveResult>} resolve
  * @property {function(TemplateChoice): Promise<string>} loadContent - Template content for the preview.
  * @property {function({ templateStoreId: string, templateId: string, directory?: string, fileName?: string, acknowledgeRisk?: boolean }): Promise<Object>} submit
- *   Must reject with an `Error` (carrying `status` where known) whose message is shown inline.
+ *   Must reject with an `Error` (carrying `status`, `code` and `issues` where known) whose message is shown inline.
  * @property {number} [debounceMs] - Resolve debounce; defaults to {@link RESOLVE_DEBOUNCE_MS}.
  */
 
@@ -156,6 +160,13 @@ export function showCustomFileFromTemplateDialog({
         errorEl.hidden = true;
         form.appendChild(errorEl);
 
+        // Persistent explanation of a `variable-usage` rejection (separate from the transient error line).
+        const usageEl = document.createElement('div');
+        usageEl.className = 'template-variable-usage form-error';
+        usageEl.setAttribute('role', 'alert');
+        usageEl.hidden = true;
+        form.appendChild(usageEl);
+
         actions.append(cancelBtn);
         if (hasTemplates) actions.append(submitBtn);
         form.appendChild(actions);
@@ -177,6 +188,7 @@ export function showCustomFileFromTemplateDialog({
         let debounceTimer = null;
         let ackRequired = false;
         let conflict = false; // a 409: the store is unavailable
+        let variableUsage = false; // the template content uses variable commands incorrectly
         let busy = false;
         let destroyed = false;
 
@@ -193,6 +205,42 @@ export function showCustomFileFromTemplateDialog({
         function hideError() {
             errorEl.textContent = '';
             errorEl.hidden = true;
+        }
+
+        /**
+         * Shows the variable-usage explanation: one entry per issue with its line.
+         *
+         * @param {Error & { issues?: Array<{ message: string, line?: number, column?: number, variable?: string }> }} err
+         */
+        function showVariableUsage(err) {
+            variableUsage = true;
+            const heading = document.createElement('p');
+            heading.textContent = 'This template cannot be copied: its content uses variable commands incorrectly. Fix the template, or choose another one.';
+            const issues = Array.isArray(err && err.issues) ? err.issues : [];
+            const nodes = [heading];
+            if (issues.length > 0) {
+                const list = document.createElement('ul');
+                for (const issue of issues) {
+                    const li = document.createElement('li');
+                    const where = issue.line !== undefined ? `Line ${issue.line}: ` : '';
+                    const name = issue.variable ? ` (${issue.variable})` : '';
+                    li.textContent = `${where}${issue.message}${name}`;
+                    list.appendChild(li);
+                }
+                nodes.push(list);
+            } else if (err && err.message) {
+                const p = document.createElement('p');
+                p.textContent = err.message;
+                nodes.push(p);
+            }
+            usageEl.replaceChildren(...nodes);
+            usageEl.hidden = false;
+        }
+
+        function clearVariableUsage() {
+            variableUsage = false;
+            usageEl.replaceChildren();
+            usageEl.hidden = true;
         }
 
         function renderNotices(resolution) {
@@ -224,7 +272,7 @@ export function showCustomFileFromTemplateDialog({
             if (!hasTemplates) return;
             ackGroup.hidden = !ackRequired;
             const needsAck = ackRequired && !ackBox.checked;
-            submitBtn.disabled = busy || conflict || current() === null || needsAck;
+            submitBtn.disabled = busy || conflict || variableUsage || current() === null || needsAck;
             if (needsAck) submitBtn.setAttribute('aria-describedby', ackHint.id);
             else submitBtn.removeAttribute('aria-describedby');
         }
@@ -256,6 +304,10 @@ export function showCustomFileFromTemplateDialog({
                 if (err && err.status === 409) {
                     conflict = true;
                     showError(describeConflict(template, err));
+                } else if (err && err.code === 'variable-usage') {
+                    conflict = false;
+                    hideError();
+                    showVariableUsage(err);
                 } else {
                     conflict = false;
                     showError((err && err.message) || 'Could not check the template.');
@@ -304,6 +356,7 @@ export function showCustomFileFromTemplateDialog({
             ackRequired = false;
             conflict = false;
             hideError();
+            clearVariableUsage();
             syncControls();
             clearTimeout(debounceTimer);
             runResolve();
@@ -362,10 +415,12 @@ export function showCustomFileFromTemplateDialog({
                     if (err && err.status === 409) {
                         conflict = true;
                         showError(describeConflict(template, err));
+                    } else if (err && err.code === 'variable-usage') {
+                        showVariableUsage(err);
                     } else {
                         showError(message);
                         // The server demands a review the preview did not announce: reveal the checkbox.
-                        if (err && err.status === 400 && /acknowledg/i.test(message) && !ackRequired) {
+                        if (err && err.code === 'risk-acknowledgement-required' && !ackRequired) {
                             ackRequired = true;
                             ackBox.checked = false;
                         }

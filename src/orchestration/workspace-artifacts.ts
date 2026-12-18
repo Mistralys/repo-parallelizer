@@ -12,7 +12,8 @@ import {
     type WorkspaceIndexSiblingRow,
 } from './workspace-index.js';
 import { STABLE_WORKSPACE_ID } from '../models/workspace/workspace.types.js';
-import { writeCustomFiles, removeCustomFileCopy } from './custom-files.js';
+import { writeCustomFiles, removeCustomFileCopy, type CustomFilesResult } from './custom-files.js';
+import { builtinLookup } from '../models/variables/builtin-variables.js';
 import { customFileRelativePath, type CustomFile } from '../models/project/custom-file.js';
 import { repositoryFileRelativePath } from '../models/repository/repository-file.js';
 import { getToolVersion } from '../utils/version.js';
@@ -46,6 +47,12 @@ export interface RegenerateWorkspaceOverrides {
 /**
  * Outcome of {@link WorkspaceArtifactsOrchestrator.refreshProjectIndexes}.
  */
+/** Outcome of {@link WorkspaceArtifactsOrchestrator.regenerateWorkspace}. */
+export interface WorkspaceRegenerationResult {
+    /** What the custom-file pass wrote, skipped and failed to render. */
+    customFiles: CustomFilesResult;
+}
+
 export interface ProjectIndexRefreshResult {
     /** IDs of workspaces whose index files were processed without error. */
     refreshed: string[];
@@ -127,6 +134,22 @@ export class WorkspaceArtifactsOrchestrator {
                 Context: { RepositoryId: repositoryId },
                 Message: `Failed to sync repository info for "${repositoryId}": ` +
                     `${error instanceof Error ? error.message : String(error)}`,
+            });
+        }
+    }
+
+    /** Logs each custom file that failed to render; never throws. */
+    private logRenderFailures(projectId: string, workspaceId: string, result: CustomFilesResult): void {
+        for (const failure of result.failed) {
+            const detail = failure.issues
+                .map((issue) => issue.line === undefined ? issue.message : `${issue.message} (line ${issue.line})`)
+                .join(' ');
+            this.errorLogManager?.append({
+                Severity: 'error',
+                Source: 'custom-files',
+                Operation: 'render',
+                Context: { ProjectId: projectId, WorkspaceId: workspaceId, Path: failure.path },
+                Message: `Custom file "${failure.path}" was not written to workspace "${workspaceId}" of project "${projectId}": ${detail}`,
             });
         }
     }
@@ -276,7 +299,7 @@ export class WorkspaceArtifactsOrchestrator {
         projectId: string,
         workspaceId: string,
         overrides?: RegenerateWorkspaceOverrides,
-    ): void {
+    ): WorkspaceRegenerationResult {
         const project = this.projectManager.getById(projectId);
         if (!project) {
             throw new Error(
@@ -317,14 +340,16 @@ export class WorkspaceArtifactsOrchestrator {
 
         // Custom files share the same trigger and the same no-op-when-the-
         // workspace-folder-is-missing semantics as the index files.
-        writeCustomFiles(
+        const customFiles = writeCustomFiles(
             this.config.projectsFolder,
             projectId,
             workspaceId,
             // Workspace files go last, so they are written after the project's.
             [...(project.CustomFiles ?? []), ...(workspaceMeta.CustomFiles ?? [])],
             repositories.map((repo) => repo.Id),
+            builtinLookup({ projectsFolder: this.config.projectsFolder, projectId, workspaceId }),
         );
+        this.logRenderFailures(projectId, workspaceId, customFiles);
 
         // Repository info sync is a repository-level artefact — see the
         // class-level doc comment. A failure here is logged and never
@@ -332,6 +357,8 @@ export class WorkspaceArtifactsOrchestrator {
         for (const repo of repositories) {
             this.safeSync(repo.Id);
         }
+
+        return { customFiles };
     }
 
     /**
@@ -377,7 +404,7 @@ export class WorkspaceArtifactsOrchestrator {
      *
      * @throws {Error} If the project does not exist.
      */
-    regenerateProject(projectId: string): void {
+    regenerateProject(projectId: string): Record<string, WorkspaceRegenerationResult> {
         const project = this.projectManager.getById(projectId);
         if (!project) {
             throw new Error(
@@ -385,9 +412,11 @@ export class WorkspaceArtifactsOrchestrator {
             );
         }
 
+        const results: Record<string, WorkspaceRegenerationResult> = {};
         for (const workspaceId of Object.keys(project.Workspaces)) {
-            this.regenerateWorkspace(projectId, workspaceId);
+            results[workspaceId] = this.regenerateWorkspace(projectId, workspaceId);
         }
+        return results;
     }
 
     /**

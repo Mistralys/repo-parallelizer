@@ -416,3 +416,22 @@ test('a legacy "git" key on a registration is dropped from config.json on the ne
     assert.equal(entry.description, 'changed');
     assert.equal(Object.prototype.hasOwnProperty.call(entry, 'git'), false);
 });
+
+test('runOwnWrite returns the action result, advances the reviewed fingerprint for folder stores and is a plain call for the default store', () => {
+    const { registry, roots } = setup(['alpha-store']);
+    registry.acknowledge('alpha-store');
+    const changed = () => registry.listStores().find((st) => st.storeId === 'alpha-store')!.contentChangedSinceReview;
+
+    const result = registry.runOwnWrite('alpha-store', () => {
+        handWriteProject(roots['alpha-store'], 'proj-own', storeProjectJson('proj-own'));
+        return 42;
+    });
+    assert.equal(result, 42);
+    assert.equal(changed(), false);
+
+    handWriteProject(roots['alpha-store'], 'proj-foreign', storeProjectJson('proj-foreign'));
+    assert.equal(changed(), true);
+
+    assert.equal(registry.runOwnWrite('default', () => 'ok'), 'ok');
+    assert.throws(() => registry.runOwnWrite('nope', () => 1), NotFoundError);
+});

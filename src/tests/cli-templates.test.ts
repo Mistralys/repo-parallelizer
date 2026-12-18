@@ -236,3 +236,33 @@ test('save stores a project or workspace custom file as a template', async () =>
     assert.strictEqual(await h.run('save', 'demo', 'w.txt', '--workspace', 'STABLE'), EXIT_ERROR);
     assert.match(h.stderr(), /requires --store/);
 });
+
+test('use refuses an unknown workspace before reading the template', async () => {
+    const h = makeHarness();
+    assert.strictEqual(await h.run('use', 'Nonexistent-Template', 'demo', '--workspace', 'NOPE'), EXIT_ERROR);
+    assert.doesNotMatch(h.stderr(), /Nonexistent-Template/);
+});
+
+test('--line-ending is validated, stored on add/update and printed by list/show --json', async () => {
+    const h = makeHarness();
+    assert.strictEqual(await h.run('add', '--store', 'team', '--file-name', 'a.txt', '--label', 'A', '--content', 'x', '--line-ending', 'tab'), EXIT_ERROR);
+    assert.match(h.stderr(), /--line-ending must be one of/);
+    assert.strictEqual(await h.run('add', '--store', 'team', '--file-name', 'a.txt', '--label', 'A', '--content', 'x', '--line-ending', 'crlf'), EXIT_OK);
+    assert.strictEqual(h.tm.list().templates[0].LineEnding, 'crlf');
+    assert.strictEqual(await h.run('update', 'A', '--label', 'B'), EXIT_OK);
+    assert.strictEqual(h.tm.list().templates[0].LineEnding, 'crlf');
+    assert.strictEqual(await h.run('update', 'B', '--line-ending', 'lf'), EXIT_OK);
+    assert.strictEqual(h.tm.list().templates[0].LineEnding, 'lf');
+    await h.run('list');
+    assert.match(h.stdout(), /LineEnding: lf/);
+    await h.run('show', 'B', '--json');
+    assert.match(h.stdout(), /"LineEnding": "lf"/);
+    assert.match(TEMPLATES_HELP, /--line-ending <lf\|crlf>/);
+});
+
+test('a usage-check failure on add prints each issue with line and column', async () => {
+    const h = makeHarness();
+    const code = await h.run('add', '--store', 'team', '--file-name', 'a.txt', '--label', 'A', '--content', 'a\n{showvar: $NOPE}');
+    assert.strictEqual(code, EXIT_ERROR);
+    assert.match(h.stderr(), /line 2, column \d+/);
+});

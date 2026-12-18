@@ -285,6 +285,43 @@ test('regenerateStore: a failing workspace does not stop the others; a failing p
     assert.ok(s.errorLog.list({ source: 'store-regenerate' }).entries.length >= 2);
 });
 
+test('regenerateStore copies render failures, keeps the workspace refreshed and logs nothing for them', () => {
+    const s = setup();
+    s.repoManager.add({ url: 'https://example.com/org/api.git', id: 'api' });
+    ownerProject(s, 'alpha', [ref('api', 'https://example.com/org/api.git')]);
+    s.registry.refreshSnapshot('team');
+
+    const realRegenerate = s.artifacts.regenerateWorkspace.bind(s.artifacts);
+    s.artifacts.regenerateWorkspace = (projectId, workspaceId, overrides) => {
+        const result = realRegenerate(projectId, workspaceId, overrides);
+        if (workspaceId === 'DEV') {
+            result.customFiles.failed.push({
+                path: 'notes/a.md',
+                issues: [
+                    { kind: 'syntax', message: 'bad command' },
+                    { kind: 'undefined-variable', message: 'unknown $X', variable: 'X' },
+                ],
+            });
+        }
+        return result;
+    };
+
+    const result = s.orchestrator.regenerateStore('team');
+    const alpha = result.projects[0];
+    assert.deepEqual(alpha.refreshed.sort(), ['DEV', 'STABLE']);
+    assert.deepEqual(alpha.failed, []);
+    assert.deepEqual(alpha.renderFailures, [{ workspaceId: 'DEV', path: 'notes/a.md', message: 'bad command; unknown $X' }]);
+    assert.strictEqual(s.errorLog.list({ source: 'store-regenerate' }).entries.length, 0);
+});
+
+test('regenerateStore without render failures answers an empty renderFailures array', () => {
+    const s = setup();
+    s.repoManager.add({ url: 'https://example.com/org/api.git', id: 'api' });
+    ownerProject(s, 'alpha', [ref('api', 'https://example.com/org/api.git')]);
+    s.registry.refreshSnapshot('team');
+    assert.deepEqual(s.orchestrator.regenerateStore('team').projects[0].renderFailures, []);
+});
+
 test('regenerateStore of an empty store returns an empty result', () => {
     const s = setup();
     assert.deepEqual(s.orchestrator.regenerateStore('team'), { projects: [] });

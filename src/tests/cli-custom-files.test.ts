@@ -52,6 +52,7 @@ function makeHarness(stdin = ''): Harness {
     const deps: CustomFilesCliDeps = {
         projectManager,
         artifacts,
+        projectsFolder: config.projectsFolder,
         readStdin: async () => stdin,
         out: (t) => { out += t; },
         err: (t) => { err += t; },
@@ -191,7 +192,7 @@ test('a sync failure after a successful save exits with the dedicated code', asy
     h.deps.artifacts = {
         regenerateProject: () => { throw new Error('disk full'); },
         removeCustomFileCopies: () => undefined,
-        regenerateWorkspace: () => undefined,
+        regenerateWorkspace: () => ({ customFiles: { written: [], skipped: [], failed: [] } }),
         removeWorkspaceCustomFileCopy: () => undefined,
     };
     const code = await h.run('add', 'demo', '--file-name', 'a.txt', '--label', 'A', '--content', 'x');
@@ -490,4 +491,69 @@ test('help documents --workspace for add / update / delete', () => {
     assert.match(CUSTOM_FILES_HELP, /Options for add \/ update \/ delete:\n\s+--workspace <ID>/);
     assert.match(CUSTOM_FILES_HELP, /custom-files add my-project --workspace DEV/);
     assert.match(CUSTOM_FILES_HELP, /custom-files delete my-project marker\.txt --workspace DEV/);
+});
+
+test('--line-ending is validated, stored and printed by list/show --json', async () => {
+    const h = makeHarness();
+    assert.strictEqual(await h.run('add', 'demo', '--file-name', 'a.txt', '--label', 'A', '--content', 'x', '--line-ending', 'tab'), EXIT_ERROR);
+    assert.match(h.stderr(), /--line-ending must be one of/);
+    assert.strictEqual(await h.run('add', 'demo', '--file-name', 'a.txt', '--label', 'A', '--content', 'x', '--line-ending', 'crlf'), EXIT_OK);
+    assert.strictEqual(h.pm.listCustomFiles('demo')[0].LineEnding, 'crlf');
+    assert.strictEqual(await h.run('update', 'demo', 'a.txt', '--label', 'B'), EXIT_OK);
+    assert.strictEqual(h.pm.listCustomFiles('demo')[0].LineEnding, 'crlf');
+    assert.strictEqual(await h.run('update', 'demo', 'a.txt', '--line-ending', 'lf'), EXIT_OK);
+    assert.strictEqual(h.pm.listCustomFiles('demo')[0].LineEnding, 'lf');
+    await h.run('list', 'demo');
+    assert.match(h.stdout(), /LineEnding: lf/);
+    await h.run('show', 'demo', 'a.txt', '--json');
+    assert.match(h.stdout(), /"LineEnding": "lf"/);
+});
+
+test('preview renders variables for --for (default STABLE) and applies the line ending', async () => {
+    const h = makeHarness();
+    h.pm.addCustomFile('demo', {
+        Directory: '', FileName: 'p.txt', Label: 'P', Description: '',
+        Content: 'ws={showvar: $WORKSPACE.ID}\nnext', ListInAgents: false, LineEnding: 'crlf',
+    });
+    assert.strictEqual(await h.run('preview', 'demo', 'p.txt'), EXIT_OK);
+    assert.strictEqual(h.stdout(), 'ws=STABLE\r\nnext');
+    assert.strictEqual(await h.run('preview', 'demo', 'p.txt', '--for', 'GHOST'), EXIT_ERROR);
+    assert.strictEqual(await h.run('preview', 'demo', 'p.txt', '--for', 'STABLE', '--workspace', 'STABLE'), EXIT_ERROR);
+});
+
+test('preview prints issues to stderr with a non-zero exit and writes nothing to stdout', async () => {
+    const h = makeHarness();
+    const file = h.pm.addCustomFile('demo', { Directory: '', FileName: 'p.txt', Label: 'P', Description: '', Content: 'ok', ListInAgents: false });
+    // Bypass save validation: a stored file whose content uses an undefined variable.
+    const bad = { ...file, Content: 'x\n  {showvar: $NOPE}' };
+    const failing: CustomFilesCliDeps = {
+        ...h.deps,
+        projectManager: Object.create(h.deps.projectManager, { listCustomFiles: { value: () => [bad] } }) as CustomFilesCliDeps['projectManager'],
+    };
+    const code = await runCustomFilesCommand(['preview', 'demo', 'p.txt'], failing);
+    assert.strictEqual(code, EXIT_ERROR);
+    assert.match(h.stderr(), /line 2, column/);
+    assert.strictEqual(h.stdout(), '');
+});
+
+test('a usage-check failure on add prints each issue with line and column', async () => {
+    const h = makeHarness();
+    const code = await h.run('add', 'demo', '--file-name', 'a.txt', '--label', 'A', '--content', 'a\n{showvar: $NOPE}');
+    assert.strictEqual(code, EXIT_ERROR);
+    assert.match(h.stderr(), /line 2, column \d+/);
+    assert.strictEqual(h.pm.listCustomFiles('demo').length, 0);
+});
+
+test('workspace-scoped mutations report the workspace as in sync', async () => {
+    const h = makeHarness();
+    await h.run('add', 'demo', '--workspace', 'STABLE', '--file-name', 'w.txt', '--label', 'W', '--content', 'x');
+    assert.match(h.stdout(), /The workspace is in sync\./);
+    await h.run('add', 'demo', '--file-name', 'p.txt', '--label', 'P', '--content', 'x');
+    assert.match(h.stdout(), /All workspaces are in sync\./);
+});
+
+test('help lists --line-ending and the preview subcommand', () => {
+    assert.match(CUSTOM_FILES_HELP, /--line-ending <lf\|crlf>/);
+    assert.match(CUSTOM_FILES_HELP, /preview <project-id> <file>/);
+    assert.match(CUSTOM_FILES_HELP, /--for <WS>/);
 });

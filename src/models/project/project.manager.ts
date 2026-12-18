@@ -20,7 +20,9 @@ import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { validateDirectiveInput, type AgentDirective, type AgentDirectiveInput, type DirectiveScope } from './directive.js';
 import { validateRepositoryRole } from './repository-role.js';
-import { validateCustomFileInput, type CustomFile, type CustomFileInput } from './custom-file.js';
+import { validateCustomFileInput, defaultLineEndingFor, type CustomFile, type CustomFileInput } from './custom-file.js';
+import { assertVariableUsage } from '../variables/variable-usage.js';
+import { isBuiltinVariableName } from '../variables/builtin-variables.js';
 import type { FileTemplate } from '../template/file-template.js';
 
 const SCHEMA_VERSION = 1;
@@ -133,15 +135,9 @@ export class ProjectManager {
         this.withSnapshot(backend, () => backend.write(data));
     }
 
-    /** Runs a write on a backend; for a folder store the last-known snapshot is refreshed afterwards. */
+    /** Runs a write on a backend under the registry's own-write protocol (folder stores refresh their snapshot). */
     private withSnapshot(backend: ProjectStoreBackend, action: () => void): void {
-        if (backend.kind !== 'folder') {
-            action();
-            return;
-        }
-        const fingerprintBefore = this.registry.fingerprintOf(backend.storeId);
-        action();
-        this.registry.refreshSnapshot(backend.storeId, fingerprintBefore !== undefined ? { fingerprintBefore } : {});
+        this.registry.runOwnWrite(backend.storeId, action);
     }
 
     /**
@@ -585,6 +581,15 @@ export class ProjectManager {
      * @throws {Error} If validation fails (message is user-presentable).
      */
     addCustomFile(projectId: string, input: CustomFileInput): CustomFile {
+        return this.addCustomFileWith(projectId, input, true);
+    }
+
+    /**
+     * Shared body of `addCustomFile`. `applyLineEndingDefault` fills an
+     * omitted `LineEnding` from the file name; transfers and template copies
+     * pass `false` so the source value (or its absence) is carried unchanged.
+     */
+    private addCustomFileWith(projectId: string, input: CustomFileInput, applyLineEndingDefault: boolean): CustomFile {
         const project = this.loadProject(projectId);
         if (!project) {
             throw new NotFoundError(`Cannot add custom file: project with ID "${projectId}" does not exist.`);
@@ -592,8 +597,14 @@ export class ProjectManager {
 
         const files = project.CustomFiles ?? [];
         const valid = validateCustomFileInput(input, [...files, ...this.allWorkspaceFiles(project)]);
+        assertVariableUsage(valid.Content, isBuiltinVariableName);
         const now = this.now();
-        const file: CustomFile = { Id: randomUUID(), ...valid, DateModified: now };
+        const file: CustomFile = {
+            Id: randomUUID(),
+            ...valid,
+            ...(applyLineEndingDefault && valid.LineEnding === undefined ? { LineEnding: defaultLineEndingFor(valid.FileName) } : {}),
+            DateModified: now,
+        };
 
         project.CustomFiles = [...files, file];
         project.DateModified = now;
@@ -629,9 +640,15 @@ export class ProjectManager {
             input,
             [...files.filter((f) => f.Id !== fileId), ...this.allWorkspaceFiles(project)],
         );
+        assertVariableUsage(valid.Content, isBuiltinVariableName);
         const now = this.now();
         const previous = files[idx];
-        const updated: CustomFile = { Id: fileId, ...valid, DateModified: now };
+        const updated: CustomFile = {
+            Id: fileId,
+            ...valid,
+            ...(valid.LineEnding === undefined && previous.LineEnding !== undefined ? { LineEnding: previous.LineEnding } : {}),
+            DateModified: now,
+        };
 
         project.CustomFiles = files.map((f, i) => (i === idx ? updated : f));
         project.DateModified = now;
@@ -711,11 +728,27 @@ export class ProjectManager {
      * @throws {Error} If validation fails (message is user-presentable).
      */
     addWorkspaceCustomFile(projectId: string, workspaceId: string, input: CustomFileInput): CustomFile {
+        return this.addWorkspaceCustomFileWith(projectId, workspaceId, input, true);
+    }
+
+    /** Shared body of `addWorkspaceCustomFile`; see `addCustomFileWith`. */
+    private addWorkspaceCustomFileWith(
+        projectId: string,
+        workspaceId: string,
+        input: CustomFileInput,
+        applyLineEndingDefault: boolean,
+    ): CustomFile {
         const { project, workspace } = this.requireWorkspaceForFiles(projectId, workspaceId, 'add workspace custom file');
         const files = workspace.CustomFiles ?? [];
         const valid = validateCustomFileInput(input, [...files, ...(project.CustomFiles ?? [])]);
+        assertVariableUsage(valid.Content, isBuiltinVariableName);
         const now = this.now();
-        const file: CustomFile = { Id: randomUUID(), ...valid, DateModified: now };
+        const file: CustomFile = {
+            Id: randomUUID(),
+            ...valid,
+            ...(applyLineEndingDefault && valid.LineEnding === undefined ? { LineEnding: defaultLineEndingFor(valid.FileName) } : {}),
+            DateModified: now,
+        };
 
         workspace.CustomFiles = [...files, file];
         workspace.DateModified = now;
@@ -749,9 +782,15 @@ export class ProjectManager {
             input,
             [...files.filter((f) => f.Id !== fileId), ...(project.CustomFiles ?? [])],
         );
+        assertVariableUsage(valid.Content, isBuiltinVariableName);
         const now = this.now();
         const previous = files[idx];
-        const updated: CustomFile = { Id: fileId, ...valid, DateModified: now };
+        const updated: CustomFile = {
+            Id: fileId,
+            ...valid,
+            ...(valid.LineEnding === undefined && previous.LineEnding !== undefined ? { LineEnding: previous.LineEnding } : {}),
+            DateModified: now,
+        };
 
         workspace.CustomFiles = files.map((f, i) => (i === idx ? updated : f));
         workspace.DateModified = now;
@@ -838,8 +877,9 @@ export class ProjectManager {
             Description: original.Description,
             Content: original.Content,
             ListInAgents: original.ListInAgents,
+            ...(original.LineEnding !== undefined ? { LineEnding: original.LineEnding } : {}),
         };
-        const created = this.addFileTo(target, input);
+        const created = this.addFileTo(target, input, false);
         if (mode === 'copy') return { created };
 
         const removed = this.removeFileFrom(source, fileId);
@@ -874,7 +914,8 @@ export class ProjectManager {
             Description: template.Description,
             Content: template.Content,
             ListInAgents: template.ListInAgents,
-        });
+            ...(template.LineEnding !== undefined ? { LineEnding: template.LineEnding } : {}),
+        }, false);
     }
 
     /** Custom files of an owner (project or workspace level). */
@@ -884,11 +925,14 @@ export class ProjectManager {
             : this.listWorkspaceCustomFiles(owner.projectId, owner.workspaceId);
     }
 
-    /** Adds a custom file to an owner; validation, collisions and limits are those of the add methods. */
-    private addFileTo(owner: CustomFileOwner, input: CustomFileInput): CustomFile {
+    /**
+     * Adds a custom file to an owner; validation, collisions and limits are
+     * those of the add methods. Copies never get the line-ending default.
+     */
+    private addFileTo(owner: CustomFileOwner, input: CustomFileInput, applyLineEndingDefault: boolean): CustomFile {
         return owner.kind === 'project'
-            ? this.addCustomFile(owner.projectId, input)
-            : this.addWorkspaceCustomFile(owner.projectId, owner.workspaceId, input);
+            ? this.addCustomFileWith(owner.projectId, input, applyLineEndingDefault)
+            : this.addWorkspaceCustomFileWith(owner.projectId, owner.workspaceId, input, applyLineEndingDefault);
     }
 
     /** Removes a custom file from an owner and returns the removed definition. */

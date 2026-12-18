@@ -667,3 +667,54 @@ test('regenerateForRepository skips a project of an unavailable store without fa
     const flakyOrchestrator = new WorkspaceArtifactsOrchestrator(fx.config, flaky, fx.repoManager);
     assert.doesNotThrow(() => flakyOrchestrator.regenerateForRepository('test-repo'));
 });
+
+// ---------------------------------------------------------------------------
+// Custom-file rendering: results and error log
+// ---------------------------------------------------------------------------
+
+function renderFixture() {
+    const base = makeTempDir();
+    const config = makeTestConfig(base);
+    initializeStorage(config);
+    const repoManager = new RepositoryManager(config);
+    const projectManager = new ProjectManager(config, repoManager);
+    const workspaceManager = new WorkspaceManager(projectManager);
+    const errorLogManager = new ErrorLogManager(config);
+    repoManager.add({ url: 'https://example.com/org/test-repo.git', id: 'test-repo', name: 'Test Repo' });
+    projectManager.create('Test Project', ['test-repo'], 'A project.', 'test-project');
+    workspaceManager.create('test-project', 'DEV', 'Development');
+    const orchestrator = new WorkspaceArtifactsOrchestrator(config, projectManager, repoManager, undefined, errorLogManager);
+    for (const id of [STABLE_WORKSPACE_ID, 'DEV']) fs.mkdirSync(wsFolder(config, 'test-project', id), { recursive: true });
+    return { config, projectManager, orchestrator, errorLogManager };
+}
+
+test('regenerateWorkspace renders built-ins per workspace, logs a failed file and returns it', () => {
+    const { config, projectManager, orchestrator, errorLogManager } = renderFixture();
+    const base = { Directory: '', Description: '', ListInAgents: false };
+    projectManager.addCustomFile('test-project', { ...base, FileName: 'id.txt', Label: 'Id', Content: 'ws={showvar: $WORKSPACE.ID}\n' });
+    const bad = projectManager.addCustomFile('test-project', { ...base, FileName: 'bad.txt', Label: 'Bad', Content: 'x\n' });
+    // Simulate stored content that is no longer valid (the store parser does not validate commands).
+    const stored = projectManager.getById('test-project');
+    assert.ok(stored);
+    stored.CustomFiles = (stored.CustomFiles ?? []).map((f) => (f.Id === bad.Id ? { ...f, Content: '{showvar: $NOPE}' } : f));
+    (projectManager as unknown as { saveProject(p: unknown): void }).saveProject(stored);
+
+    const result = orchestrator.regenerateWorkspace('test-project', 'DEV');
+    assert.strictEqual(fs.readFileSync(path.join(wsFolder(config, 'test-project', 'DEV'), 'id.txt'), 'utf8'), 'ws=DEV\n');
+    assert.strictEqual(fs.existsSync(path.join(wsFolder(config, 'test-project', 'DEV'), 'bad.txt')), false);
+    assert.deepStrictEqual(result.customFiles.failed.map((f) => f.path), ['bad.txt']);
+
+    const { entries } = errorLogManager.list({ source: 'custom-files' });
+    assert.strictEqual(entries.length, 1);
+    assert.strictEqual(entries[0]?.Severity, 'error');
+    assert.strictEqual(entries[0]?.Operation, 'render');
+    assert.deepStrictEqual(entries[0]?.Context, { ProjectId: 'test-project', WorkspaceId: 'DEV', Path: 'bad.txt' });
+    assert.ok(entries[0]?.Message.includes('bad.txt') && entries[0]?.Message.includes('$NOPE'));
+});
+
+test('regenerateProject returns the per-workspace results', () => {
+    const { orchestrator } = renderFixture();
+    const results = orchestrator.regenerateProject('test-project');
+    assert.deepStrictEqual(Object.keys(results).sort(), ['DEV', STABLE_WORKSPACE_ID].sort());
+    assert.deepStrictEqual(results['DEV']?.customFiles.failed, []);
+});

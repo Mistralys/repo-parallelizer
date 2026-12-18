@@ -32,9 +32,10 @@ import {
 } from '../../config/config.constants.js';
 import { assertMaxLength } from '../../utils/description.js';
 import { hasOwnKey } from '../../utils/own-property.js';
+import { errorMessage, isRecord, ProblemCollector, readStringWithProblems } from './store-format-helpers.js';
 import { isValidKebabCase, isValidWorkspaceId } from '../../utils/slug.js';
 import { containsGeneratedMarker } from '../../utils/single-paragraph-text.js';
-import { validateCustomFileInput, customFileRelativePath, CUSTOM_FILE_MAX_CONTENT_BYTES, type CustomFile } from '../project/custom-file.js';
+import { validateCustomFileInput, customFileRelativePath, isLineEndingSetting, CUSTOM_FILE_MAX_CONTENT_BYTES, type CustomFile, type LineEndingSetting } from '../project/custom-file.js';
 import { validateDirectiveInput, type AgentDirective } from '../project/directive.js';
 import type { ProjectData, ProjectWorkspace } from '../project/project.types.js';
 import { validateRepositoryRole } from '../project/repository-role.js';
@@ -78,9 +79,6 @@ export const STORE_MAX_WORKSPACES = 200;
 
 /** Maximum number of projects read from one store (bounds `list()` and the store fingerprint). */
 export const STORE_MAX_PROJECTS = 1000;
-
-/** Maximum number of problems reported for one project (bounds the output of a hostile file). */
-const MAX_PROBLEMS = 50;
 
 /** Shape of a custom file ID used as a folder name. Existing IDs are UUIDs. */
 const CUSTOM_FILE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
@@ -156,7 +154,7 @@ export function workspaceFileContentPath(workspaceId: string, file: Pick<CustomF
 
 /** The persisted metadata record of a custom file (its content lives in a separate file). */
 function customFileRecord(file: CustomFile): Record<string, unknown> {
-    return {
+    const record: Record<string, unknown> = {
         Id: file.Id,
         Directory: file.Directory,
         FileName: file.FileName,
@@ -165,6 +163,8 @@ function customFileRecord(file: CustomFile): Record<string, unknown> {
         ListInAgents: file.ListInAgents,
         DateModified: file.DateModified,
     };
+    if (file.LineEnding !== undefined) record['LineEnding'] = file.LineEnding;
+    return record;
 }
 
 /**
@@ -255,56 +255,6 @@ function nonEmptyRoles(roles: Record<string, string> | undefined): Record<string
 // Parse
 // ---------------------------------------------------------------------------
 
-type RawRecord = Record<string, unknown>;
-
-function isRecord(value: unknown): value is RawRecord {
-    return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-/** Collects problems for one project; stops growing at {@link MAX_PROBLEMS}. */
-class ProblemCollector {
-    readonly problems: StoreProblem[] = [];
-
-    constructor(private readonly projectId: string) {}
-
-    add(message: string, code = 'invalid-project'): void {
-        if (this.problems.length >= MAX_PROBLEMS) return;
-        this.problems.push({ code, projectId: this.projectId, message });
-    }
-
-    get any(): boolean {
-        return this.problems.length > 0;
-    }
-}
-
-function errorMessage(error: unknown): string {
-    return error instanceof Error ? error.message : String(error);
-}
-
-/** Reads an own string field; adds a problem and returns undefined when it is not one. */
-function readString(
-    raw: RawRecord,
-    key: string,
-    where: string,
-    problems: ProblemCollector,
-    options: { required: boolean; nonEmpty?: boolean } = { required: true },
-): string | undefined {
-    if (!hasOwnKey(raw, key) || raw[key] === undefined) {
-        if (options.required) problems.add(`${where}: "${key}" is required.`);
-        return undefined;
-    }
-    const value = raw[key];
-    if (typeof value !== 'string') {
-        problems.add(`${where}: "${key}" must be a string.`);
-        return undefined;
-    }
-    if (options.nonEmpty === true && value.trim() === '') {
-        problems.add(`${where}: "${key}" must not be empty.`);
-        return undefined;
-    }
-    return value;
-}
-
 /** Adds a problem when free text rendered into generated files contains marker text. */
 function checkNoMarker(value: string | undefined, what: string, problems: ProblemCollector): void {
     if (value !== undefined && containsGeneratedMarker(value)) {
@@ -329,10 +279,10 @@ function parseReferences(raw: unknown, problems: ProblemCollector): RepositoryRe
             problems.add(`${where} must be an object.`);
             return;
         }
-        const id = readString(entry, 'Id', where, problems, { required: true, nonEmpty: true });
-        const name = readString(entry, 'Name', where, problems, { required: true, nonEmpty: true });
-        const description = readString(entry, 'Description', where, problems, { required: false });
-        const url = readString(entry, 'Url', where, problems, { required: false });
+        const id = readStringWithProblems(entry, 'Id', where, problems, { required: true, nonEmpty: true });
+        const name = readStringWithProblems(entry, 'Name', where, problems, { required: true, nonEmpty: true });
+        const description = readStringWithProblems(entry, 'Description', where, problems, { required: false });
+        const url = readStringWithProblems(entry, 'Url', where, problems, { required: false });
 
         if (id !== undefined) {
             if (!isValidKebabCase(id)) problems.add(`${where}: "Id" must be kebab-case.`);
@@ -377,9 +327,9 @@ function parseDirectives(raw: unknown, scope: string, problems: ProblemCollector
             problems.add(`${where} must be an object.`);
             return;
         }
-        const id = readString(entry, 'Id', where, problems, { required: true, nonEmpty: true });
-        const modified = readString(entry, 'DateModified', where, problems, { required: true });
-        const text = readString(entry, 'Text', where, problems, { required: true });
+        const id = readStringWithProblems(entry, 'Id', where, problems, { required: true, nonEmpty: true });
+        const modified = readStringWithProblems(entry, 'DateModified', where, problems, { required: true });
+        const text = readStringWithProblems(entry, 'Text', where, problems, { required: true });
         if (id !== undefined) {
             if (ids.has(id)) {
                 problems.add(`${where}: duplicate directive Id in this scope.`);
@@ -429,9 +379,9 @@ function parseWorkspaces(
             problems.add(`${where} must be an object.`);
             continue;
         }
-        const description = readString(entry, 'Description', where, problems, { required: false });
-        const created = readString(entry, 'DateCreated', where, problems, { required: true });
-        const modified = readString(entry, 'DateModified', where, problems, { required: true });
+        const description = readStringWithProblems(entry, 'Description', where, problems, { required: false });
+        const created = readStringWithProblems(entry, 'DateCreated', where, problems, { required: true });
+        const modified = readStringWithProblems(entry, 'DateModified', where, problems, { required: true });
         if (description !== undefined && description.length > MAX_WORKSPACE_DESCRIPTION_LENGTH) {
             problems.add(`${where}: "Description" is longer than ${MAX_WORKSPACE_DESCRIPTION_LENGTH} characters.`);
         }
@@ -502,12 +452,12 @@ function parseCustomFiles(
             problems.add(`${where} must be an object.`);
             return;
         }
-        const id = readString(entry, 'Id', where, problems, { required: true, nonEmpty: true });
-        const directory = readString(entry, 'Directory', where, problems, { required: true });
-        const fileName = readString(entry, 'FileName', where, problems, { required: true, nonEmpty: true });
-        const label = readString(entry, 'Label', where, problems, { required: true });
-        const description = readString(entry, 'Description', where, problems, { required: false });
-        const modified = readString(entry, 'DateModified', where, problems, { required: true });
+        const id = readStringWithProblems(entry, 'Id', where, problems, { required: true, nonEmpty: true });
+        const directory = readStringWithProblems(entry, 'Directory', where, problems, { required: true });
+        const fileName = readStringWithProblems(entry, 'FileName', where, problems, { required: true, nonEmpty: true });
+        const label = readStringWithProblems(entry, 'Label', where, problems, { required: true });
+        const description = readStringWithProblems(entry, 'Description', where, problems, { required: false });
+        const modified = readStringWithProblems(entry, 'DateModified', where, problems, { required: true });
         let listInAgents = false;
         if (hasOwnKey(entry, 'ListInAgents') && entry['ListInAgents'] !== undefined) {
             if (typeof entry['ListInAgents'] !== 'boolean') {
@@ -515,6 +465,14 @@ function parseCustomFiles(
                 return;
             }
             listInAgents = entry['ListInAgents'];
+        }
+        let lineEnding: LineEndingSetting | undefined;
+        if (hasOwnKey(entry, 'LineEnding') && entry['LineEnding'] !== undefined) {
+            if (!isLineEndingSetting(entry['LineEnding'])) {
+                problems.add(`${where}: "LineEnding" must be "lf" or "crlf".`);
+                return;
+            }
+            lineEnding = entry['LineEnding'];
         }
         if (
             id === undefined || directory === undefined || fileName === undefined ||
@@ -567,6 +525,7 @@ function parseCustomFiles(
                     Description: description ?? '',
                     Content: content,
                     ListInAgents: listInAgents,
+                    ...(lineEnding !== undefined ? { LineEnding: lineEnding } : {}),
                 },
                 accepted,
             );
@@ -584,6 +543,7 @@ function parseCustomFiles(
                 Description: validated.Description,
                 Content: validated.Content,
                 ListInAgents: validated.ListInAgents,
+                ...(validated.LineEnding !== undefined ? { LineEnding: validated.LineEnding } : {}),
                 DateModified: modified,
             });
         } catch (error) {
@@ -676,14 +636,14 @@ export function parseProject(source: StoreFileSource, projectId: string): ParseP
         return fail();
     }
 
-    const id = readString(raw, 'Id', 'Project', problems, { required: true, nonEmpty: true });
+    const id = readStringWithProblems(raw, 'Id', 'Project', problems, { required: true, nonEmpty: true });
     if (id !== undefined && id !== projectId) {
         problems.add(`The project Id "${id}" does not match its folder name "${projectId}".`);
     }
-    const name = readString(raw, 'Name', 'Project', problems, { required: true, nonEmpty: true });
-    const description = readString(raw, 'Description', 'Project', problems, { required: false });
-    const created = readString(raw, 'DateCreated', 'Project', problems, { required: true });
-    const modified = readString(raw, 'DateModified', 'Project', problems, { required: true });
+    const name = readStringWithProblems(raw, 'Name', 'Project', problems, { required: true, nonEmpty: true });
+    const description = readStringWithProblems(raw, 'Description', 'Project', problems, { required: false });
+    const created = readStringWithProblems(raw, 'DateCreated', 'Project', problems, { required: true });
+    const modified = readStringWithProblems(raw, 'DateModified', 'Project', problems, { required: true });
     if (name !== undefined && name.length > MAX_PROJECT_NAME_LENGTH) {
         problems.add(`Project: "Name" is longer than ${MAX_PROJECT_NAME_LENGTH} characters.`);
     }
@@ -758,6 +718,7 @@ function fingerprintFile(file: CustomFile): Record<string, unknown> {
         label: file.Label,
         description: file.Description,
         listInAgents: file.ListInAgents,
+        ...(file.LineEnding !== undefined ? { lineEnding: file.LineEnding } : {}),
         contentSha256: sha256(file.Content),
     };
 }

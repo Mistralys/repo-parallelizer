@@ -14,6 +14,7 @@
 import type { ProjectManager } from '../models/project/project.manager.js';
 import type { WorkspaceArtifactsOrchestrator } from '../orchestration/workspace-artifacts.js';
 import type { StoreMaterializeOrchestrator } from '../orchestration/store-materialize-orchestrator.js';
+import { renderFailureMessage } from '../orchestration/custom-files.js';
 import { createStoreServices } from './store-services.js';
 import {
     EXIT_OK,
@@ -64,8 +65,9 @@ Options:
   --store <store-id> Regenerate every project of this store (cannot be combined
                      with <project-id> or --workspace)
 
-Output: one line per workspace, "ok" or "failed: <message>".
-Exit codes: 0 all ok, 1 usage error or unknown project/workspace/store, 2 a workspace failed.
+Output: one line per workspace, "ok" or "failed: <message>", followed by one
+line per custom file whose variables could not be rendered ("render failed: <path>: <message>").
+Exit codes: 0 all ok, 1 usage error or unknown project/workspace/store, 2 a workspace failed or a custom file failed to render.
 
 Examples:
   paralizer regenerate
@@ -115,8 +117,12 @@ export async function runRegenerateCommand(args: string[], rawDeps: RegenerateCl
         let failed = 0;
         for (const { projectId: pid, workspaceId } of targets) {
             try {
-                deps.artifacts.regenerateWorkspace(pid, workspaceId);
+                const regenerated = deps.artifacts.regenerateWorkspace(pid, workspaceId);
                 deps.out(`${pid}/${workspaceId}: ok\n`);
+                for (const failure of regenerated.customFiles.failed) {
+                    failed++;
+                    deps.out(`${pid}/${workspaceId}: render failed: ${failure.path}: ${renderFailureMessage(failure)}\n`);
+                }
             } catch (err) {
                 failed++;
                 deps.out(`${pid}/${workspaceId}: failed: ${err instanceof Error ? err.message : String(err)}\n`);
@@ -169,6 +175,10 @@ function regenerateStore(storeId: string, deps: SafeDeps): number {
     for (const project of result.projects) {
         for (const workspaceId of project.refreshed) {
             deps.out(`${project.projectId}/${workspaceId}: ok\n`);
+            for (const failure of project.renderFailures.filter((f) => f.workspaceId === workspaceId)) {
+                failed++;
+                deps.out(`${project.projectId}/${workspaceId}: render failed: ${failure.path}: ${failure.message}\n`);
+            }
         }
         for (const failure of project.failed) {
             failed++;

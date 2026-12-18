@@ -12,6 +12,9 @@
  */
 import * as fs from 'node:fs';
 import { parseArgs } from 'node:util';
+import { isLineEndingSetting, LINE_ENDING_SETTINGS, type LineEndingSetting } from '../models/file-definition.js';
+import { VariableIssueError } from '../errors.js';
+import type { VariableIssue } from '../models/variables/variable-issue.js';
 
 // ---------------------------------------------------------------------------
 // Exit codes
@@ -78,7 +81,44 @@ export const FILE_FIELD_OPTIONS = {
     'content-file': { type: 'string' },
     stdin: { type: 'boolean' },
     content: { type: 'string' },
+    'line-ending': { type: 'string' },
 } as const;
+
+/**
+ * Reads and validates `--line-ending lf|crlf`.
+ *
+ * @returns The setting, or `undefined` when the flag was not given.
+ * @throws {UsageError} The value is not one of the allowed settings.
+ */
+export function readLineEnding(values: { 'line-ending'?: string }): LineEndingSetting | undefined {
+    const raw = values['line-ending'];
+    if (raw === undefined) return undefined;
+    if (!isLineEndingSetting(raw)) {
+        throw new UsageError(`--line-ending must be one of: ${LINE_ENDING_SETTINGS.join(', ')}.`);
+    }
+    return raw;
+}
+
+/** One printable line per variable issue, with its line and column when known. */
+export function formatVariableIssues(issues: readonly VariableIssue[]): string[] {
+    return issues.map((issue) => {
+        const where = issue.line === undefined
+            ? ''
+            : ` (line ${issue.line}${issue.column === undefined ? '' : `, column ${issue.column}`})`;
+        return `  - ${issue.message}${where}`;
+    });
+}
+
+/**
+ * Prints a thrown error to `err` as the commands do (`Error: <message>`); a
+ * {@link VariableIssueError} is followed by each of its issues with line and column.
+ */
+export function printCommandError(err: unknown, write: (text: string) => void): void {
+    write(`Error: ${err instanceof Error ? err.message : String(err)}\n`);
+    if (err instanceof VariableIssueError) {
+        for (const line of formatVariableIssues(err.issues)) write(`${line}\n`);
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Content source

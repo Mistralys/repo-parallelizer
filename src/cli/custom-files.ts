@@ -30,9 +30,15 @@ import {
     FILE_FIELD_OPTIONS,
     readContentSource,
     readFlagPair,
+    readLineEnding,
     resolveFileReference,
     readStdin,
+    formatVariableIssues,
+    printCommandError,
 } from './file-command-helpers.js';
+import { renderCustomFileForWorkspace } from '../orchestration/custom-file-rendering.js';
+import { builtinLookup } from '../models/variables/builtin-variables.js';
+import { STABLE_WORKSPACE_ID } from '../models/workspace/workspace.types.js';
 import { terminalSafeWriters, type SafeCliWriters } from './terminal-safe-io.js';
 
 // ---------------------------------------------------------------------------
@@ -57,6 +63,8 @@ export interface CustomFilesCliDeps {
         WorkspaceArtifactsOrchestrator,
         'regenerateProject' | 'removeCustomFileCopies' | 'regenerateWorkspace' | 'removeWorkspaceCustomFileCopy'
     >;
+    /** The absolute projects folder from the configuration (resolves `$WORKSPACE.PATH` and friends in `preview`). */
+    projectsFolder: string;
     /** Reads all of standard input as UTF-8 text. */
     readStdin: () => Promise<string>;
     /** Writes to standard output (no newline is appended). */
@@ -79,6 +87,7 @@ Usage:
 Subcommands:
   list   <project-id>           List the project's custom files
   show   <project-id> <file>    Print a file's content to stdout (--json: full definition)
+  preview <project-id> <file>   Print the file as it is written into a workspace (variables rendered)
   add    <project-id>           Create a custom file
   update <project-id> <file>    Change a custom file; only the given options are changed
   delete <project-id> <file>    Delete a custom file and its copies in all workspaces
@@ -99,6 +108,7 @@ Options for add / update:
   --content-file <path>     Read the content from a file ('-' reads standard input)
   --stdin                   Read the content from standard input
   --content <text>          Use the given text as content
+  --line-ending <lf|crlf>   Line endings of the written copies (default: by file type)
   (add requires exactly one content source; update changes the content only when one is given)
 
 Options for add / update / delete:
@@ -116,8 +126,14 @@ Options for copy / move:
    a different owner)
 
 Options for list / show:
-  --json                    Machine-readable output
+  --json                    Machine-readable output (includes LineEnding)
   --workspace <ID>          List/show the files of that workspace only (written into it only)
+
+Options for preview:
+  --workspace <ID>          The file is one of this workspace's own files; rendered for that workspace
+  --for <WS>                Workspace to render a project file for (default: STABLE)
+  (the rendered content goes to stdout; variable problems are listed on stderr, exit code 1;
+   nothing is written to disk)
 
 Notes:
   - Every change is validated and then synced to all workspaces of the project
@@ -126,6 +142,8 @@ Notes:
     command, never the copy inside a workspace.
   - Moving or renaming a file (update --directory / --file-name) removes the old copies.
   - copy / move validate the target like add; a move removes the source's copies and syncs both sides.
+  - Content may use variable commands such as {showvar: $WORKSPACE.ID}; they are rendered per
+    workspace when the copy is written. The stored content is never rewritten.
   - Content is UTF-8 text, max 256 KB. Shell scripts become executable automatically.
   - Exit codes: 0 success, 1 error (nothing changed), 2 saved but workspace sync failed.
   - On a terminal, control characters in the content are shown as escapes; redirected output is byte-exact.
@@ -137,6 +155,7 @@ Examples:
   paralizer custom-files add my-project --directory scripts --file-name build.sh \\
       --label "Build script" --list-in-agents --content-file ./build.sh
   paralizer custom-files delete my-project scripts/build.sh
+  paralizer custom-files preview my-project scripts/build.sh --for DEV
   paralizer custom-files add my-project --workspace DEV --file-name marker.txt \\
       --label "Marker" --content "dev only"
   paralizer custom-files update my-project marker.txt --workspace DEV --content "changed"
@@ -167,6 +186,8 @@ export async function runCustomFilesCommand(args: string[], rawDeps: CustomFiles
                 return handleList(rest, deps);
             case 'show':
                 return handleShow(rest, deps);
+            case 'preview':
+                return handlePreview(rest, deps);
             case 'add':
                 return await handleAdd(rest, deps);
             case 'update':
@@ -181,7 +202,7 @@ export async function runCustomFilesCommand(args: string[], rawDeps: CustomFiles
                 return EXIT_ERROR;
         }
     } catch (err) {
-        deps.err(`Error: ${err instanceof Error ? err.message : String(err)}\n`);
+        printCommandError(err, deps.err);
         return EXIT_ERROR;
     }
 }
@@ -193,10 +214,11 @@ export async function runCustomFilesCommand(args: string[], rawDeps: CustomFiles
  * @throws {Error} If the config cannot be loaded.
  */
 export function createDefaultCustomFilesDeps(): CustomFilesCliDeps {
-    const { projectManager, artifacts } = createCoreServices();
+    const { projectManager, artifacts, config } = createCoreServices();
     return {
         projectManager,
         artifacts,
+        projectsFolder: config.projectsFolder,
         readStdin,
         out: (text) => { process.stdout.write(text); },
         err: (text) => { process.stderr.write(text); },
@@ -224,6 +246,7 @@ function handleList(args: string[], deps: SafeDeps): number {
     for (const file of files) {
         const flags = file.ListInAgents ? ' [listed in AGENTS.md]' : '';
         deps.out(`${customFileRelativePath(file)}\n    id: ${file.Id}\n    label: ${file.Label}${flags}\n`);
+        if (file.LineEnding !== undefined) deps.out(`    LineEnding: ${file.LineEnding}\n`);
         if (file.Description !== '') deps.out(`    description: ${file.Description}\n`);
     }
     return EXIT_OK;
@@ -248,6 +271,38 @@ function handleShow(args: string[], deps: SafeDeps): number {
     return EXIT_OK;
 }
 
+/**
+ * `preview`: renders a stored file for one workspace exactly as the write path
+ * does (`renderCustomFileForWorkspace`) and prints the result; nothing is
+ * written to disk. A project file is rendered for `--for` (default `STABLE`);
+ * a workspace file (`--workspace`) is rendered for its own workspace.
+ */
+function handlePreview(args: string[], deps: SafeDeps): number {
+    const { values, positionals } = parseCommandArgs(args, { ...WORKSPACE_OPTION, for: { type: 'string' } });
+    requirePositionals(positionals, 2, 'preview <project-id> <file> [--workspace <ID>] [--for <WS>]', 'custom-files');
+    const projectId = positionals[0];
+    if (values.workspace !== undefined && values.for !== undefined) {
+        throw new UsageError('Use only one of --workspace (a workspace file, rendered for that workspace) and --for.');
+    }
+
+    const file = resolveCustomFile(listFiles(deps, projectId, values.workspace), positionals[1]);
+    const workspaceId = values.workspace ?? values.for?.trim() ?? STABLE_WORKSPACE_ID;
+    // Refuse an unknown workspace (listWorkspaceCustomFiles throws for it).
+    if (values.workspace === undefined) deps.projectManager.listWorkspaceCustomFiles(projectId, workspaceId);
+
+    const result = renderCustomFileForWorkspace(
+        file,
+        builtinLookup({ projectsFolder: deps.projectsFolder, projectId, workspaceId }),
+    );
+    if (!result.ok) {
+        deps.err(`Error: ${customFileRelativePath(file)} cannot be rendered for workspace ${workspaceId}:\n`);
+        for (const line of formatVariableIssues(result.issues)) deps.err(`${line}\n`);
+        return EXIT_ERROR;
+    }
+    deps.writeContent(result.content);
+    return EXIT_OK;
+}
+
 async function handleAdd(args: string[], deps: SafeDeps): Promise<number> {
     const { values, positionals } = parseCommandArgs(args, { ...FILE_FIELD_OPTIONS, ...WORKSPACE_OPTION });
     requirePositionals(
@@ -265,6 +320,7 @@ async function handleAdd(args: string[], deps: SafeDeps): Promise<number> {
         throw new UsageError('add requires a content source: --content-file <path>, --stdin or --content <text>.');
     }
     const listFlag = readFlagPair(values, 'list-in-agents');
+    const lineEnding = readLineEnding(values);
 
     const input: CustomFileInput = {
         Directory: values.directory ?? '',
@@ -273,6 +329,7 @@ async function handleAdd(args: string[], deps: SafeDeps): Promise<number> {
         Description: values.description ?? '',
         Content: content,
         ListInAgents: listFlag === true,
+        ...(lineEnding !== undefined ? { LineEnding: lineEnding } : {}),
     };
     const workspaceId = values.workspace;
     const created = workspaceId === undefined
@@ -280,7 +337,7 @@ async function handleAdd(args: string[], deps: SafeDeps): Promise<number> {
         : deps.projectManager.addWorkspaceCustomFile(projectId, workspaceId, input);
 
     const syncFailure = syncOwner(deps, projectId, workspaceId, undefined);
-    return report(deps, `Created ${describe(created)}.`, syncFailure);
+    return report(deps, `Created ${describe(created)}.`, syncFailure, workspaceId);
 }
 
 async function handleUpdate(args: string[], deps: SafeDeps): Promise<number> {
@@ -292,6 +349,7 @@ async function handleUpdate(args: string[], deps: SafeDeps): Promise<number> {
     const current = resolveCustomFile(listFiles(deps, projectId, workspaceId), positionals[1]);
     const content = await readContentSource(values, deps.readStdin);
     const listFlag = readFlagPair(values, 'list-in-agents');
+    const lineEnding = readLineEnding(values) ?? current.LineEnding;
 
     const input: CustomFileInput = {
         Directory: values.directory ?? current.Directory,
@@ -300,6 +358,7 @@ async function handleUpdate(args: string[], deps: SafeDeps): Promise<number> {
         Description: values.description ?? current.Description,
         Content: content ?? current.Content,
         ListInAgents: listFlag ?? current.ListInAgents,
+        ...(lineEnding !== undefined ? { LineEnding: lineEnding } : {}),
     };
 
     const { previous, updated } = workspaceId === undefined
@@ -308,7 +367,7 @@ async function handleUpdate(args: string[], deps: SafeDeps): Promise<number> {
     const moved = previous.Directory !== updated.Directory || previous.FileName !== updated.FileName;
 
     const syncFailure = syncOwner(deps, projectId, workspaceId, moved ? previous : undefined);
-    return report(deps, `Updated ${describe(updated)}.`, syncFailure);
+    return report(deps, `Updated ${describe(updated)}.`, syncFailure, workspaceId);
 }
 
 function handleDelete(args: string[], deps: SafeDeps): number {
@@ -323,7 +382,7 @@ function handleDelete(args: string[], deps: SafeDeps): number {
         : deps.projectManager.removeWorkspaceCustomFile(projectId, workspaceId, file.Id);
 
     const syncFailure = syncOwner(deps, projectId, workspaceId, removed);
-    return report(deps, `Deleted ${customFileRelativePath(removed)} (id: ${removed.Id}).`, syncFailure);
+    return report(deps, `Deleted ${customFileRelativePath(removed)} (id: ${removed.Id}).`, syncFailure, workspaceId);
 }
 
 /**
@@ -366,22 +425,9 @@ function handleTransfer(mode: 'copy' | 'move', args: string[], deps: SafeDeps): 
 
     const { created, removed } = deps.projectManager.transferCustomFile(source, file.Id, target, mode, overrides);
 
-    let syncFailure: string | undefined;
-    try {
-        if (workspaceId === undefined) {
-            if (removed) deps.artifacts.removeCustomFileCopies(projectId, removed);
-            deps.artifacts.regenerateProject(to);
-            if (to !== projectId) deps.artifacts.regenerateProject(projectId);
-        } else {
-            if (removed) deps.artifacts.removeWorkspaceCustomFileCopy(projectId, workspaceId, removed);
-            deps.artifacts.regenerateWorkspace(projectId, to);
-            if (to !== workspaceId) deps.artifacts.regenerateWorkspace(projectId, workspaceId);
-        }
-    } catch (err) {
-        syncFailure = err instanceof Error ? err.message : String(err);
-    }
+    const syncFailure = syncTransfer(deps, projectId, workspaceId, to, removed);
     const where = workspaceId === undefined ? `project ${to}` : `workspace ${to}`;
-    return report(deps, `${mode === 'move' ? 'Moved' : 'Copied'} ${customFileRelativePath(file)} to ${where} as ${describe(created)}.`, syncFailure);
+    return report(deps, `${mode === 'move' ? 'Moved' : 'Copied'} ${customFileRelativePath(file)} to ${where} as ${describe(created)}.`, syncFailure, workspaceId);
 }
 
 // ---------------------------------------------------------------------------
@@ -435,14 +481,42 @@ function syncOwner(
     }
 }
 
+/**
+ * Syncs after a copy/move: the target owner, and the source owner when it differs;
+ * `removed` (a move) has its copies purged from the source first.
+ */
+function syncTransfer(
+    deps: SafeDeps,
+    projectId: string,
+    workspaceId: string | undefined,
+    to: string,
+    removed: CustomFile | undefined,
+): string | undefined {
+    const source = syncOwner(deps, projectId, workspaceId, removed);
+    if (workspaceId === undefined) {
+        // The target is another project (or the same one, already synced above).
+        if (to === projectId) return source;
+        const target = syncProject(deps, to, undefined);
+        return source ?? target;
+    }
+    if (to === workspaceId) return source;
+    const target = syncOwner(deps, projectId, to, undefined);
+    return source ?? target;
+}
+
 function describe(file: CustomFile): string {
     const exec = isExecutableFile(file.FileName, file.Content) ? ', executable' : '';
     return `${customFileRelativePath(file)} (id: ${file.Id}${exec})`;
 }
 
-function report(deps: SafeDeps, message: string, syncFailure: string | undefined): number {
+function report(
+    deps: SafeDeps,
+    message: string,
+    syncFailure: string | undefined,
+    workspaceId: string | undefined,
+): number {
     if (syncFailure === undefined) {
-        deps.out(`${message} All workspaces are in sync.\n`);
+        deps.out(`${message} ${workspaceId === undefined ? 'All workspaces are in sync.' : 'The workspace is in sync.'}\n`);
         return EXIT_OK;
     }
     deps.out(`${message}\n`);

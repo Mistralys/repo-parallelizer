@@ -13,7 +13,10 @@
 import { randomUUID } from 'node:crypto';
 import { NotFoundError, StoreUnavailableError } from '../../errors.js';
 import type { CustomFile } from '../project/custom-file.js';
-import { validateCustomFileInput } from '../project/custom-file.js';
+import { joinRelativePath } from '../file-definition.js';
+import { validateCustomFileInput, defaultLineEndingFor } from '../project/custom-file.js';
+import { assertVariableUsage } from '../variables/variable-usage.js';
+import { isBuiltinVariableName } from '../variables/builtin-variables.js';
 import type { StoreRegistry } from '../store/store-registry.js';
 import type { TemplateStoreBackend } from '../store/template-store-backend.js';
 import { isUnavailableStoreStatus, type StoreSummary } from '../store/store.types.js';
@@ -28,7 +31,7 @@ import {
 import { assertTemplateUsable, type TemplateCopyRule } from './template-policy.js';
 
 /** The registry surface the manager needs (lets tests inject a fake). */
-export type TemplateManagerRegistry = Pick<StoreRegistry, 'listStores' | 'getBackend'>;
+export type TemplateManagerRegistry = Pick<StoreRegistry, 'listStores' | 'getBackend' | 'runOwnWrite'>;
 
 /** A template in the merged list, with the store it lives in and its risk flags. */
 export interface TemplateListEntry extends FileTemplate {
@@ -139,9 +142,19 @@ export class TemplateManager {
      * @throws {StoreReadOnlyError} If the store is not writable.
      */
     create(storeId: string, input: FileTemplateInput): FileTemplate {
+        return this.createWith(storeId, input, true);
+    }
+
+    /** Shared body of `create`; `applyLineEndingDefault` is off for copies of a custom file. */
+    private createWith(storeId: string, input: FileTemplateInput, applyLineEndingDefault: boolean): FileTemplate {
         const { backend, summary } = this.requireAvailableBackend(storeId);
-        const template = this.build(randomUUID(), validateFileTemplateInput(input));
-        backend.writeTemplate(template);
+        const valid = validateFileTemplateInput(input);
+        assertVariableUsage(valid.Content, isBuiltinVariableName);
+        const template = this.build(randomUUID(), {
+            ...valid,
+            ...(applyLineEndingDefault && valid.LineEnding === undefined ? { LineEnding: defaultLineEndingFor(valid.FileName) } : {}),
+        });
+        this.registry.runOwnWrite(storeId, () => backend.writeTemplate(template));
         this.notify(summary, 'create-template', template);
         return template;
     }
@@ -159,8 +172,14 @@ export class TemplateManager {
         if (backend.readTemplate(ref.templateId) === undefined) {
             throw new NotFoundError(`Template "${ref.templateId}" does not exist in store "${ref.storeId}".`);
         }
-        const template = this.build(ref.templateId, validateFileTemplateInput(input));
-        backend.writeTemplate(template);
+        const valid = validateFileTemplateInput(input);
+        assertVariableUsage(valid.Content, isBuiltinVariableName);
+        const stored = backend.readTemplate(ref.templateId);
+        const template = this.build(ref.templateId, {
+            ...valid,
+            ...(valid.LineEnding === undefined && stored?.LineEnding !== undefined ? { LineEnding: stored.LineEnding } : {}),
+        });
+        this.registry.runOwnWrite(ref.storeId, () => backend.writeTemplate(template));
         this.notify(summary, 'update-template', template);
         return template;
     }
@@ -175,7 +194,7 @@ export class TemplateManager {
     remove(ref: TemplateRef): FileTemplate {
         const removed = this.get(ref);
         const { backend, summary } = this.requireAvailableBackend(ref.storeId);
-        backend.removeTemplate(ref.templateId);
+        this.registry.runOwnWrite(ref.storeId, () => backend.removeTemplate(ref.templateId));
         this.notify(summary, 'delete-template', removed);
         return removed;
     }
@@ -190,14 +209,15 @@ export class TemplateManager {
      * @throws {StoreReadOnlyError} If the store is not writable.
      */
     createFromCustomFile(storeId: string, file: CustomFile): FileTemplate {
-        return this.create(storeId, {
+        return this.createWith(storeId, {
             Directory: file.Directory,
             FileName: file.FileName,
             Label: file.Label,
             Description: file.Description,
             Content: file.Content,
             ListInAgents: file.ListInAgents,
-        });
+            ...(file.LineEnding !== undefined ? { LineEnding: file.LineEnding } : {}),
+        }, false);
     }
 
     /**
@@ -234,7 +254,8 @@ export class TemplateManager {
             Content: template.Content,
             ListInAgents: template.ListInAgents,
         }, []);
-        const flags = classifyTemplateFile(joinPath(finalPath.Directory, finalPath.FileName), template.Content);
+        assertVariableUsage(finalPath.Content, isBuiltinVariableName);
+        const flags = classifyTemplateFile(joinRelativePath(finalPath.Directory, finalPath.FileName), template.Content);
         return {
             template,
             directory: finalPath.Directory,
@@ -249,7 +270,7 @@ export class TemplateManager {
 
     private entriesOf(backend: TemplateStoreBackend, summary: StoreSummary): TemplateListEntry[] {
         return backend.listTemplates().templates.map((template) => {
-            const flags = classifyTemplateFile(joinPath(template.Directory, template.FileName), template.Content);
+            const flags = classifyTemplateFile(joinRelativePath(template.Directory, template.FileName), template.Content);
             return {
                 ...template,
                 StoreId: summary.storeId,
@@ -289,8 +310,4 @@ export class TemplateManager {
         }
         return { backend, summary };
     }
-}
-
-function joinPath(directory: string, fileName: string): string {
-    return directory === '' ? fileName : `${directory}/${fileName}`;
 }

@@ -165,3 +165,35 @@ test('fingerprint is stable and sensitive to content and definition', () => {
     assert.notEqual(a, computeTemplateFingerprint(tpl({ ListInAgents: false })));
     assert.equal(a, computeTemplateFingerprint(tpl({ DateModified: '2030-01-01T00:00:00.000Z' })));
 });
+
+test('an invalid FileName is rejected before any content probe', () => {
+    const files = toFiles(serialiseTemplate(tpl()));
+    const def = JSON.parse(files['templates/tpl-1/template.json']);
+    def.FileName = '../evil.md';
+    files['templates/tpl-1/template.json'] = JSON.stringify(def);
+    const base = memorySource(files);
+    const probed: string[] = [];
+    const source: StoreFileSource = {
+        readText: (rel, max) => { probed.push(rel); return base.readText(rel, max); },
+        list: (rel) => { probed.push(rel); return base.list(rel); },
+        isRegularFile: (rel) => { probed.push(rel); return base.isRegularFile(rel); },
+    };
+    const result = parseTemplate(source, 'tpl-1');
+    assert.equal(result.ok, false);
+    assert.ok(!probed.some((p) => p.includes('/content')), `unexpected probe: ${probed.join(', ')}`);
+});
+
+test('LineEnding: written only when present, round-trips, affects the fingerprint, invalid is a problem', () => {
+    assert.ok(!serialiseTemplate(tpl()).some((f) => f.content.includes('LineEnding')));
+    const set = serialiseTemplate(tpl({ LineEnding: 'crlf' }));
+    const files = toFiles(set);
+    const result = parseTemplate(memorySource(files), 'tpl-1', { totalBytes: 0 });
+    assert.ok(result.ok);
+    assert.equal(result.template.LineEnding, 'crlf');
+    assert.notEqual(computeTemplateFingerprint(result.template), computeTemplateFingerprint(tpl()));
+
+    const defPath = 'templates/tpl-1/template.json';
+    files[defPath] = files[defPath].replace('"crlf"', '"bogus"');
+    const bad = parseTemplate(memorySource(files), 'tpl-1', { totalBytes: 0 });
+    assert.ok(!bad.ok);
+});

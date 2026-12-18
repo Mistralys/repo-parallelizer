@@ -1,11 +1,20 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import type { CustomFileInput } from '../models/project/custom-file.js';
+import {
+    CUSTOM_FILE_MAX_CONTENT_BYTES,
+    isLineEndingSetting,
+    validateFileLocation,
+    type CustomFileInput,
+    type LineEndingSetting,
+} from '../models/project/custom-file.js';
+import { validateFileContent } from '../models/file-definition.js';
+import type { TemplateUseRequest } from '../orchestration/template-use.js';
 import { sendError, readObjectBody } from './requestUtils.js';
 
 /**
  * Parses and type-checks a custom file request body (shared by the project
  * and the workspace custom-file routes). Request bodies are camelCase
- * (`directory`, `fileName`, `label`, `description`, `content`, `listInAgents`).
+ * (`directory`, `fileName`, `label`, `description`, `content`, `listInAgents`,
+ * `lineEnding`).
  *
  * Sends a 400 and returns `undefined` when the shape is wrong; content rules
  * (paths, size, collisions) are enforced later by `ProjectManager`.
@@ -34,6 +43,10 @@ export async function readCustomFileBody(
         sendError(res, 400, 'Field listInAgents must be a boolean.');
         return undefined;
     }
+    if (b['lineEnding'] !== undefined && !isLineEndingSetting(b['lineEnding'])) {
+        sendError(res, 400, 'Field lineEnding must be "lf" or "crlf".');
+        return undefined;
+    }
 
     return {
         Directory: (b['directory'] as string | undefined) ?? '',
@@ -42,7 +55,81 @@ export async function readCustomFileBody(
         Description: (b['description'] as string | undefined) ?? '',
         Content: b['content'] as string,
         ListInAgents: b['listInAgents'] === true,
+        ...(b['lineEnding'] !== undefined ? { LineEnding: b['lineEnding'] as LineEndingSetting } : {}),
     };
+}
+
+/** Parsed body of a custom-file preview request. */
+export interface CustomFilePreviewBody {
+    /** The workspace to render for; only read when `requireWorkspaceId` is set. */
+    workspaceId?: string;
+    /** Normalised workspace-relative directory (`''` for the root). */
+    directory: string;
+    fileName: string;
+    content: string;
+    lineEnding?: LineEndingSetting;
+}
+
+/**
+ * Parses and validates a preview request body: `{ content: string,
+ * fileName: string, directory?: string, lineEnding?: 'lf'|'crlf',
+ * workspaceId?: string }`. There is no label or description. The content and
+ * location follow the save rules (`validateFileContent`, `validateFileLocation`)
+ * but reserved-name and collision checks are skipped.
+ *
+ * Sends a 400 and returns `undefined` when the shape or a rule is violated.
+ *
+ * @param requireWorkspaceId Set on the project-level route, which has no workspace in its path.
+ */
+export async function readCustomFilePreviewBody(
+    req: IncomingMessage,
+    res: ServerResponse,
+    requireWorkspaceId = false,
+): Promise<CustomFilePreviewBody | undefined> {
+    const body = await readObjectBody(req, res);
+    if (body === undefined) return undefined;
+
+    const b = body as Record<string, unknown>;
+    for (const key of ['content', 'fileName'] as const) {
+        if (typeof b[key] !== 'string') {
+            sendError(res, 400, `Missing required field: ${key} (string).`);
+            return undefined;
+        }
+    }
+    if (b['directory'] !== undefined && typeof b['directory'] !== 'string') {
+        sendError(res, 400, 'Field directory must be a string.');
+        return undefined;
+    }
+    if (b['lineEnding'] !== undefined && !isLineEndingSetting(b['lineEnding'])) {
+        sendError(res, 400, 'Field lineEnding must be "lf" or "crlf".');
+        return undefined;
+    }
+    let workspaceId: string | undefined;
+    if (requireWorkspaceId) {
+        if (typeof b['workspaceId'] !== 'string' || b['workspaceId'].trim() === '') {
+            sendError(res, 400, 'Missing required field: workspaceId (string).');
+            return undefined;
+        }
+        workspaceId = b['workspaceId'].trim();
+    }
+
+    try {
+        validateFileContent(b['content'] as string, CUSTOM_FILE_MAX_CONTENT_BYTES);
+        const { fileName, directory } = validateFileLocation(
+            b['fileName'] as string,
+            (b['directory'] as string | undefined) ?? '',
+        );
+        return {
+            ...(workspaceId !== undefined ? { workspaceId } : {}),
+            directory,
+            fileName,
+            content: b['content'] as string,
+            ...(b['lineEnding'] !== undefined ? { lineEnding: b['lineEnding'] as LineEndingSetting } : {}),
+        };
+    } catch (err) {
+        sendError(res, 400, err instanceof Error ? err.message : 'Invalid preview request.');
+        return undefined;
+    }
 }
 
 /** Parsed body of a custom-file transfer request. */
@@ -173,16 +260,6 @@ export async function readTemplateFromCustomFileBody(
     };
 }
 
-/** Parsed body of a from-template request (project and workspace level). */
-export interface CustomFileFromTemplateBody {
-    templateStoreId: string;
-    templateId: string;
-    /** Optional replacements for the template's default path. */
-    overrides: { directory?: string; fileName?: string };
-    /** The caller confirms the risk of an executable or auto-executing template (decision D3). */
-    acknowledgeRisk: boolean;
-}
-
 /**
  * Parses and type-checks a from-template request body:
  * `{ templateStoreId: string, templateId: string, directory?: string,
@@ -195,7 +272,7 @@ export interface CustomFileFromTemplateBody {
 export async function readCustomFileFromTemplateBody(
     req: IncomingMessage,
     res: ServerResponse,
-): Promise<CustomFileFromTemplateBody | undefined> {
+): Promise<TemplateUseRequest | undefined> {
     const body = await readObjectBody(req, res);
     if (body === undefined) return undefined;
 

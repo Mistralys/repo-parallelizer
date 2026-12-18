@@ -19,8 +19,9 @@
  */
 import { createHash } from 'node:crypto';
 import { hasOwnKey } from '../../utils/own-property.js';
+import { errorMessage, isRecord, MAX_COLLECTED_PROBLEMS, readStringOrError } from './store-format-helpers.js';
 import { containsGeneratedMarker } from '../../utils/single-paragraph-text.js';
-import { CUSTOM_FILE_MAX_CONTENT_BYTES } from '../project/custom-file.js';
+import { CUSTOM_FILE_MAX_CONTENT_BYTES, isLineEndingSetting, type LineEndingSetting } from '../project/custom-file.js';
 import { validateFileTemplateInput, type FileTemplate } from '../template/file-template.js';
 import {
     STORE_MAX_TOTAL_CONTENT_BYTES,
@@ -46,7 +47,7 @@ export const STORE_TEMPLATE_FILE_MAX_BYTES = 64 * 1024;
 export const STORE_TEMPLATE_SCHEMA_VERSION = 1;
 
 /** Maximum number of problems reported for one store read (bounds a hostile store). */
-const MAX_PROBLEMS = 50;
+const MAX_PROBLEMS = MAX_COLLECTED_PROBLEMS;
 
 /** Subfolder of a template folder that holds the raw content. */
 const CONTENT_DIR = 'content';
@@ -113,6 +114,7 @@ export function serialiseTemplate(template: FileTemplate): StoreFileSet {
         Description: template.Description,
         Content: template.Content,
         ListInAgents: template.ListInAgents,
+        ...(template.LineEnding !== undefined ? { LineEnding: template.LineEnding } : {}),
     });
     if (validated.FileName !== template.FileName) {
         throw new Error('The template file name must not have leading or trailing whitespace.');
@@ -132,6 +134,7 @@ export function serialiseTemplate(template: FileTemplate): StoreFileSet {
         Label: validated.Label,
         Description: validated.Description,
         ListInAgents: validated.ListInAgents,
+        ...(validated.LineEnding !== undefined ? { LineEnding: validated.LineEnding } : {}),
         DateModified: template.DateModified,
     };
     return [content, { path: templateDefinitionPath(template.Id), content: `${JSON.stringify(definition, null, 2)}\n` }];
@@ -140,23 +143,6 @@ export function serialiseTemplate(template: FileTemplate): StoreFileSet {
 // ---------------------------------------------------------------------------
 // Parse
 // ---------------------------------------------------------------------------
-
-type RawRecord = Record<string, unknown>;
-
-function isRecord(value: unknown): value is RawRecord {
-    return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function errorMessage(error: unknown): string {
-    return error instanceof Error ? error.message : String(error);
-}
-
-function readString(raw: RawRecord, key: string, required: boolean): string | undefined | Error {
-    if (!hasOwnKey(raw, key) || raw[key] === undefined) {
-        return required ? new Error(`"${key}" is required.`) : undefined;
-    }
-    return typeof raw[key] === 'string' ? (raw[key] as string) : new Error(`"${key}" must be a string.`);
-}
 
 /**
  * Parses and validates one template. `source` is rooted at the store root.
@@ -201,7 +187,7 @@ export function parseTemplate(
         ['Id', true], ['Directory', true], ['FileName', true], ['Label', true],
         ['Description', false], ['DateModified', true],
     ] as const) {
-        const value = readString(raw, key, required);
+        const value = readStringOrError(raw, key, required);
         if (value instanceof Error) return fail(value.message);
         fields[key] = value;
     }
@@ -213,7 +199,28 @@ export function parseTemplate(
         if (typeof raw['ListInAgents'] !== 'boolean') return fail('"ListInAgents" must be a boolean.');
         listInAgents = raw['ListInAgents'];
     }
+    let lineEnding: LineEndingSetting | undefined;
+    if (hasOwnKey(raw, 'LineEnding') && raw['LineEnding'] !== undefined) {
+        if (!isLineEndingSetting(raw['LineEnding'])) return fail('"LineEnding" must be "lf" or "crlf".');
+        lineEnding = raw['LineEnding'];
+    }
     const fileName = fields['FileName'] as string;
+    // Validate the name before any filesystem probe (content is checked in full below).
+    try {
+        validateFileTemplateInput({
+            Directory: fields['Directory'] as string,
+            FileName: fileName,
+            Label: fields['Label'] as string,
+            Description: fields['Description'] ?? '',
+            Content: '',
+            ListInAgents: false,
+        });
+    } catch (error) {
+        return fail(errorMessage(error));
+    }
+    if (fileName.trim() !== fileName) {
+        return fail('"FileName" must not have leading or trailing whitespace.');
+    }
     const label = fields['Label'] as string;
     const description = fields['Description'] ?? '';
     if (containsGeneratedMarker(label) || containsGeneratedMarker(description)) {
@@ -245,6 +252,7 @@ export function parseTemplate(
             Description: description,
             Content: content,
             ListInAgents: listInAgents,
+            ...(lineEnding !== undefined ? { LineEnding: lineEnding } : {}),
         });
     } catch (error) {
         return fail(errorMessage(error));
@@ -264,6 +272,7 @@ export function parseTemplate(
             Description: validated.Description,
             Content: validated.Content,
             ListInAgents: validated.ListInAgents,
+            ...(validated.LineEnding !== undefined ? { LineEnding: validated.LineEnding } : {}),
             DateModified: fields['DateModified'] as string,
         },
     };
@@ -325,6 +334,7 @@ export function computeTemplateFingerprint(template: FileTemplate): string {
         label: template.Label,
         description: template.Description,
         listInAgents: template.ListInAgents,
+        ...(template.LineEnding !== undefined ? { lineEnding: template.LineEnding } : {}),
         contentSha256: sha256(template.Content),
     }));
 }

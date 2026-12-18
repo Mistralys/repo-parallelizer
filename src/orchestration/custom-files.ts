@@ -2,12 +2,13 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { guardedFileTarget, pruneEmptyParents } from '../utils/path-guard.js';
 import {
-    applyLineEndingPolicy,
     customFileRelativePath,
-    isExecutableFile,
     RESERVED_ROOT_FILE_NAMES,
     type CustomFile,
 } from '../models/project/custom-file.js';
+import type { VariableIssue } from '../models/variables/variable-issue.js';
+import type { VariableLookup } from '../models/variables/variable-renderer.js';
+import { renderCustomFileForWorkspace } from './custom-file-rendering.js';
 
 /**
  * Writes and removes a project's custom files inside a workspace folder.
@@ -63,6 +64,23 @@ function saveManaged(workspaceFolder: string, managed: ReadonlySet<string>): voi
 export interface CustomFilesResult {
     written: string[];
     skipped: string[];
+    /**
+     * Files whose variable commands could not be rendered. A failed file is not
+     * written and any existing on-disk copy is left as it is.
+     */
+    failed: CustomFileRenderFailure[];
+}
+
+/** A custom file that could not be rendered for a workspace. */
+export interface CustomFileRenderFailure {
+    /** Workspace-relative path of the file. */
+    path: string;
+    issues: VariableIssue[];
+}
+
+/** One-line description of a render failure: the issue messages joined with `; `. */
+export function renderFailureMessage(failure: CustomFileRenderFailure): string {
+    return failure.issues.map((issue) => issue.message).join('; ');
 }
 
 function workspaceFolderOf(projectsFolder: string, projectId: string, workspaceId: string): string {
@@ -95,6 +113,11 @@ function pathExists(target: string): boolean {
  * `written` nor `skipped`.
  * Files that collide with a generated root index file are skipped as a
  * defence-in-depth counterpart to the save-time validation.
+ *
+ * Each file is rendered for this workspace through `lookup` (variable
+ * commands, then line endings); the executable bit derives from the rendered
+ * content. A file that fails to render is reported in `failed` and never
+ * written, and its existing copy is kept.
  */
 export function writeCustomFiles(
     projectsFolder: string,
@@ -102,9 +125,10 @@ export function writeCustomFiles(
     workspaceId: string,
     files: readonly CustomFile[],
     repositoryIds: readonly string[],
+    lookup: VariableLookup,
 ): CustomFilesResult {
     const workspaceFolder = workspaceFolderOf(projectsFolder, projectId, workspaceId);
-    const result: CustomFilesResult = { written: [], skipped: [] };
+    const result: CustomFilesResult = { written: [], skipped: [], failed: [] };
 
     if (!fs.existsSync(workspaceFolder)) return result;
 
@@ -127,6 +151,12 @@ export function writeCustomFiles(
             continue;
         }
 
+        const rendered = renderCustomFileForWorkspace(file, lookup);
+        if (!rendered.ok) {
+            result.failed.push({ path: rel, issues: rendered.issues });
+            continue;
+        }
+
         const inRepository = isInRepositoryFolder(rel, repositoryIds);
         // Exclusive create unless the file is recorded as ours — never clobber a repository's file.
         const createOnly = inRepository && !managed.has(rel);
@@ -140,9 +170,9 @@ export function writeCustomFiles(
                 continue;
             }
             // 'wx' fails if the file appeared since the check above — never overwrite a repository's file.
-            fs.writeFileSync(target, applyLineEndingPolicy(file.FileName, file.Content), { encoding: 'utf8', flag: createOnly ? 'wx' : 'w' });
+            fs.writeFileSync(target, rendered.content, { encoding: 'utf8', flag: createOnly ? 'wx' : 'w' });
             if (process.platform !== 'win32') {
-                fs.chmodSync(target, isExecutableFile(file.FileName, file.Content) ? 0o755 : 0o644);
+                fs.chmodSync(target, rendered.executable ? 0o755 : 0o644);
             }
             if (createOnly) {
                 managed.add(rel);

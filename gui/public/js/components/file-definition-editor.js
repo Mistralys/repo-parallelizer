@@ -23,6 +23,7 @@
 
 import { showConfirm } from './confirm-dialog.js';
 import { createFormField, validateRequired } from './form-helpers.js';
+import { api } from '../api.js';
 
 // ---------------------------------------------------------------------------
 // buildFileDefinitionTable
@@ -294,12 +295,26 @@ function buildRowActionsMenu(file, items) {
  *   "will be written to" path preview from the raw, not-yet-validated directory and file name
  *   field values. Defaults to a plain `directory/fileName` join with no tidying. Pass the view's
  *   own path-formatting helper (e.g. `formatCustomFilePath`) to match its exact tidying rules.
- * @property {string} [newTitle] - Heading of the form when `file` is `null`. Defaults to
- *   `"New Custom File"`; the Templates view passes `"New Template"`.
+ * @property {string} [noun] - What the form edits, in lower case. Defaults to `'custom file'`; the
+ *   Templates view passes `'template'`. Drives the default new-file title (`"New Custom File"`),
+ *   the discard confirmation and the save/delete fallback messages.
+ * @property {string} [newTitle] - Heading of the form when `file` is `null`. Overrides the title
+ *   derived from `noun`.
+ * @property {function(Object): Promise<Object>} [previewContent] - When provided, a **Preview** button
+ *   renders the unsaved content on the server. Called with `{ fileName, content, directory, lineEnding[, workspaceId] }`;
+ *   resolves with the server's answer (`{ ok: true, content, executable, lineEnding }` or `{ ok: false, issues }`)
+ *   and rejects with an `Error` whose `message` is shown in the preview region.
+ * @property {string} [previewWorkspaceId] - The workspace the preview renders for when it is fixed
+ *   (workspace level); names the preview region. Ignored when `loadPreviewWorkspaces` is given.
+ * @property {function(): Promise<string[]>} [loadPreviewWorkspaces] - When provided together with
+ *   `previewContent`, renders a **Preview for workspace** select over the returned workspace IDs
+ *   (default `STABLE`, else the first) and sends the choice as `workspaceId`. An empty list disables Preview.
  * @property {function(Object): Promise<void>} onSave - Called with the save payload
- *   (`{ label, directory, fileName, description, content, listInAgents[, executable] }` —
- *   the `executable` key is present only when `showExecutable` is `true`). Must reject with
- *   an `Error` whose `message` is shown inline when the save is rejected by the server.
+ *   (`{ label, directory, fileName, description, content, listInAgents, lineEnding[, executable] }` —
+ *   `lineEnding` is always `'lf'` or `'crlf'`; the `executable` key is present only when
+ *   `showExecutable` is `true`). Must reject with an `Error` whose `message` is shown inline when
+ *   the save is rejected by the server; a rejection carrying `code: 'variable-usage'` and an
+ *   `issues` array is listed issue by issue, with line and column.
  * @property {function(Object): Promise<void>} [onDelete] - When provided, renders a Delete
  *   button in the form itself (in addition to any Delete action a table row may offer) and
  *   calls it with the file being edited. Omit it when the form should not offer a delete
@@ -320,7 +335,11 @@ export function buildFileDefinitionEditor({
     pathPrefixLabel = '',
     computeExecutableHint,
     formatPathPreview = defaultFormatPathPreview,
-    newTitle = 'New Custom File',
+    noun = 'custom file',
+    newTitle,
+    previewContent,
+    previewWorkspaceId,
+    loadPreviewWorkspaces,
     onSave,
     onDelete,
     onClose,
@@ -329,6 +348,7 @@ export function buildFileDefinitionEditor({
     const initial = file || {
         id: '', directory: '', fileName: '', label: '', description: '', content: '', listInAgents: false, executable: false,
     };
+    const storedLineEnding = isLineEnding(initial.lineEnding) ? initial.lineEnding : null;
 
     const form = document.createElement('form');
     form.className = 'custom-file-form card';
@@ -336,7 +356,7 @@ export function buildFileDefinitionEditor({
 
     const title = document.createElement('h4');
     title.className = 'form-section-title';
-    title.textContent = isEdit ? `Edit "${initial.label}"` : newTitle;
+    title.textContent = isEdit ? `Edit "${initial.label}"` : (newTitle ?? `New ${titleCase(noun)}`);
     form.appendChild(title);
 
     const labelField = createFormField('Label', 'text', 'label', {
@@ -359,6 +379,7 @@ export function buildFileDefinitionEditor({
     });
 
     [labelField, dirField, nameField, descField, contentField].forEach((f) => form.appendChild(f));
+    form.appendChild(buildVariablesHelp());
 
     const inp = (name) => form.querySelector(`[name="${name}"]`);
     const content = inp('content');
@@ -432,6 +453,72 @@ export function buildFileDefinitionEditor({
         form.appendChild(execGroup);
     }
 
+    // ---- Line endings ----
+    // Files with a stored setting show it and never follow the file name. New files and
+    // files without a stored setting follow `defaultLineEndingFor(fileName)` until touched.
+    const lineEndingField = createFormField('Line endings', 'select', 'lineEnding', {
+        value: storedLineEnding ?? defaultLineEndingFor(initial.fileName),
+        choices: [
+            { value: 'lf', label: 'Linux (LF)' },
+            { value: 'crlf', label: 'Windows (CRLF)' },
+        ],
+    });
+    const lineEndingSelect = lineEndingField.querySelector('select');
+    const lineEndingHint = document.createElement('span');
+    lineEndingHint.className = 'hint';
+    lineEndingHint.id = `${lineEndingSelect.id}-hint`;
+    lineEndingHint.textContent = isEdit && storedLineEnding === null
+        ? 'This file has no line-ending setting yet: it is written with the default for its type. ' +
+          'Saving stores the selected value, which can change how it is written.'
+        : (storedLineEnding === null
+            ? 'Follows the file name (Windows scripts use CRLF) until you choose a value.'
+            : '');
+    lineEndingHint.hidden = lineEndingHint.textContent === '';
+    if (!lineEndingHint.hidden) lineEndingSelect.setAttribute('aria-describedby', lineEndingHint.id);
+    lineEndingField.appendChild(lineEndingHint);
+    const lineEndingWarning = document.createElement('span');
+    lineEndingWarning.className = 'hint line-ending-warning';
+    lineEndingWarning.id = `${lineEndingSelect.id}-warning`;
+    lineEndingWarning.setAttribute('aria-live', 'polite');
+    lineEndingWarning.hidden = true;
+    lineEndingField.appendChild(lineEndingWarning);
+    form.appendChild(lineEndingField);
+
+    let lineEndingTouched = false;
+    lineEndingSelect.addEventListener('change', () => { lineEndingTouched = true; });
+
+    // The server's verdict from the last preview; replaces the client hint until the input changes.
+    let previewedExecutable = null;
+
+    function isExecutableNow() {
+        if (executableInput && executableInput.checked) return true;
+        if (previewedExecutable !== null) return previewedExecutable;
+        return typeof computeExecutableHint === 'function'
+            && computeExecutableHint(inp('fileName').value, content.value) === true;
+    }
+    function updateLineEndingWarning() {
+        const warn = lineEndingSelect.value === 'crlf' && isExecutableNow();
+        lineEndingWarning.textContent = warn
+            ? 'Warning: Windows (CRLF) line endings break a Unix script (a CRLF shebang cannot run). You can still save.'
+            : '';
+        lineEndingWarning.hidden = !warn;
+        if (warn) lineEndingSelect.setAttribute('aria-describedby',
+            [lineEndingHint.hidden ? '' : lineEndingHint.id, lineEndingWarning.id].filter(Boolean).join(' '));
+        else if (lineEndingHint.hidden) lineEndingSelect.removeAttribute('aria-describedby');
+        else lineEndingSelect.setAttribute('aria-describedby', lineEndingHint.id);
+    }
+    function followFileName() {
+        if (storedLineEnding === null && !lineEndingTouched) {
+            lineEndingSelect.value = defaultLineEndingFor(inp('fileName').value);
+        }
+        updateLineEndingWarning();
+    }
+    inp('fileName').addEventListener('input', followFileName);
+    content.addEventListener('input', updateLineEndingWarning);
+    lineEndingSelect.addEventListener('change', updateLineEndingWarning);
+    if (executableInput) executableInput.addEventListener('change', updateLineEndingWarning);
+    updateLineEndingWarning();
+
     // ---- Live summary: resulting path + executable hint ----
     const summary = document.createElement('p');
     summary.className = 'custom-file-summary text-secondary';
@@ -444,20 +531,238 @@ export function buildFileDefinitionEditor({
             summary.textContent = '';
             return;
         }
-        const exec = typeof computeExecutableHint === 'function'
-            && computeExecutableHint(inp('fileName').value, content.value);
+        const exec = previewedExecutable !== null
+            ? previewedExecutable
+            : typeof computeExecutableHint === 'function'
+                && computeExecutableHint(inp('fileName').value, content.value);
         summary.textContent = `Will be written to ${pathPrefixLabel}${p}` +
             (exec ? ' and marked executable.' : '.');
     }
     ['directory', 'fileName', 'content'].forEach((n) => inp(n).addEventListener('input', updateSummary));
     updateSummary();
 
+    // ---- Preview (optional) ----
+    let previewBtn = null;
+    let previewSeq = 0;
+    let previewShown = false;
+    let previewStatus = null;
+    let previewRegion = null;
+    let previewSelect = null;
+    let previewReady = true;
+    let previewBusy = false;
+
+    function refreshPreviewButton() {
+        if (previewBtn) previewBtn.disabled = previewBusy || !previewReady;
+    }
+
+    /** Drops any in-flight answer and marks a shown result as out of date. */
+    function markPreviewStale() {
+        previewSeq += 1;
+        previewBusy = false;
+        if (previewBtn) {
+            previewBtn.removeAttribute('aria-busy');
+            refreshPreviewButton();
+        }
+        const hadExecutable = previewedExecutable !== null;
+        previewedExecutable = null;
+        if (hadExecutable) { updateSummary(); updateLineEndingWarning(); }
+        if (previewShown && previewRegion) {
+            previewRegion.classList.add('preview-stale');
+            previewStatus.textContent = 'Out of date — preview again';
+        }
+    }
+
+    if (typeof previewContent === 'function') {
+        const previewGroup = document.createElement('div');
+        previewGroup.className = 'form-group custom-file-preview';
+
+        let previewHint = null;
+        if (typeof loadPreviewWorkspaces === 'function') {
+            const field = createFormField('Preview for workspace', 'select', 'previewWorkspace', { choices: [] });
+            previewSelect = field.querySelector('select');
+            previewSelect.disabled = true;
+            previewHint = document.createElement('span');
+            previewHint.className = 'hint';
+            previewHint.id = `${previewSelect.id}-hint`;
+            previewHint.hidden = true;
+            field.appendChild(previewHint);
+            previewGroup.appendChild(field);
+            previewReady = false;
+            previewSelect.addEventListener('change', markPreviewStale);
+
+            const showNoWorkspaces = (message) => {
+                previewSelect.replaceChildren();
+                previewSelect.disabled = true;
+                previewHint.textContent = message;
+                previewHint.hidden = false;
+                previewReady = false;
+                refreshPreviewButton();
+            };
+            Promise.resolve()
+                .then(() => loadPreviewWorkspaces())
+                .then((ids) => {
+                    const list = Array.isArray(ids) ? ids.filter((id) => typeof id === 'string' && id !== '') : [];
+                    if (list.length === 0) {
+                        showNoWorkspaces('This project has no workspaces to preview for.');
+                        return;
+                    }
+                    previewSelect.replaceChildren(...list.map((id) => {
+                        const opt = document.createElement('option');
+                        opt.value = id;
+                        opt.textContent = id;
+                        return opt;
+                    }));
+                    previewSelect.value = list.includes('STABLE') ? 'STABLE' : list[0];
+                    previewSelect.disabled = false;
+                    previewReady = true;
+                    refreshPreviewButton();
+                })
+                .catch(() => showNoWorkspaces('Could not load the workspaces to preview for.'));
+        }
+
+        previewStatus = document.createElement('p');
+        previewStatus.className = 'text-secondary custom-file-preview-status';
+        previewStatus.setAttribute('aria-live', 'polite');
+        previewGroup.appendChild(previewStatus);
+
+        previewRegion = document.createElement('div');
+        previewRegion.className = 'scroll-region scroll-region--bounded custom-file-preview-region';
+        previewRegion.tabIndex = 0;
+        previewRegion.setAttribute('role', 'region');
+        previewRegion.hidden = true;
+        previewGroup.appendChild(previewRegion);
+
+        const previewInfo = document.createElement('p');
+        previewInfo.className = 'text-secondary custom-file-preview-info';
+        previewInfo.hidden = true;
+        previewGroup.appendChild(previewInfo);
+
+        form.appendChild(previewGroup);
+
+        ['content', 'fileName', 'directory'].forEach((n) => inp(n).addEventListener('input', markPreviewStale));
+        lineEndingSelect.addEventListener('change', markPreviewStale);
+
+        const lineEndingLabels = { lf: 'Linux (LF)', crlf: 'Windows (CRLF)' };
+
+        function showPreviewResult(workspaceId, result) {
+            previewShown = true;
+            previewRegion.classList.remove('preview-stale');
+            previewRegion.hidden = false;
+            previewInfo.hidden = true;
+            if (result && result.ok === true) {
+                previewRegion.setAttribute('aria-label', `Rendered preview for workspace ${workspaceId}`);
+                const pre = document.createElement('pre');
+                pre.className = 'custom-file-preview-content';
+                pre.textContent = typeof result.content === 'string' ? result.content : '';
+                previewRegion.replaceChildren(pre);
+                const parts = [`Line endings: ${lineEndingLabels[result.lineEnding] ?? 'As typed (no setting)'}`];
+                if (result.executable === true) parts.push('Will be marked executable');
+                previewInfo.textContent = parts.join('. ');
+                previewInfo.hidden = false;
+                previewedExecutable = result.executable === true;
+                updateSummary();
+                updateLineEndingWarning();
+                previewStatus.textContent = 'Preview ready';
+            } else {
+                previewRegion.setAttribute('aria-label', `Preview problems for workspace ${workspaceId}`);
+                const issues = Array.isArray(result && result.issues) ? result.issues : [];
+                const list = document.createElement('ul');
+                for (const issue of issues) {
+                    const li = document.createElement('li');
+                    const where = issue.line !== undefined
+                        ? `Line ${issue.line}${issue.column !== undefined ? `, column ${issue.column}` : ''}: `
+                        : '';
+                    li.textContent = `${where}${issue.message}${issue.variable ? ` (${issue.variable})` : ''}`;
+                    list.appendChild(li);
+                }
+                previewRegion.replaceChildren(list);
+                previewStatus.textContent = `Preview found ${issues.length} ${issues.length === 1 ? 'problem' : 'problems'}`;
+            }
+        }
+
+        function showPreviewFailure(workspaceId, err) {
+            previewShown = true;
+            previewRegion.classList.remove('preview-stale');
+            previewRegion.hidden = false;
+            previewInfo.hidden = true;
+            previewRegion.setAttribute('aria-label', `Preview error for workspace ${workspaceId}`);
+            const msg = document.createElement('p');
+            msg.textContent = err?.message || 'The preview failed.';
+            previewRegion.replaceChildren(msg);
+            previewStatus.textContent = 'Preview failed';
+        }
+
+        previewBtn = document.createElement('button');
+        previewBtn.type = 'button';
+        previewBtn.className = 'btn btn-secondary btn-sm';
+        previewBtn.textContent = 'Preview';
+        if (previewHint) previewBtn.setAttribute('aria-describedby', previewHint.id);
+        refreshPreviewButton();
+
+        previewBtn.addEventListener('click', async () => {
+            if (previewBusy || !previewReady) return;
+            const token = ++previewSeq;
+            const workspaceId = previewSelect ? previewSelect.value : (previewWorkspaceId ?? '');
+            const payload = {
+                fileName:   inp('fileName').value.trim(),
+                content:    content.value,
+                directory:  inp('directory').value.trim(),
+                lineEnding: lineEndingSelect.value,
+            };
+            if (previewSelect) payload.workspaceId = workspaceId;
+            previewBusy = true;
+            previewBtn.setAttribute('aria-busy', 'true');
+            refreshPreviewButton();
+            let result;
+            let failure = null;
+            try {
+                result = await previewContent(payload);
+            } catch (err) {
+                failure = err;
+            }
+            if (token !== previewSeq) return; // an input change or a newer request superseded this one
+            previewBusy = false;
+            previewBtn.removeAttribute('aria-busy');
+            refreshPreviewButton();
+            if (failure) showPreviewFailure(workspaceId, failure);
+            else showPreviewResult(workspaceId, result);
+        });
+    }
+
     // ---- Form-level error (server rejections) ----
-    const formError = document.createElement('p');
+    const formError = document.createElement('div');
     formError.className = 'form-error custom-file-form-error';
     formError.setAttribute('role', 'alert');
+    formError.tabIndex = -1;
     formError.hidden = true;
     form.appendChild(formError);
+
+    /** Shows a plain message in the form error. */
+    function showFormError(message) {
+        formError.textContent = message;
+        formError.hidden = false;
+    }
+
+    /**
+     * Shows a `variable-usage` refusal: one list entry per issue with line and column,
+     * and moves focus to the alert.
+     */
+    function showVariableUsageIssues(err) {
+        const heading = document.createElement('p');
+        heading.textContent = `This ${noun} was not saved: its content uses variable commands incorrectly.`;
+        const list = document.createElement('ul');
+        for (const issue of err.issues) {
+            const li = document.createElement('li');
+            const where = issue.line !== undefined
+                ? `Line ${issue.line}${issue.column !== undefined ? `, column ${issue.column}` : ''}: `
+                : '';
+            li.textContent = `${where}${issue.message}${issue.variable ? ` (${issue.variable})` : ''}`;
+            list.appendChild(li);
+        }
+        formError.replaceChildren(heading, list);
+        formError.hidden = false;
+        formError.focus();
+    }
 
     // ---- Actions ----
     const actions = document.createElement('div');
@@ -479,6 +784,7 @@ export function buildFileDefinitionEditor({
     dirtyMark.hidden = true;
 
     actions.appendChild(saveBtn);
+    if (previewBtn) actions.appendChild(previewBtn);
     actions.appendChild(cancelBtn);
 
     let deleteBtn = null;
@@ -493,8 +799,7 @@ export function buildFileDefinitionEditor({
                 await onDelete(initial);
                 onClose();
             } catch (err) {
-                formError.textContent = err?.message || 'Failed to delete.';
-                formError.hidden = false;
+                showFormError(err?.message || `Failed to delete ${noun}.`);
                 deleteBtn.disabled = false;
             }
         });
@@ -510,6 +815,7 @@ export function buildFileDefinitionEditor({
             inp('label').value, inp('directory').value, inp('fileName').value,
             inp('description').value, content.value, switchInput.checked,
             executableInput ? executableInput.checked : null,
+            lineEndingSelect.value,
         ]);
     }
     const initialSnapshot = snapshot();
@@ -521,7 +827,7 @@ export function buildFileDefinitionEditor({
     cancelBtn.addEventListener('click', async () => {
         if (isDirty()) {
             try {
-                await showConfirm('Discard Changes', 'Discard your unsaved changes to this custom file?');
+                await showConfirm('Discard Changes', `Discard your unsaved changes to this ${noun}?`);
             } catch {
                 return;
             }
@@ -538,8 +844,7 @@ export function buildFileDefinitionEditor({
 
         const fileName = inp('fileName').value.trim();
         if (/[\\/]/.test(fileName)) {
-            formError.textContent = 'File name must not contain path separators — use the directory field.';
-            formError.hidden = false;
+            showFormError('File name must not contain path separators — use the directory field.');
             inp('fileName').focus();
             return;
         }
@@ -551,6 +856,7 @@ export function buildFileDefinitionEditor({
             description:  inp('description').value.trim(),
             content:      content.value,
             listInAgents: switchInput.checked,
+            lineEnding:   lineEndingSelect.value,
         };
         if (showExecutable) payload.executable = executableInput.checked;
 
@@ -559,14 +865,138 @@ export function buildFileDefinitionEditor({
         try {
             await onSave(payload);
         } catch (err) {
-            formError.textContent = err?.message || 'Failed to save custom file.';
-            formError.hidden = false;
+            if (err && err.code === 'variable-usage' && Array.isArray(err.issues) && err.issues.length > 0) {
+                showVariableUsageIssues(err);
+            } else {
+                showFormError(err?.message || `Failed to save ${noun}.`);
+            }
             saveBtn.disabled = false;
             saveBtn.textContent = isEdit ? 'Save' : 'Create';
         }
     });
 
     return form;
+}
+
+// ---------------------------------------------------------------------------
+// Variables help
+// ---------------------------------------------------------------------------
+
+/** Module-level cache of the built-in variable list (one fetch per page session). */
+let builtinsPromise = null;
+
+/** Fetches the built-ins once; a failure is not cached so Retry can try again. */
+function loadBuiltinsOnce() {
+    if (builtinsPromise === null) {
+        builtinsPromise = api.variables.builtins().catch((err) => {
+            builtinsPromise = null;
+            throw err;
+        });
+    }
+    return builtinsPromise;
+}
+
+/** Test hook: forgets the cached variable list. */
+export function resetVariablesHelpCache() {
+    builtinsPromise = null;
+}
+
+/**
+ * Builds the **Variables** disclosure: the command and escape syntax are always
+ * visible; the built-in list is fetched on first open.
+ *
+ * @returns {HTMLDetailsElement}
+ */
+function buildVariablesHelp() {
+    const details = document.createElement('details');
+    details.className = 'custom-file-variables-help';
+    const summary = document.createElement('summary');
+    summary.textContent = 'Variables';
+    details.appendChild(summary);
+
+    const syntax = document.createElement('p');
+    syntax.textContent = 'Insert a variable value with a command such as {showvar: $WORKSPACE.ID}. '
+        + 'It is filled in for each workspace when the file is written.';
+    const escape = document.createElement('p');
+    escape.textContent = 'To write a command literally, escape its braces: \\{showvar: $X\\} is written as {showvar: $X}.';
+    const listSlot = document.createElement('div');
+    listSlot.className = 'custom-file-variables-list';
+    details.append(syntax, escape, listSlot);
+
+    let started = false;
+
+    function renderList(data) {
+        const wrap = document.createDocumentFragment();
+        const commands = Array.isArray(data && data.commands) ? data.commands : [];
+        const variables = Array.isArray(data && data.variables) ? data.variables : [];
+        if (commands.length > 0) {
+            const h = document.createElement('p');
+            h.textContent = 'Commands:';
+            const ul = document.createElement('ul');
+            for (const c of commands) {
+                const li = document.createElement('li');
+                const code = document.createElement('code');
+                code.textContent = c.usage;
+                li.appendChild(code);
+                ul.appendChild(li);
+            }
+            wrap.append(h, ul);
+        }
+        const h2 = document.createElement('p');
+        h2.textContent = 'Built-in variables:';
+        const ul2 = document.createElement('ul');
+        for (const v of variables) {
+            const li = document.createElement('li');
+            const code = document.createElement('code');
+            code.textContent = `$${v.name}`;
+            li.append(code, ` — ${v.description}`);
+            ul2.appendChild(li);
+        }
+        wrap.append(h2, ul2);
+        listSlot.replaceChildren(wrap);
+    }
+
+    function load() {
+        listSlot.textContent = 'Loading…';
+        loadBuiltinsOnce().then(renderList, () => {
+            const msg = document.createElement('p');
+            msg.className = 'form-error';
+            msg.textContent = 'Could not load the variable list.';
+            const retry = document.createElement('button');
+            retry.type = 'button';
+            retry.className = 'btn btn-secondary btn-sm';
+            retry.textContent = 'Retry';
+            retry.addEventListener('click', load);
+            listSlot.replaceChildren(msg, retry);
+        });
+    }
+
+    details.addEventListener('toggle', () => {
+        if (details.open && !started) {
+            started = true;
+            load();
+        }
+    });
+    return details;
+}
+
+/** True for a valid stored line-ending setting. */
+function isLineEnding(value) {
+    return value === 'lf' || value === 'crlf';
+}
+
+/**
+ * Client-side mirror of the server's `defaultLineEndingFor`: Windows scripts
+ * (`.bat`, `.cmd`, `.ps1`) use CRLF, everything else LF. The server decides what is written.
+ */
+function defaultLineEndingFor(fileName) {
+    const lower = (fileName || '').trim().toLowerCase();
+    return lower.endsWith('.bat') || lower.endsWith('.cmd') || lower.endsWith('.ps1') ? 'crlf' : 'lf';
+}
+
+/** `'custom file'` -> `'Custom File'`. */
+function titleCase(text) {
+    return text.replace(/\b\w/g, (c) => c.toUpperCase());
 }
 
 /**

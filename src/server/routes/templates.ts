@@ -8,7 +8,7 @@ import {
     readTemplateFromCustomFileBody,
     readTemplateResolveBody,
 } from '../custom-file-body.js';
-import { errorStatus, sendError, sendJson } from '../requestUtils.js';
+import { sendErrorFrom, sendJson } from '../requestUtils.js';
 
 /**
  * Registers the file-template routes.
@@ -44,10 +44,6 @@ export function registerTemplateRoutes(
     templateManager: TemplateManager,
     projectManager: ProjectManager,
 ): void {
-    function fail(res: ServerResponse, err: unknown, fallback: number, defaultMessage: string): void {
-        sendError(res, errorStatus(err, fallback), err instanceof Error ? err.message : defaultMessage);
-    }
-
     // ------------------------------------------------------------------
     // GET /api/templates — merged list, without content
     // ------------------------------------------------------------------
@@ -59,7 +55,7 @@ export function registerTemplateRoutes(
                 unavailableStores: unavailableStores.map((s) => ({ id: s.storeId, name: s.storeName })),
             });
         } catch (err) {
-            fail(res, err, 500, 'Could not list the templates.');
+            sendErrorFrom(res, err, 500, 'Could not list the templates.');
         }
     });
 
@@ -75,7 +71,7 @@ export function registerTemplateRoutes(
             const own = templateManager.listInStore(params['storeId']);
             sendJson(res, 200, own.map(({ Content: _content, ...rest }) => rest));
         } catch (err) {
-            fail(res, err, 400, 'Could not list the templates.');
+            sendErrorFrom(res, err, 400, 'Could not list the templates.');
         }
     });
 
@@ -89,7 +85,7 @@ export function registerTemplateRoutes(
         try {
             sendJson(res, 201, templateManager.create(params['storeId'], input));
         } catch (err) {
-            fail(res, err, 400, 'Could not create the template.');
+            sendErrorFrom(res, err, 400, 'Could not create the template.');
         }
     });
 
@@ -111,7 +107,7 @@ export function registerTemplateRoutes(
             }
             sendJson(res, 201, templateManager.createFromCustomFile(params['storeId'], file));
         } catch (err) {
-            fail(res, err, 400, 'Could not save the custom file as a template.');
+            sendErrorFrom(res, err, 400, 'Could not save the custom file as a template.');
         }
     });
 
@@ -126,7 +122,7 @@ export function registerTemplateRoutes(
         try {
             sendJson(res, 200, templateManager.get({ storeId: params['storeId'], templateId: params['templateId'] }));
         } catch (err) {
-            fail(res, err, 400, 'Could not read the template.');
+            sendErrorFrom(res, err, 400, 'Could not read the template.');
         }
     });
 
@@ -144,7 +140,7 @@ export function registerTemplateRoutes(
                 templateManager.update({ storeId: params['storeId'], templateId: params['templateId'] }, input),
             );
         } catch (err) {
-            fail(res, err, 400, 'Could not update the template.');
+            sendErrorFrom(res, err, 400, 'Could not update the template.');
         }
     });
 
@@ -156,7 +152,7 @@ export function registerTemplateRoutes(
         try {
             sendJson(res, 200, templateManager.remove({ storeId: params['storeId'], templateId: params['templateId'] }));
         } catch (err) {
-            fail(res, err, 400, 'Could not delete the template.');
+            sendErrorFrom(res, err, 400, 'Could not delete the template.');
         }
     });
 
@@ -188,7 +184,7 @@ export function registerTemplateRoutes(
                 riskAcknowledgementRequired: resolution.riskAcknowledgementRequired,
             });
         } catch (err) {
-            fail(res, err, 400, 'Could not resolve the template.');
+            sendErrorFrom(res, err, 400, 'Could not resolve the template.');
         }
     });
 }

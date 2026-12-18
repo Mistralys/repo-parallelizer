@@ -5,11 +5,13 @@ import type { WorkspaceArtifactsOrchestrator } from '../../orchestration/workspa
 import type { RepositoryOrchestrator } from '../../orchestration/repository-orchestrator.js';
 import type { StoreOrchestrator } from '../../orchestration/store-orchestrator.js';
 import type { ErrorLogManager } from '../../error-log/error-log.manager.js';
-import { errorStatus, sendJson, sendError, readStringField, readObjectBody } from '../requestUtils.js';
+import { errorStatus, sendJson, sendError, sendErrorFrom, readStringField, readObjectBody } from '../requestUtils.js';
 import type { ProjectData } from '../../models/project/project.types.js';
 import type { TemplateManager } from '../../models/template/template.manager.js';
-import { readCustomFileBody, readCustomFileFromTemplateBody, readCustomFileTransferBody } from '../custom-file-body.js';
-import { copyTemplateIntoOwner } from '../template-copy.js';
+import { previewCustomFile } from '../custom-file-preview.js';
+import type { AppConfig } from '../../config/config.types.js';
+import { readCustomFilePreviewBody, readCustomFileBody, readCustomFileFromTemplateBody, readCustomFileTransferBody } from '../custom-file-body.js';
+import { copyTemplateIntoOwner } from '../../orchestration/template-use.js';
 
 // ---------------------------------------------------------------------------
 // Route registration
@@ -105,6 +107,12 @@ export function registerProjectRoutes(
      * route is not registered when omitted.
      */
     templateManager?: TemplateManager,
+    /**
+     * Application config; supplies the projects folder for the built-in
+     * variables of `POST /:id/custom-files/preview`. The route is not
+     * registered when omitted.
+     */
+    appConfig?: AppConfig,
 ): void {
     /**
      * Records a `Severity: 'warning'` entry when an artefact-choke-point call
@@ -424,6 +432,33 @@ export function registerProjectRoutes(
         }
     });
 
+    // POST /api/projects/:id/custom-files/preview
+    //   Body `{ workspaceId, fileName, content, directory?, lineEnding? }`.
+    //   Renders unsaved content for that workspace; writes nothing. 200 with
+    //   `{ ok: true, content, executable, lineEnding }` or `{ ok: false, issues }`.
+    //   Registered before the `:fileId` routes.
+    if (appConfig !== undefined) {
+        router.post('/api/projects/:id/custom-files/preview', async (
+            req: IncomingMessage,
+            res: ServerResponse,
+            params: Record<string, string>,
+        ): Promise<void> => {
+            const projectId = params['id'];
+            const project = resolveProject(res, projectId);
+            if (project === undefined) return;
+
+            const body = await readCustomFilePreviewBody(req, res, true);
+            if (body === undefined) return;
+
+            const workspaceId = body.workspaceId as string;
+            if (!Object.prototype.hasOwnProperty.call(project.Workspaces, workspaceId)) {
+                sendError(res, 404, `Workspace "${workspaceId}" not found in project "${projectId}".`);
+                return;
+            }
+            sendJson(res, 200, previewCustomFile(body, appConfig.projectsFolder, projectId, workspaceId));
+        });
+    }
+
     router.post('/api/projects/:id/custom-files', async (
         req: IncomingMessage,
         res: ServerResponse,
@@ -444,7 +479,7 @@ export function registerProjectRoutes(
             }
             sendJson(res, 201, created);
         } catch (err) {
-            sendError(res, errorStatus(err, 400), err instanceof Error ? err.message : 'Could not add custom file.');
+            sendErrorFrom(res, err, 400, 'Could not add custom file.');
         }
     });
 
@@ -476,7 +511,7 @@ export function registerProjectRoutes(
                 }
                 sendJson(res, 201, { ...created, notices });
             } catch (err) {
-                sendError(res, errorStatus(err, 400), err instanceof Error ? err.message : 'Could not copy the template.');
+                sendErrorFrom(res, err, 400, 'Could not copy the template.');
             }
         });
     }
@@ -505,7 +540,7 @@ export function registerProjectRoutes(
             }
             sendJson(res, 200, updated);
         } catch (err) {
-            sendError(res, errorStatus(err, 400), err instanceof Error ? err.message : 'Could not update custom file.');
+            sendErrorFrom(res, err, 400, 'Could not update custom file.');
         }
     });
 
@@ -527,7 +562,7 @@ export function registerProjectRoutes(
             res.writeHead(204, {});
             res.end('');
         } catch (err) {
-            sendError(res, errorStatus(err, 404), err instanceof Error ? err.message : 'Custom file not found.');
+            sendErrorFrom(res, err, 404, 'Custom file not found.');
         }
     });
 
@@ -561,7 +596,7 @@ export function registerProjectRoutes(
             }
             sendJson(res, 201, created);
         } catch (err) {
-            sendError(res, errorStatus(err, 400), err instanceof Error ? err.message : 'Could not transfer custom file.');
+            sendErrorFrom(res, err, 400, 'Could not transfer custom file.');
         }
     });
 

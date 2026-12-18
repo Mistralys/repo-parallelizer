@@ -38,6 +38,48 @@ repository page and from the repositories list.
 - Git: Clones, fetches, status polling, and pushes over SSH no longer hang on a password or host-key prompt; they fail fast instead.
 - Git: A user's own `GIT_SSH_COMMAND` or `core.sshCommand` setting is respected and never overridden.
 - GUI: The Workspace directives section now shows the project's directives read-only above the editable list, with a link to the project page.
+- CustomFiles: Added groundwork for variables in custom files; saving now validates them.
+- CustomFiles: Added a `{showvar: $NAME}` command for one variable; backslashes escape it.
+- CustomFiles: Invalid variable use is reported with the variable name and line; output over 256 KB is flagged.
+- CustomFiles: User-defined variables (CUSTOM_ prefix) report "user-defined variables are not available yet".
+- CustomFiles: Added an optional per-file line-ending setting (LF or CRLF), stored only when set.
+- CustomFiles: Existing stores keep their fingerprints; an invalid line-ending value is reported as a problem.
+- CustomFiles: Saving a custom file now rejects bad or unknown variables; nothing is written.
+- CustomFiles: Variable errors name each variable and line; stored files with bad commands still load.
+- CustomFiles: The line ending now defaults by file name on create; updates keep the stored value.
+- CustomFiles: Transfers and template copies carry the source file's line ending.
+- CustomFiles: Variables are rendered per workspace when a file is written; stored content is untouched.
+- CustomFiles: Written files use the file's line ending, and the executable bit follows the rendered content.
+- CustomFiles: A file that fails to render is skipped and its existing copy stays; each failure is logged.
+- CustomFiles: Unsaved content can now be previewed exactly as it would be written for a workspace.
+- REST: Added project-level and workspace-level custom-file preview endpoints; nothing is written.
+- REST: Preview returns the content, executable flag and line ending, or the issues found.
+- REST: Preview of an unknown project or workspace returns 404.
+- REST: Added an endpoint listing built-in variables and commands with descriptions and usage.
+- CLI: Added `--line-ending lf|crlf` to custom-file and template add/update; bad values are rejected.
+- CLI: Custom-file and template list/show, including `--json`, now show the line ending.
+- CLI: New `custom-files preview` renders a stored file as written for one workspace (`--for`, default STABLE).
+- CLI: Preview rejects `--for` combined with `--workspace`; issues go to stderr with a non-zero exit.
+- CLI: Variable-check failures now print each issue with line and column.
+- CLI: Workspace-scoped changes, incl. `templates use --workspace`, report "The workspace is in sync."
+- CLI: Help texts list the new flag and subcommand.
+- Regenerate: Workspace and project regeneration now report custom-file render failures.
+- Templates: Saving, updating, or using a file template, or creating a custom file from one, applies the same variable check.
+- GUI: The file editor gained a "Line endings" select (Linux LF / Windows CRLF), saved with every file.
+- GUI: New files follow the file name's default line ending until changed; stored values are shown.
+- GUI: Files without a stored line ending show a hint; changing the setting marks the form dirty.
+- GUI: Choosing CRLF for an executable file shows a non-blocking warning.
+- GUI: Saving a file with invalid variables lists each issue with line and column and focuses the error.
+- GUI: The file editor gained a "Variables" help showing command syntax, escapes and built-in variables.
+- GUI: The Variables help loads on first open and is cached; a failure shows a message with Retry.
+- GUI: New "Preview" button renders unsaved content as it would be written for a workspace.
+- GUI: Preview shows line ending, executable status and issues with line and column.
+- GUI: A preview result is marked stale when its inputs change.
+- GUI: Project level offers a "Preview for workspace" select, defaulting to STABLE; disabled without workspaces.
+- GUI: Workspace level previews for its own workspace; the Templates view has the help but no preview.
+- GUI: The preview region is bounded in height and keyboard-focusable.
+- GUI: The Templates view now says "template" instead of "custom file" in titles and prompts.
+- GUI: Editor actions and selects wrap at narrow widths.
 
 ## v1.7.0 - Project Stores & Directives
 

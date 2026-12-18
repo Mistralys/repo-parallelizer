@@ -16,6 +16,9 @@ import { createCoreServices } from './store-services.js';
 import type { ProjectManager, CustomFileOwner } from '../models/project/project.manager.js';
 import type { TemplateManager, TemplateListEntry } from '../models/template/template.manager.js';
 import type { WorkspaceArtifactsOrchestrator } from '../orchestration/workspace-artifacts.js';
+import { joinRelativePath } from '../models/file-definition.js';
+import { copyTemplateIntoOwner, type TemplateCopyNotices, type TemplateUseRequest } from '../orchestration/template-use.js';
+import { RiskAcknowledgementRequiredError } from '../errors.js';
 import { customFileRelativePath, type CustomFile } from '../models/project/custom-file.js';
 import type { FileTemplate, FileTemplateInput, TemplateUseResolution } from '../models/template/file-template.js';
 import {
@@ -28,6 +31,8 @@ import {
     FILE_FIELD_OPTIONS,
     readContentSource,
     readFlagPair,
+    readLineEnding,
+    printCommandError,
     resolveFileReference,
     readStdin,
 } from './file-command-helpers.js';
@@ -92,6 +97,7 @@ Options for add / update:
   --content-file <path>     Read the content from a file ('-' reads standard input)
   --stdin                   Read the content from standard input
   --content <text>          Use the given text as content
+  --line-ending <lf|crlf>   Line endings of the written copies (default: by file type)
   (add requires exactly one content source; update changes the content only when one is given)
 
 Options for save / use:
@@ -106,7 +112,7 @@ Options for use:
   --dry-run                 Print the final path and notices; write nothing
 
 Options for list / show:
-  --json                    Machine-readable output
+  --json                    Machine-readable output (includes LineEnding)
 
 Notes:
   - A copy is independent: later changes to the template do not touch it.
@@ -161,7 +167,7 @@ export async function runTemplatesCommand(args: string[], rawDeps: TemplatesCliD
                 return EXIT_ERROR;
         }
     } catch (err) {
-        deps.err(`Error: ${err instanceof Error ? err.message : String(err)}\n`);
+        printCommandError(err, deps.err);
         return EXIT_ERROR;
     }
 }
@@ -221,6 +227,7 @@ function handleList(args: string[], deps: SafeDeps): number {
         const flags = `${template.Executable ? ' [EXECUTABLE]' : ''}${template.AutoExecuting ? ' [AUTO-RUN CONFIG]' : ''}`;
         deps.out(`${template.Label}${flags}\n    id: ${template.Id}\n    store: ${template.StoreName} (${template.StoreId})\n`);
         deps.out(`    path: ${customFileRelativePath(template)}\n`);
+        if (template.LineEnding !== undefined) deps.out(`    LineEnding: ${template.LineEnding}\n`);
         if (template.Description !== '') deps.out(`    description: ${template.Description}\n`);
     }
     return EXIT_OK;
@@ -253,6 +260,7 @@ async function handleAdd(args: string[], deps: SafeDeps): Promise<number> {
     if (content === undefined) {
         throw new UsageError('add requires a content source: --content-file <path>, --stdin or --content <text>.');
     }
+    const lineEnding = readLineEnding(values);
     const input: FileTemplateInput = {
         Directory: values.directory ?? '',
         FileName: values['file-name'],
@@ -260,6 +268,7 @@ async function handleAdd(args: string[], deps: SafeDeps): Promise<number> {
         Description: values.description ?? '',
         Content: content,
         ListInAgents: readFlagPair(values, 'list-in-agents') === true,
+        ...(lineEnding !== undefined ? { LineEnding: lineEnding } : {}),
     };
     const created = deps.templateManager.create(values.store.trim(), input);
     deps.out(`Created template ${describe(created, values.store.trim())}.\n`);
@@ -273,6 +282,7 @@ async function handleUpdate(args: string[], deps: SafeDeps): Promise<number> {
     const entry = resolveTemplate(deps, positionals[0], values.store);
     const current = deps.templateManager.get(toRef(entry));
     const content = await readContentSource(values, deps.readStdin);
+    const lineEnding = readLineEnding(values) ?? current.LineEnding;
     const input: FileTemplateInput = {
         Directory: values.directory ?? current.Directory,
         FileName: values['file-name'] ?? current.FileName,
@@ -280,6 +290,7 @@ async function handleUpdate(args: string[], deps: SafeDeps): Promise<number> {
         Description: values.description ?? current.Description,
         Content: content ?? current.Content,
         ListInAgents: readFlagPair(values, 'list-in-agents') ?? current.ListInAgents,
+        ...(lineEnding !== undefined ? { LineEnding: lineEnding } : {}),
     };
     const updated = deps.templateManager.update(toRef(entry), input);
     deps.out(`Updated template ${describe(updated, entry.StoreId)}.\n`);
@@ -338,38 +349,53 @@ function handleUse(args: string[], deps: SafeDeps): number {
     const [templateRef, projectId] = positionals;
     const workspaceId = values.workspace;
 
-    const entry = resolveTemplate(deps, templateRef, values.store);
-    const targetStoreId = deps.projectManager.getStoreIdOf(projectId);
-    const overrides: { directory?: string; fileName?: string } = {};
-    if (values.directory !== undefined) overrides.directory = values.directory;
-    if (values['file-name'] !== undefined) overrides.fileName = values['file-name'];
-    const resolution = deps.templateManager.resolveForUse(toRef(entry), targetStoreId, overrides);
-
-    const finalPath = joinPath(resolution.directory, resolution.fileName);
-    const where = workspaceId === undefined ? `project ${projectId}` : `workspace ${workspaceId} of project ${projectId}`;
-    const notices = noticeLines(resolution);
-
-    if (values['dry-run'] === true) {
-        deps.out(`Would create ${finalPath} in ${where} from template "${resolution.template.Label}".\n`);
-        for (const line of notices) deps.out(`  ${line}\n`);
-        return EXIT_OK;
-    }
-    if (resolution.riskAcknowledgementRequired && values.yes !== true) {
-        throw new Error(
-            `Template "${resolution.template.Label}" would create ${finalPath}, which is flagged:\n`
-            + notices.map((l) => `  ${l}\n`).join('')
-            + 'Review the template (paralizer templates show) and repeat with --yes to acknowledge. Nothing was changed.',
-        );
-    }
-
     const owner: CustomFileOwner = workspaceId === undefined
         ? { kind: 'project', projectId }
         : { kind: 'workspace', projectId, workspaceId };
-    const created = deps.projectManager.createCustomFileFromTemplate(
-        resolution.template,
-        owner,
-        { directory: resolution.directory, fileName: resolution.fileName },
-    );
+    // Refuse an unknown workspace before the template is read.
+    if (owner.kind === 'workspace') {
+        deps.projectManager.listWorkspaceCustomFiles(projectId, owner.workspaceId);
+    }
+
+    const entry = resolveTemplate(deps, templateRef, values.store);
+    const overrides: { directory?: string; fileName?: string } = {};
+    if (values.directory !== undefined) overrides.directory = values.directory;
+    if (values['file-name'] !== undefined) overrides.fileName = values['file-name'];
+    const where = workspaceId === undefined ? `project ${projectId}` : `workspace ${workspaceId} of project ${projectId}`;
+
+    if (values['dry-run'] === true) {
+        const targetStoreId = deps.projectManager.getStoreIdOf(projectId);
+        const resolution = deps.templateManager.resolveForUse(toRef(entry), targetStoreId, overrides);
+        const finalPath = joinRelativePath(resolution.directory, resolution.fileName);
+        deps.out(`Would create ${finalPath} in ${where} from template "${resolution.template.Label}".\n`);
+        for (const line of noticeLines(resolution)) deps.out(`  ${line}\n`);
+        return EXIT_OK;
+    }
+
+    const request: TemplateUseRequest = {
+        templateStoreId: entry.StoreId,
+        templateId: entry.Id,
+        overrides,
+        acknowledgeRisk: values.yes === true,
+    };
+    let result;
+    try {
+        result = copyTemplateIntoOwner(deps.templateManager, deps.projectManager, owner, request);
+    } catch (err) {
+        if (err instanceof RiskAcknowledgementRequiredError) {
+            const flagged = deps.templateManager.resolveForUse(
+                toRef(entry), deps.projectManager.getStoreIdOf(projectId), overrides,
+            );
+            throw new Error(
+                `Template "${flagged.template.Label}" would create ${joinRelativePath(flagged.directory, flagged.fileName)}, which is flagged:\n`
+                + noticeLines(flagged).map((l) => `  ${l}\n`).join('')
+                + 'Review the template (paralizer templates show) and repeat with --yes to acknowledge. Nothing was changed.',
+            );
+        }
+        throw err;
+    }
+    const { created } = result;
+    const notices = noticeLines(result.notices);
 
     let syncFailure: string | undefined;
     try {
@@ -378,10 +404,10 @@ function handleUse(args: string[], deps: SafeDeps): number {
     } catch (err) {
         syncFailure = err instanceof Error ? err.message : String(err);
     }
-    const message = `Created ${customFileRelativePath(created)} (id: ${created.Id}) in ${where} from template "${resolution.template.Label}".`;
+    const message = `Created ${customFileRelativePath(created)} (id: ${created.Id}) in ${where} from template "${entry.Label}".`;
     for (const line of notices) deps.out(`  ${line}\n`);
     if (syncFailure === undefined) {
-        deps.out(`${message} All workspaces are in sync.\n`);
+        deps.out(`${message} ${workspaceId === undefined ? 'All workspaces are in sync.' : 'The workspace is in sync.'}\n`);
         return EXIT_OK;
     }
     deps.out(`${message}\n`);
@@ -419,12 +445,10 @@ function toRef(entry: { Id: string; StoreId: string }): { storeId: string; templ
     return { storeId: entry.StoreId, templateId: entry.Id };
 }
 
-function joinPath(directory: string, fileName: string): string {
-    return directory === '' ? fileName : `${directory}/${fileName}`;
-}
-
 /** The notice lines shared by `--dry-run` and the gate message. */
-function noticeLines(resolution: TemplateUseResolution): string[] {
+function noticeLines(
+    resolution: TemplateCopyNotices & { riskAcknowledgementRequired?: boolean },
+): string[] {
     const lines: string[] = [];
     if (resolution.executable) lines.push('[EXECUTABLE] The copy is a script and will be made executable.');
     if (resolution.autoExecuting) lines.push('[AUTO-RUN CONFIG] The copy is tool configuration that runs automatically.');

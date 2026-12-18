@@ -360,7 +360,7 @@ test('materialize --apply exits 2 when the follow-up regeneration failed', async
         applyMaterialize: (storeId) => ({
             storeId,
             rows: [{ storeRepositoryId: 'fresh', status: 'create', outcome: 'created', localId: 'fresh' }],
-            regenerate: { projects: [{ projectId: 'alpha', refreshed: [], failed: [{ workspaceId: 'DEV', error: 'boom' }] }] },
+            regenerate: { projects: [{ projectId: 'alpha', refreshed: [], failed: [{ workspaceId: 'DEV', error: 'boom' }], renderFailures: [] }] },
             notSetUp: [],
         }),
     };
@@ -484,7 +484,7 @@ test('materialize and regenerate --store on an unavailable store exit non-zero w
     let regenErr = '';
     const code = await runRegenerateCommand(['--store', 'team'], {
         projectManager: s.projectManager,
-        artifacts: { regenerateWorkspace: () => undefined },
+        artifacts: { regenerateWorkspace: () => ({ customFiles: { written: [], skipped: [], failed: [] } }) },
         storeRegenerator: s.materialize,
         err: (t: string) => { regenErr += t; },
         out: () => undefined,
