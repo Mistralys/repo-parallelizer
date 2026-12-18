@@ -129,12 +129,26 @@ function getNewestMtime(dir: string): number {
 /**
  * Spawns a command in `cwd` with stdio inherited (output visible in terminal).
  * Resolves to the process exit code.
+ *
+ * On **Windows**, `npm` is a `.cmd` launcher that cannot be spawned without a
+ * shell (it fails with `ENOENT`), so a shell is used there. The commands and
+ * arguments passed in are fixed literals, never user input.
+ *
+ * A failure to start the process at all is reported to the terminal, so it is
+ * not mistaken for a failing command (e.g. a TypeScript compile error).
  */
 function runCommand(cmd: string, args: string[], cwd: string): Promise<number> {
     return new Promise<number>((resolve) => {
-        const child = cp.spawn(cmd, args, { cwd, stdio: 'inherit', shell: false });
+        const child = cp.spawn(cmd, args, {
+            cwd,
+            stdio: 'inherit',
+            shell: process.platform === 'win32',
+        });
         child.on('close', (code) => resolve(code ?? 1));
-        child.on('error', () => resolve(1));
+        child.on('error', (err) => {
+            printError(`Could not run "${cmd} ${args.join(' ')}": ${err.message}`);
+            resolve(1);
+        });
     });
 }
 
