@@ -35,7 +35,8 @@
         "gui/public/",
         "config.dist.json",
         "menu.sh",
-        "menu.cmd"
+        "menu.cmd",
+        "start-paralizer.cmd"
     ],
     "engines": {
         "node": ">=18",

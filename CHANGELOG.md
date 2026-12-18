@@ -2,13 +2,6 @@
 
 ## v1.8.0 - **WIP; UNRELEASED**
 
-**Git credentials can now be either an access token or an SSH credential.**
-Credentials are matched to each repository by host and connection type, so SSH repositories now
-work across setup, cloning, syncing, and pushing. Existing configurations keep working unchanged.
-New API calls let you inspect remotes, re-point clones, switch a repository's credential and URL
-together, and test a connection before saving. The GUI now offers a credential-change wizard on the
-repository page and from the repositories list.
-
 - Credentials: Git credentials are now either a token or an SSH kind; the kind is saved explicitly.
 - Credentials: Automatic selection matches host and transport: tokens for HTTPS, SSH for SSH URLs.
 - Credentials: An explicit credential with a mismatched host or transport is rejected, naming both.
@@ -38,6 +31,10 @@ repository page and from the repositories list.
 - Git: Clones, fetches, status polling, and pushes over SSH no longer hang on a password or host-key prompt; they fail fast instead.
 - Git: A user's own `GIT_SSH_COMMAND` or `core.sshCommand` setting is respected and never overridden.
 - GUI: The Workspace directives section now shows the project's directives read-only above the editable list, with a link to the project page.
+- CLI: Added `paralizer custom-files` with list, show, add, update, and delete subcommands.
+- CLI: Added `paralizer help`, printing the full command documentation.
+- Workspaces: The generated AGENTS.md gets a "Paralizer CLI" section pointing to the installation and `paralizer help`.
+- Launcher: Added `start-paralizer.cmd` (Windows), which starts the GUI server directly, for use as a taskbar shortcut.
 
 ## v1.7.0 - Project Stores & Directives
 

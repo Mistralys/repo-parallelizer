@@ -110,8 +110,9 @@ Two convenience launcher scripts are provided for running the CLI menu without `
 |---|---|---|
 | `menu.sh` | Unix / macOS | `./menu.sh [command] [options]` |
 | `menu.cmd` | Windows | `menu.cmd [command] [options]` |
+| `start-paralizer.cmd` | Windows | `start-paralizer.cmd` — starts the GUI server directly (`node dist\index.js serve`); intended as a taskbar/desktop shortcut target |
 
-Both scripts `cd` to their own directory before invoking `node dist/index.js menu "$@"` / `node dist\index.js menu %*`, ensuring the tool resolves paths correctly regardless of the caller's working directory.
+The menu scripts `cd` to their own directory before invoking `node dist/index.js menu "$@"` / `node dist\index.js menu %*`, ensuring the tool resolves paths correctly regardless of the caller's working directory. `start-paralizer.cmd` follows the same pattern (including the auto-install/build step) but runs `serve`, and pauses on failure so a shortcut's console window stays readable.
 
 > **Note:** `menu.sh` uses `dirname "$0"` (not `realpath`) — if the script is symlinked, the `cd` will target the symlink's location, not the real file's location.
 
@@ -122,7 +123,7 @@ Both scripts `cd` to their own directory before invoking `node dist/index.js men
 | Field | Value | Purpose |
 |---|---|---|
 | `main` | `dist/index.js` | Entry point for `require('repo-parallelizer')` |
-| `files` | Curated per-subdirectory list: `dist/cli/`, `dist/config/`, `dist/git/`, `dist/models/`, `dist/orchestration/`, `dist/server/*.js[.map]`, `dist/server/routes/`, `dist/storage/`, `dist/utils/`, `dist/errors.js[.map]`, `dist/index.js[.map]`, `gui/public/`, `config.dist.json`, `menu.sh`, `menu.cmd` | Controls what's included in the published tarball. Compiled test artefacts (`dist/tests/`, `dist/server/__tests__/`) are excluded by this curated list and by `.npmignore`. |
+| `files` | Curated per-subdirectory list: `dist/cli/`, `dist/config/`, `dist/git/`, `dist/models/`, `dist/orchestration/`, `dist/server/*.js[.map]`, `dist/server/routes/`, `dist/storage/`, `dist/utils/`, `dist/errors.js[.map]`, `dist/index.js[.map]`, `gui/public/`, `config.dist.json`, `menu.sh`, `menu.cmd`, `start-paralizer.cmd` | Controls what's included in the published tarball. Compiled test artefacts (`dist/tests/`, `dist/server/__tests__/`) are excluded by this curated list and by `.npmignore`. |
 | `keywords` | `git`, `repository`, `workspace`, `vscode`, `parallel`, `clone`, `branch`, `cli` | npm search discoverability |
 | `repository` | `{ type: "git", url: "..." }` | Source repository link on npmjs.com |
 

@@ -63,6 +63,25 @@ paralizer serve
 
 The setup wizard creates a `config.json` with your projects folder and storage location. Once the server is running, open `http://localhost:4200` in your browser (the default port).
 
+## Start from the Windows taskbar
+
+To start the server with one click, without opening the CLI menu and without starting it with Windows, pin a "Start paralizer" shortcut to the taskbar. The repository includes `start-paralizer.cmd` for this; it runs `paralizer serve` directly and does not require `npm link`.
+
+1. Right-click the desktop and select **New** > **Shortcut**.
+2. Set the target to the full path of the script, for example:
+   ```
+   "C:\path\to\repo-parallelizer\start-paralizer.cmd"
+   ```
+3. Name it `Start paralizer`.
+4. Right-click the shortcut, select **Properties** > **Change Icon**, and pick an icon (optional).
+5. Right-click the shortcut, select **Show more options** > **Pin to taskbar**. (Dragging the shortcut onto the taskbar works too.)
+
+Clicking the pinned item opens a console window running the server; open `http://localhost:4200` (or your bookmark) as usual.
+
+- **Stop the server** by closing the console window, or press `Ctrl+C`.
+- **If it fails to start** (for example because the port is already in use), the window stays open so you can read the error.
+- **First run:** the script installs dependencies and builds the project if that has not been done yet.
+
 ## Learn More
 
 | Resource | Description |
