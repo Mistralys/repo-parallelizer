@@ -33,6 +33,7 @@ paralizer/
 │   └── *.md                 User-facing guides (CLI reference and others)
 ├── config.dist.json         Configuration template; config.json is the local copy
 ├── menu.sh / menu.cmd       Launchers for the interactive menu
+├── scripts/ensure-build.js  Launcher pre-flight: rebuilds dist/ when missing or older than src/
 ├── dist/                    Compiled output (generated, collapsed)
 └── node_modules/            Dependencies (collapsed)
 ```

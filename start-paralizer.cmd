@@ -16,14 +16,11 @@ if not exist "node_modules" (
     )
 )
 
-if not exist "dist\index.js" (
-    echo Building project...
-    call npm run build
-    if errorlevel 1 (
-        echo Build failed.
-        pause
-        exit /b 1
-    )
+REM Rebuild when dist\ is missing or older than src\ (see scripts\ensure-build.js)
+node scripts\ensure-build.js
+if errorlevel 1 (
+    pause
+    exit /b 1
 )
 
 node dist\index.js serve %*

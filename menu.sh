@@ -10,9 +10,7 @@ if [ ! -d "node_modules" ]; then
     npm install || { echo "npm install failed."; exit 1; }
 fi
 
-if [ ! -f "dist/index.js" ]; then
-    echo "Building project..."
-    npm run build || { echo "Build failed."; exit 1; }
-fi
+# Rebuild when dist/ is missing or older than src/ (see scripts/ensure-build.js)
+node scripts/ensure-build.js || exit 1
 
 node dist/index.js menu "$@"

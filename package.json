@@ -36,7 +36,8 @@
         "config.dist.json",
         "menu.sh",
         "menu.cmd",
-        "start-paralizer.cmd"
+        "start-paralizer.cmd",
+        "scripts/ensure-build.js"
     ],
     "engines": {
         "node": ">=18",

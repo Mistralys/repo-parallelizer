@@ -37,6 +37,7 @@
 - Workspaces: The generated `.code-workspace` file now declares only the workspace root folder, so the workspace-level README.md, AGENTS.md and CLAUDE.md show in VS Code and Copilot and Claude Code see the same structure. Existing files are migrated on the next regeneration.
 - Workspaces: On Windows, "Open in VS Code" now reports a clear error when `code` is not on the PATH, instead of a false success.
 - CLI: Fixed "Check install" failing on Windows because `npm` could not be started; start errors are now shown.
+- CLI: The launchers (`menu.sh`, `menu.cmd`, `start-paralizer.cmd`) now rebuild `dist/` when it is older than `src/`, not only when it is missing.
 - Launcher: Added `start-paralizer.cmd` (Windows), which starts the GUI server directly, for use as a taskbar shortcut.
 
 ## v1.7.0 - Project Stores & Directives
