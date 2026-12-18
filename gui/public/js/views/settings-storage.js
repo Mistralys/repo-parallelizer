@@ -36,11 +36,12 @@ import { DEFAULT_STORE_ID } from '../utils/constants.js';
  * @param {() => (void|Promise<void>)} onClick
  * @returns {HTMLButtonElement}
  */
-function buildButton(text, className, onClick) {
+function buildButton(text, className, onClick, tooltip) {
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = className;
     btn.textContent = text;
+    if (tooltip) btn.title = tooltip;
     btn.addEventListener('click', onClick);
     return btn;
 }
@@ -342,7 +343,7 @@ export function buildStorageTab() {
             return; // cancelled
         }
         if (!destroyed) await load();
-    }));
+    }, 'Create a new, empty store in a folder you choose, to hold shareable project definitions.'));
     toolbar.appendChild(buildButton('Connect store', 'btn btn-secondary storage-connect-btn', async () => {
         try {
             await showStoreConnectDialog();
@@ -350,7 +351,7 @@ export function buildStorageTab() {
             return; // cancelled
         }
         if (!destroyed) await load();
-    }));
+    }, 'Connect an existing store folder (for example one shared through version control). You review a preview first; nothing is registered until you confirm.'));
 
     // ---- Rendering ----
 
@@ -400,11 +401,11 @@ export function buildStorageTab() {
             note.textContent = 'Built-in';
             actionsTd.appendChild(note);
         } else {
-            const add = (text, cls, handler) => {
-                const btn = buildButton(text, `btn btn-sm ${cls}`, () => handler(btn));
+            const add = (text, cls, tooltip, handler) => {
+                const btn = buildButton(text, `btn btn-sm ${cls}`, () => handler(btn), tooltip);
                 actionsTd.appendChild(btn);
             };
-            add('Edit', 'btn-secondary store-edit-btn', async (btn) => {
+            add('Edit', 'btn-secondary store-edit-btn', 'Change the name and description of this store.', async (btn) => {
                 btn.disabled = true;
                 try {
                     await showStoreFormDialog({ mode: 'edit', store: asDialogStore(store) });
@@ -414,11 +415,11 @@ export function buildStorageTab() {
                 }
                 if (!destroyed) await load();
             });
-            add('Refresh', 'btn-secondary store-refresh-btn', (btn) =>
+            add('Refresh', 'btn-secondary store-refresh-btn', 'Re-read the store folder to pick up changes made outside this app, such as a git pull.', (btn) =>
                 runAction(btn, () => api.stores.refresh(store.storeId), 'Store refreshed.'));
-            add('Materialize', 'btn-secondary store-materialize-btn', (btn) =>
+            add('Materialize', 'btn-secondary store-materialize-btn', 'Match the store\'s repository references against this machine\'s repositories, and register the missing ones.', (btn) =>
                 runAction(btn, () => showStoreMaterializeDialog({ store: asDialogStore(store) })));
-            add('Regenerate', 'btn-secondary store-regenerate-btn', (btn) =>
+            add('Regenerate', 'btn-secondary store-regenerate-btn', 'Rewrite the generated workspace files (.code-workspace and index files) of every project in this store.', (btn) =>
                 runAction(btn, async () => {
                     const result = await api.stores.regenerate(store.storeId);
                     const failed = (result.projects || []).reduce((n, p) => n + p.failed.length, 0);
@@ -426,8 +427,8 @@ export function buildStorageTab() {
                         showToast('Regeneration finished with failures; see the error log.', 'error');
                     }
                 }, 'Workspace files regenerated.'));
-            add('Aliases', 'btn-secondary store-aliases-btn', () => toggleAliases(store.storeId));
-            add('Disconnect', 'btn-danger store-disconnect-btn', (btn) =>
+            add('Aliases', 'btn-secondary store-aliases-btn', 'Show or hide the repository aliases that map this store\'s repository IDs to repositories on this machine.', () => toggleAliases(store.storeId));
+            add('Disconnect', 'btn-danger store-disconnect-btn', 'Remove this store from this machine. The store folder and its files are left untouched.', (btn) =>
                 runAction(btn, async () => {
                     await showConfirm('Disconnect store', STORE_DISCONNECT_NOTICE);
                     await api.stores.disconnect(store.storeId);
