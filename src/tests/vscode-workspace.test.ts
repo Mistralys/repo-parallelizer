@@ -40,87 +40,53 @@ test('getWorkspaceFilePath works with nested projectsFolder', () => {
 test('generateWorkspaceFile creates the file when it does not exist', () => {
     const dir = makeTempDir();
     const filePath = path.join(dir, 'test.code-workspace');
-    generateWorkspaceFile('STABLE', [], filePath);
+    generateWorkspaceFile('alpha', 'STABLE', '/projects/alpha/STABLE', filePath);
     assert.ok(fs.existsSync(filePath), 'file should be created');
 });
 
 test('generateWorkspaceFile creates a valid JSON file with folders and settings', () => {
     const dir = makeTempDir();
     const filePath = path.join(dir, 'test.code-workspace');
-    generateWorkspaceFile('STABLE', [
-        { slug: 'repo-a', path: '/projects/my-project/STABLE/repo-a' },
-    ], filePath);
+    generateWorkspaceFile('alpha', 'STABLE', '/projects/alpha/STABLE', filePath);
     const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
     assert.ok('folders' in parsed, 'should have folders property');
     assert.ok('settings' in parsed, 'should have settings property');
     assert.deepStrictEqual(parsed.settings, {}, 'settings should be empty object');
 });
 
-test('generateWorkspaceFile creates correct folder entries with absolute path and name', () => {
+test('generateWorkspaceFile declares exactly one folder: the workspace root, named "project (WORKSPACE_ID)"', () => {
     const dir = makeTempDir();
     const filePath = path.join(dir, 'test.code-workspace');
-    generateWorkspaceFile('STABLE', [
-        { slug: 'repo-a', path: '/abs/path/repo-a' },
-        { slug: 'repo-b', path: '/abs/path/repo-b' },
-    ], filePath);
+    generateWorkspaceFile('alpha', 'DEV', '/abs/projects/alpha/DEV', filePath);
     const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
-    assert.strictEqual(parsed.folders.length, 2);
-    assert.strictEqual(parsed.folders[0].path, '/abs/path/repo-a');
-    assert.strictEqual(parsed.folders[0].name, 'repo-a (STABLE)');
-    assert.strictEqual(parsed.folders[1].path, '/abs/path/repo-b');
-    assert.strictEqual(parsed.folders[1].name, 'repo-b (STABLE)');
-});
-
-test('generateWorkspaceFile folder name uses "slug (WORKSPACE_ID)" format', () => {
-    const dir = makeTempDir();
-    const filePath = path.join(dir, 'test.code-workspace');
-    generateWorkspaceFile('DEV', [
-        { slug: 'core', path: '/projects/alpha/DEV/core' },
-    ], filePath);
-    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
-    assert.strictEqual(parsed.folders[0].name, 'core (DEV)');
-});
-
-test('generateWorkspaceFile assigns distinct names to each folder for multi-repo projects', () => {
-    const dir = makeTempDir();
-    const filePath = path.join(dir, 'test.code-workspace');
-    generateWorkspaceFile('DEV', [
-        { slug: 'frontend', path: '/projects/my-project/DEV/frontend' },
-        { slug: 'backend', path: '/projects/my-project/DEV/backend' },
-        { slug: 'infra', path: '/projects/my-project/DEV/infra' },
-    ], filePath);
-    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
-    const names: string[] = parsed.folders.map((f: { name: string }) => f.name);
-    assert.strictEqual(names[0], 'frontend (DEV)');
-    assert.strictEqual(names[1], 'backend (DEV)');
-    assert.strictEqual(names[2], 'infra (DEV)');
-    const uniqueNames = new Set(names);
-    assert.strictEqual(uniqueNames.size, names.length, 'every folder should have a distinct name');
+    assert.deepStrictEqual(parsed.folders, [
+        { path: '/abs/projects/alpha/DEV', name: 'alpha (DEV)' },
+    ]);
 });
 
 test('generateWorkspaceFile creates parent directories if they do not exist', () => {
     const dir = makeTempDir();
     const filePath = path.join(dir, 'sub', 'dir', 'test.code-workspace');
-    generateWorkspaceFile('DEV', [], filePath);
+    generateWorkspaceFile('alpha', 'DEV', '/projects/alpha/DEV', filePath);
     assert.ok(fs.existsSync(filePath), 'file should be created inside nested dirs');
 });
 
 // ─── generateWorkspaceFile — existing file ───────────────────────────────────
 
-test('generateWorkspaceFile replaces folders when file already exists', () => {
+test('generateWorkspaceFile replaces legacy per-repository folders with the workspace root folder', () => {
     const dir = makeTempDir();
     const filePath = path.join(dir, 'test.code-workspace');
-    generateWorkspaceFile('STABLE', [
-        { slug: 'repo-a', path: '/abs/repo-a' },
-    ], filePath);
-    generateWorkspaceFile('STABLE', [
-        { slug: 'repo-b', path: '/abs/repo-b' },
-        { slug: 'repo-c', path: '/abs/repo-c' },
-    ], filePath);
+    const legacy = {
+        folders: [
+            { path: '/abs/alpha/STABLE/repo-a', name: 'repo-a (STABLE)' },
+            { path: '/abs/alpha/STABLE/repo-b', name: 'repo-b (STABLE)' },
+        ],
+        settings: {},
+    };
+    fs.writeFileSync(filePath, JSON.stringify(legacy, null, 4) + '\n', 'utf8');
+    generateWorkspaceFile('alpha', 'STABLE', '/abs/alpha/STABLE', filePath);
     const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
-    assert.strictEqual(parsed.folders.length, 2);
-    assert.strictEqual(parsed.folders[0].path, '/abs/repo-b');
-    assert.strictEqual(parsed.folders[1].path, '/abs/repo-c');
+    assert.deepStrictEqual(parsed.folders, [{ path: '/abs/alpha/STABLE', name: 'alpha (STABLE)' }]);
 });
 
 test('generateWorkspaceFile preserves settings when updating an existing file', () => {
@@ -131,9 +97,7 @@ test('generateWorkspaceFile preserves settings when updating an existing file', 
         settings: { 'editor.fontSize': 14, 'workbench.colorTheme': 'Monokai' },
     };
     fs.writeFileSync(filePath, JSON.stringify(existing, null, 4) + '\n', 'utf8');
-    generateWorkspaceFile('STABLE', [
-        { slug: 'repo-a', path: '/abs/repo-a' },
-    ], filePath);
+    generateWorkspaceFile('alpha', 'STABLE', '/abs/alpha/STABLE', filePath);
     const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
     assert.deepStrictEqual(parsed.settings, existing.settings, 'settings should be preserved');
 });
@@ -147,7 +111,7 @@ test('generateWorkspaceFile preserves extensions when updating an existing file'
         extensions: { recommendations: ['dbaeumer.vscode-eslint'] },
     };
     fs.writeFileSync(filePath, JSON.stringify(existing, null, 4) + '\n', 'utf8');
-    generateWorkspaceFile('STABLE', [], filePath);
+    generateWorkspaceFile('alpha', 'STABLE', '/abs/alpha/STABLE', filePath);
     const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
     assert.deepStrictEqual(parsed.extensions, existing.extensions, 'extensions should be preserved');
 });
@@ -161,7 +125,7 @@ test('generateWorkspaceFile preserves arbitrary custom properties on an existing
         myCustomKey: 'keep-me',
     };
     fs.writeFileSync(filePath, JSON.stringify(existing, null, 4) + '\n', 'utf8');
-    generateWorkspaceFile('STABLE', [], filePath);
+    generateWorkspaceFile('alpha', 'STABLE', '/abs/alpha/STABLE', filePath);
     const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
     assert.strictEqual(parsed.myCustomKey, 'keep-me', 'custom keys should be preserved');
 });

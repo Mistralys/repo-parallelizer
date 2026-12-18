@@ -147,16 +147,15 @@ test('addRepositoryToProject clones into all existing workspaces', async () => {
     assert.ok(fs.existsSync(path.join(devPath, '.git')), 'repo-b should be cloned in DEV');
 });
 
-test('addRepositoryToProject updates VS Code workspace file to include new repo', async () => {
+test('addRepositoryToProject keeps the VS Code workspace file on the single workspace root folder', async () => {
     const { config, orchestrator, projectId } = await makeFixture(makeTempDir());
     await orchestrator.addRepositoryToProject(projectId, 'repo-b');
 
     const wsFile = path.join(config.projectsFolder, projectId, `${projectId}-STABLE.code-workspace`);
     const parsed = JSON.parse(fs.readFileSync(wsFile, 'utf8'));
-    const repoPaths = parsed.folders.map((f: { path: string }) => f.path);
+    const folderPaths = parsed.folders.map((f: { path: string }) => f.path);
 
-    const expectedRepoB = path.join(config.projectsFolder, projectId, 'STABLE', 'repo-b');
-    assert.ok(repoPaths.includes(expectedRepoB), 'VS Code workspace file should include repo-b path');
+    assert.deepStrictEqual(folderPaths, [path.join(config.projectsFolder, projectId, 'STABLE')]);
 });
 
 test('addRepositoryToProject updates the repository table in every affected workspace index', async () => {
@@ -319,13 +318,9 @@ test('removeRepositoryFromProject updates VS Code workspace files to exclude the
 
     const wsFile = path.join(config.projectsFolder, projectId, `${projectId}-STABLE.code-workspace`);
     const parsed = JSON.parse(fs.readFileSync(wsFile, 'utf8'));
-    const repoPaths = parsed.folders.map((f: { path: string }) => f.path);
+    const folderPaths = parsed.folders.map((f: { path: string }) => f.path);
 
-    const removedPath = path.join(config.projectsFolder, projectId, 'STABLE', 'repo-a');
-    assert.ok(!repoPaths.includes(removedPath), 'VS Code workspace file should not include repo-a path');
-
-    const remainingPath = path.join(config.projectsFolder, projectId, 'STABLE', 'repo-b');
-    assert.ok(repoPaths.includes(remainingPath), 'VS Code workspace file should still include repo-b path');
+    assert.deepStrictEqual(folderPaths, [path.join(config.projectsFolder, projectId, 'STABLE')]);
 });
 
 test('removeRepositoryFromProject updates the repository table in every affected workspace index', async () => {

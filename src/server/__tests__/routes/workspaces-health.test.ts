@@ -477,23 +477,10 @@ test('POST /regenerate-workspace-file: returns 200 and writes .code-workspace fi
     const wsFile = JSON.parse(fs.readFileSync(wsFilePath, 'utf8')) as {
         folders: Array<{ path: string; name: string }>;
     };
-    assert.strictEqual(wsFile.folders.length, 2, 'workspace file must contain one entry per repository');
-    assert.ok(
-        wsFile.folders.some((f) => f.name === 'repo-x (DEV)'),
-        'Expected folder entry for repo-x with workspace label',
-    );
-    assert.ok(
-        wsFile.folders.some((f) => f.name === 'repo-y (DEV)'),
-        'Expected folder entry for repo-y with workspace label',
-    );
-    // Verify each folder path points to the correct on-disk location.
-    assert.ok(
-        wsFile.folders.some((f) => f.path === path.join(wsFolder, 'repo-x')),
-        'repo-x folder path must be inside the workspace directory',
-    );
-    assert.ok(
-        wsFile.folders.some((f) => f.path === path.join(wsFolder, 'repo-y')),
-        'repo-y folder path must be inside the workspace directory',
+    assert.deepStrictEqual(
+        wsFile.folders,
+        [{ path: wsFolder, name: 'proj-a (DEV)' }],
+        'workspace file must declare only the workspace root folder',
     );
 
     // Verify every generated index file was also (re)written to disk with its
@@ -539,9 +526,8 @@ test('POST /regenerate-workspace-file: preserves existing .code-workspace settin
         extensions: { recommendations: string[] };
     };
 
-    // Folders must be replaced with the current repository list.
-    assert.strictEqual(wsFile.folders.length, 1);
-    assert.strictEqual(wsFile.folders[0]?.name, 'repo-x (DEV)');
+    // Legacy folders must be replaced with the single workspace root folder.
+    assert.deepStrictEqual(wsFile.folders, [{ path: wsFolder, name: 'proj-a (DEV)' }]);
 
     // Pre-existing settings and extensions must be preserved verbatim.
     assert.deepStrictEqual(wsFile.settings, { 'editor.fontSize': 14 });

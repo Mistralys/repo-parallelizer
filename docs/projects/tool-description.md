@@ -166,14 +166,14 @@ When working on a feature in multi-repository workspaces, not all repositories n
 
 ### VS Code Workspace Files
 
-The workspace files have a straightforward structure:
+The workspace file declares a single folder: the workspace root. The workspace-level files (`README.md`, `AGENTS.md`, `CLAUDE.md`, custom files) live directly in that folder, and the repository clones are its subfolders. Opening the workspace therefore shows the same structure that Copilot and Claude Code work from.
 
 ```json
 {
 	"folders": [
         {
-            "path": "{PROJECTS_FOLDER}/{PROJECT_SLUG}/{WORKSPACE_ID}/{REPOSITORY_SLUG}",
-            "name": "{PROJECT_NAME} ({WORKSPACE_ID})"
+            "path": "{PROJECTS_FOLDER}/{PROJECT_SLUG}/{WORKSPACE_ID}",
+            "name": "{PROJECT_SLUG} ({WORKSPACE_ID})"
         }
     ],
     "settings": {}

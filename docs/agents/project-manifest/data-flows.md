@@ -322,7 +322,7 @@ User → POST /api/projects/:id/workspaces/:wid/regenerate-workspace-file
   └→ fs.existsSync(workspaceFolder)?
        └→ absent → sendError 400 "Workspace folder does not exist. Run setup first."
   └→ workspaceArtifactsOrchestrator.regenerateWorkspace(projectId, workspaceId)
-       ├→ generateWorkspaceFile(...)            # writes .code-workspace (unconditional)
+       ├→ generateWorkspaceFile(...)            # writes .code-workspace (unconditional; single workspace-root folder)
        └→ writeWorkspaceIndexFiles(...)          # writes/merges README.md, AGENTS.md, CLAUDE.md
   └→ sendJson 200 { success: true }
 ```

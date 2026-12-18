@@ -263,8 +263,9 @@ test('renameProject updates folder paths in the VS Code workspace file', async (
 
     const newFile = path.join(config.projectsFolder, 'new-project', 'new-project-STABLE.code-workspace');
     const parsed = JSON.parse(fs.readFileSync(newFile, 'utf8'));
-    const expectedRepoPath = path.join(config.projectsFolder, 'new-project', 'STABLE', 'test-repo');
-    assert.strictEqual(parsed.folders[0].path, expectedRepoPath, 'folder path should reference new project directory');
+    const expectedFolderPath = path.join(config.projectsFolder, 'new-project', 'STABLE');
+    assert.strictEqual(parsed.folders.length, 1, 'only the workspace root folder should be declared');
+    assert.strictEqual(parsed.folders[0].path, expectedFolderPath, 'folder path should reference new project directory');
     // Verify old ID is not in any path
     assert.ok(
         !parsed.folders[0].path.includes('old-project'),

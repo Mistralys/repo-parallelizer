@@ -38,30 +38,42 @@ export function getWorkspaceFilePath(
 /**
  * Creates or updates a VS Code .code-workspace file.
  *
+ * The file declares exactly **one** folder: the workspace root folder
+ * (`{projectsFolder}/{projectSlug}/{workspaceId}`). The workspace-level files
+ * (`README.md`, `AGENTS.md`, `CLAUDE.md`, custom files) live directly in that
+ * folder, so opening it as the single root makes them visible in VS Code and
+ * gives Copilot and Claude Code the same view of the workspace. The
+ * repository clones are subfolders of it and remain reachable.
+ *
  * - If the file does **not** exist, a new file is created with the `folders`
  *   array and an empty `settings` object.
  * - If the file **does** exist, only the `folders` property is replaced;
  *   all other properties (`settings`, `extensions`, custom keys, etc.) are
- *   preserved verbatim.
+ *   preserved verbatim. Files written by earlier versions (one folder per
+ *   repository) are thereby migrated on the next regeneration.
  *
- * Each folder entry has the form:
+ * The folder entry has the form:
  * ```json
- * { "path": "<absolute-path>", "name": "<slug> (<workspaceId>)" }
+ * { "path": "<absolute-workspace-folder>", "name": "<projectSlug> (<workspaceId>)" }
  * ```
  *
- * @param workspaceId  Workspace identifier used in folder display names.
- * @param repoPaths    Ordered list of repository entries to include as folders.
- * @param filePath     Absolute path where the .code-workspace file is written.
+ * @param projectSlug          Project identifier used in the folder display name.
+ * @param workspaceId          Workspace identifier used in the folder display name.
+ * @param workspaceFolderPath  Absolute path of the workspace root folder.
+ * @param filePath             Absolute path where the .code-workspace file is written.
  */
 export function generateWorkspaceFile(
+    projectSlug: string,
     workspaceId: string,
-    repoPaths: { slug: string; path: string }[],
+    workspaceFolderPath: string,
     filePath: string,
 ): void {
-    const folders: WorkspaceFolder[] = repoPaths.map((repo) => ({
-        path: repo.path,
-        name: `${repo.slug} (${workspaceId})`,
-    }));
+    const folders: WorkspaceFolder[] = [
+        {
+            path: workspaceFolderPath,
+            name: `${projectSlug} (${workspaceId})`,
+        },
+    ];
 
     let existing: VsCodeWorkspaceFile | null = null;
     if (fs.existsSync(filePath)) {

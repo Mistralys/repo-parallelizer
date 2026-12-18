@@ -131,8 +131,8 @@ export class WorkspaceArtifactsOrchestrator {
         }
     }
 
-    private repoPath(projectId: string, workspaceId: string, repoId: string): string {
-        return path.join(this.config.projectsFolder, projectId, workspaceId, repoId);
+    private workspaceFolderPath(projectId: string, workspaceId: string): string {
+        return path.join(this.config.projectsFolder, projectId, workspaceId);
     }
 
     private wsFilePath(projectId: string, workspaceId: string): string {
@@ -263,9 +263,10 @@ export class WorkspaceArtifactsOrchestrator {
      * files) for a single workspace.
      *
      * Repository IDs listed in `project.Repositories` that no longer exist in
-     * the repository store are silently skipped — they are omitted from both
-     * the `.code-workspace` folder list and the index-file repository table,
-     * rather than throwing.
+     * the repository store are silently skipped — they are omitted from the
+     * index-file repository table rather than throwing. The `.code-workspace`
+     * file declares only the workspace root folder, so it is independent of
+     * the repository list.
      *
      * @param overrides.workspaceMeta - See {@link RegenerateWorkspaceOverrides}.
      * @throws {Error} If the project does not exist.
@@ -299,15 +300,15 @@ export class WorkspaceArtifactsOrchestrator {
             .map((repoId) => this.repositoryManager.getById(repoId))
             .filter((repo): repo is NonNullable<typeof repo> => repo !== undefined);
 
-        const repoPaths = repositories.map((repo) => ({
-            slug: repo.Id,
-            path: this.repoPath(projectId, workspaceId, repo.Id),
-        }));
-
-        // `.code-workspace` generation is unchanged: it writes unconditionally,
+        // `.code-workspace` generation writes unconditionally,
         // creating the parent directory if needed, even for a workspace whose
         // own folder has not been created yet.
-        generateWorkspaceFile(workspaceId, repoPaths, this.wsFilePath(projectId, workspaceId));
+        generateWorkspaceFile(
+            projectId,
+            workspaceId,
+            this.workspaceFolderPath(projectId, workspaceId),
+            this.wsFilePath(projectId, workspaceId),
+        );
 
         const indexContext = this.buildIndexContext(project, workspaceId, workspaceMeta, repositories);
 

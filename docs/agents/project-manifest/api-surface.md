@@ -1230,7 +1230,7 @@ class BranchOrchestrator {
 
 ```typescript
 function getWorkspaceFilePath(projectsFolder: string, projectSlug: string, workspaceId: string): string
-function generateWorkspaceFile(workspaceId: string, repoPaths: { slug: string; path: string }[], filePath: string): void
+function generateWorkspaceFile(projectSlug: string, workspaceId: string, workspaceFolderPath: string, filePath: string): void  // writes ONE folder entry: the workspace root, named "<projectSlug> (<workspaceId>)"; only `folders` is replaced in an existing file
 function removeWorkspaceFile(filePath: string): void
 function migrateWorkspaceFiles(projectsFolder: string, projectSlugs: string[]): void  // Startup migration utility — renames legacy workspace files; called by startServer() on boot
 ```
@@ -1821,7 +1821,7 @@ class WorkspaceArtifactsOrchestrator {
 
 > **`.code-workspace` vs. index-file initialisation asymmetry:** `regenerateWorkspace()` preserves `generateWorkspaceFile()`'s existing unconditional-write behaviour (it writes, and `mkdir -p`s its parent, even for a workspace whose own folder does not exist yet), but `writeWorkspaceIndexFiles()` is a deliberate no-op in that same case (see `workspace-index.ts` above). Calling `regenerateWorkspace()` on an uninitialised workspace therefore still produces a `.code-workspace` file while silently skipping the three index files.
 
-> **Repository resolution:** `regenerateWorkspace()` resolves `project.Repositories` against the live `RepositoryManager` store, silently skipping any ID no longer present (a repository can be deleted globally while still transiently listed on a project) — the deleted repository is omitted from both the `.code-workspace` folder list and the index-file repository table, never throwing.
+> **Repository resolution:** `regenerateWorkspace()` resolves `project.Repositories` against the live `RepositoryManager` store, silently skipping any ID no longer present (a repository can be deleted globally while still transiently listed on a project) — the deleted repository is omitted from the index-file repository table, never throwing. The `.code-workspace` file is independent of the repository list: it declares only the workspace root folder.
 
 > **`overrides.workspaceMeta`:** `WorkspaceOrchestrator.renameWorkspace()` moves the workspace folder on disk and regenerates the artefact set for the *new* workspace ID before `WorkspaceManager.rename()` updates `project.Workspaces` — at that point `project.Workspaces[newId]` does not exist yet. Passing the pre-rename `ProjectWorkspace` entry via `overrides.workspaceMeta` lets `regenerateWorkspace()` render the new artefacts without requiring the rename orchestration to reorder its own filesystem-before-metadata-validation flow. When omitted, `regenerateWorkspace()` throws if `workspaceId` is not present in `project.Workspaces`.
 
@@ -2318,10 +2318,11 @@ function stopServer(): Promise<void>
 ### Application Launcher (`app-launcher.ts`)
 
 > **Internal module** — not re-exported from `src/server/index.ts`. Import directly when needed:
-> `import { launchApplication, launchTerminal, buildTerminalCommand } from './app-launcher.js'`
+> `import { launchApplication, launchTerminal, buildTerminalCommand, isCommandOnPath } from './app-launcher.js'`
 
 ```typescript
 function launchApplication(command: string, args: string[]): Promise<void>
+function isCommandOnPath(command: string, platform?: NodeJS.Platform): boolean  // win32: `where` lookup; always true elsewhere. spawnDetached rejects with a "not found on the PATH" error when false
 function launchTerminal(directoryPath: string): Promise<void>
 function buildTerminalCommand(
     directoryPath: string,

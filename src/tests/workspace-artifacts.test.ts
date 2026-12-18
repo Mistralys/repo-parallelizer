@@ -108,7 +108,7 @@ test('regenerateWorkspace: writes .code-workspace and all three index files toge
     }
 });
 
-test('regenerateWorkspace: .code-workspace folders include only repositories still present in the repository store', () => {
+test('regenerateWorkspace: .code-workspace declares only the workspace root folder and index files skip deleted repositories', () => {
     const { config, repoManager, orchestrator, projectId, projectManager } = makeFixture();
     repoManager.add({ url: 'https://example.com/org/ghost.git', id: 'ghost-repo', name: 'Ghost' });
     projectManager.addRepository(projectId, 'ghost-repo');
@@ -122,8 +122,8 @@ test('regenerateWorkspace: .code-workspace folders include only repositories sti
     orchestrator.regenerateWorkspace(projectId, STABLE_WORKSPACE_ID);
 
     const wsFile = JSON.parse(fs.readFileSync(wsFilePath(config, projectId, STABLE_WORKSPACE_ID), 'utf8'));
-    assert.strictEqual(wsFile.folders.length, 1, 'the deleted repository should be skipped, not thrown on');
-    assert.ok(wsFile.folders[0].path.endsWith('test-repo'));
+    assert.strictEqual(wsFile.folders.length, 1, 'only the workspace root folder should be declared');
+    assert.strictEqual(wsFile.folders[0].path, wsFolder(config, projectId, STABLE_WORKSPACE_ID));
 
     const readme = fs.readFileSync(path.join(wsFolder(config, projectId, STABLE_WORKSPACE_ID), 'README.md'), 'utf8');
     assert.ok(!readme.includes('ghost-repo'), 'index file should not list the deleted repository either');
