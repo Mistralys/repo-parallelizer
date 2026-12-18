@@ -110,6 +110,20 @@ test('a connect conflict error is shown inside the dialog', async () => {
     const err = document.querySelector('.modal .error-message');
     assert.strictEqual(err.hidden, false);
     assert.ok(err.textContent.includes('already held'));
+    const errHints = document.querySelectorAll('.modal form > .store-conflict-hint');
+    assert.strictEqual(errHints.length, 1);
+    assert.strictEqual(errHints[0].hidden, false);
+    assert.ok(errHints[0].textContent.includes('rename'));
+    btn('Cancel').click();
+    await assert.rejects(p, /User cancelled/);
+});
+
+test('a preview with ID conflicts explains how to resolve them by renaming', async () => {
+    const p = showStoreConnectDialog();
+    await toPreview();
+    const hint = document.querySelector('.store-preview .store-conflict-hint');
+    assert.ok(hint, 'conflict hint is rendered in the preview');
+    assert.ok(hint.textContent.includes('rename'));
     btn('Cancel').click();
     await assert.rejects(p, /User cancelled/);
 });

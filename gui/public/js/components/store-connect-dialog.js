@@ -64,6 +64,20 @@ function buildList(title, items) {
 }
 
 /**
+ * Build the hint explaining how to resolve a project ID conflict.
+ *
+ * @returns {HTMLParagraphElement}
+ */
+function buildConflictHint() {
+    const p = document.createElement('p');
+    p.className = 'store-conflict-hint hint';
+    p.textContent = 'To resolve this, rename the conflicting project in its current store '
+        + '(open the project and use Rename), then connect this store again. '
+        + 'You can delete the renamed project afterwards once you no longer need it.';
+    return p;
+}
+
+/**
  * Render a store preview into `target` (replacing its content).
  *
  * @param {HTMLElement} target
@@ -130,7 +144,10 @@ export function renderStorePreview(target, preview) {
         'Project ID conflicts',
         (preview.conflicts || []).map((c) => `${c.projectId} is already held by store "${c.ownerStoreId}"`),
     );
-    if (conflictList) target.appendChild(conflictList);
+    if (conflictList) {
+        target.appendChild(conflictList);
+        target.appendChild(buildConflictHint());
+    }
 
     const problemList = buildList('Problems', (preview.problems || []).map((p) => p.message));
     if (problemList) target.appendChild(problemList);
@@ -188,6 +205,10 @@ export function showStoreConnectDialog() {
         errorEl.hidden = true;
         form.appendChild(errorEl);
 
+        const conflictHintEl = buildConflictHint();
+        conflictHintEl.hidden = true;
+        form.appendChild(conflictHintEl);
+
         const actions = document.createElement('div');
         actions.className = 'modal-actions';
         const cancelBtn = document.createElement('button');
@@ -207,6 +228,7 @@ export function showStoreConnectDialog() {
         function showError(message) {
             errorEl.textContent = message;
             errorEl.hidden = !message;
+            conflictHintEl.hidden = !/already (in use|held)/i.test(message || '');
         }
 
         function cancel() {
